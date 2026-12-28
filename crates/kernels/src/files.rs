@@ -1,0 +1,319 @@
+//! Entrada segura a los archivos del núcleo: imágenes (`native/picture.zig`) y
+//! proyectos (`native/project.zig`). Comprueban lo que leen; aquí solo se pasa la
+//! memoria de un lado a otro.
+
+use std::ffi::c_void;
+use std::marker::PhantomData;
+
+/// Memoria de una respuesta del núcleo.
+struct Arena(*mut c_void);
+
+impl Arena {
+    fn new(arena: *mut c_void) -> Arena {
+        assert!(!arena.is_null(), "sin memoria");
+        Arena(arena)
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: es una respuesta del núcleo y se libera una sola vez.
+        unsafe { edilpir_files_release(self.0) }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Level {
+    pixels: *const u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+struct Opened {
+    levels: [Level; 26],
+    count: usize,
+    mean: [f32; 3],
+    message: *const u8,
+    message_size: usize,
+}
+
+unsafe extern "C" {
+    fn edilpir_files_release(arena: *mut c_void);
+    fn edilpir_picture_open(data: *const u8, size: usize, out: *mut Opened) -> *mut c_void;
+    fn edilpir_picture_relief(pixels: *const u32, width: usize, height: usize, out: *mut Opened) -> *mut c_void;
+    fn edilpir_picture_write(
+        pixels: *const u32,
+        raw: *const u8,
+        width: usize,
+        height: usize,
+        out: *mut *const u8,
+        size: *mut usize,
+    ) -> *mut c_void;
+    fn edilpir_project_write(project: *const Project, out: *mut *const u8, size: *mut usize) -> *mut c_void;
+    fn edilpir_project_read(
+        data: *const u8,
+        size: usize,
+        out: *mut Project,
+        message: *mut *const u8,
+        message_size: *mut usize,
+    ) -> *mut c_void;
+}
+
+/// Lista que viene del núcleo; el puntero de una vacía no sirve.
+///
+/// # Safety
+/// Como `std::slice::from_raw_parts` si `count` no es 0.
+unsafe fn list<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    // SAFETY: lo garantiza quien llama.
+    if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(items, count) } }
+}
+
+/// Imagen con sus reducciones a la mitad, hasta 1x1.
+pub struct Picture {
+    /// Ancho, alto y píxeles R, G, B y 255, con la fila superior primero.
+    pub levels: Vec<(usize, usize, Vec<u32>)>,
+    /// Color medio lineal.
+    pub mean: [f32; 3],
+}
+
+/// Llama al núcleo y copia la imagen, o el mensaje si no la hay.
+fn picture(call: impl FnOnce(*mut Opened) -> *mut c_void) -> Result<Picture, String> {
+    let empty = Level { pixels: std::ptr::null(), width: 0, height: 0 };
+    let mut out =
+        Opened { levels: [empty; 26], count: 0, mean: [0.0; 3], message: std::ptr::null(), message_size: 0 };
+    let _arena = Arena::new(call(&mut out));
+    if out.count == 0 {
+        // SAFETY: el texto dura lo que la respuesta.
+        return Err(String::from_utf8_lossy(unsafe { list(out.message, out.message_size) }).into_owned());
+    }
+    let copy = |l: &Level| {
+        let (w, h) = (l.width as usize, l.height as usize);
+        // SAFETY: cada nivel tiene ese tamaño y dura lo que la respuesta.
+        (w, h, unsafe { list(l.pixels, w * h) }.to_vec())
+    };
+    Ok(Picture { levels: out.levels[..out.count].iter().map(copy).collect(), mean: out.mean })
+}
+
+/// Lee un PNG o un JPEG, según su contenido.
+pub fn open_picture(data: &[u8]) -> Result<Picture, String> {
+    // SAFETY: solo se leen `data.len()` bytes.
+    picture(|out| unsafe { edilpir_picture_open(data.as_ptr(), data.len(), out) })
+}
+
+/// Mapa de normales de una imagen de alturas, o `None` si no es gris.
+pub fn relief(width: usize, height: usize, pixels: &[u32]) -> Option<Picture> {
+    assert!(!pixels.is_empty() && width.checked_mul(height) == Some(pixels.len()));
+    // SAFETY: tamaño comprobado.
+    picture(|out| unsafe { edilpir_picture_relief(pixels.as_ptr(), width, height, out) }).ok()
+}
+
+/// PNG RGB comprimido, a partir de píxeles 0x00RRGGBB.
+pub fn encode_png(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
+    assert!(width.checked_mul(height) == Some(pixels.len()));
+    write_png(pixels.as_ptr(), std::ptr::null(), width, height)
+}
+
+/// PNG RGB de 8 bits sin comprimir. Cada fila de `raw` empieza por su filtro.
+pub fn stored_png(width: usize, height: usize, raw: &[u8]) -> Vec<u8> {
+    assert_eq!(raw.len(), (width * 3 + 1) * height);
+    write_png(std::ptr::null(), raw.as_ptr(), width, height)
+}
+
+/// Uno de los dos punteros es nulo y el otro tiene el tamaño comprobado.
+fn write_png(pixels: *const u32, raw: *const u8, width: usize, height: usize) -> Vec<u8> {
+    assert!(width.max(height) <= u32::MAX as usize && (width * 3 + 1) * height < u32::MAX as usize / 2);
+    let (mut out, mut size) = (std::ptr::null(), 0);
+    // SAFETY: ver arriba. El archivo dura lo que la respuesta.
+    unsafe {
+        let _arena = Arena::new(edilpir_picture_write(pixels, raw, width, height, &mut out, &mut size));
+        list(out, size).to_vec()
+    }
+}
+
+/// `&[T]` con la forma que espera el núcleo.
+#[repr(C)]
+pub struct List<'a, T> {
+    items: *const T,
+    count: usize,
+    life: PhantomData<&'a [T]>,
+}
+
+impl<T> Clone for List<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for List<'_, T> {}
+
+impl<T> Default for List<'_, T> {
+    fn default() -> Self {
+        List::from(&[][..])
+    }
+}
+
+impl<'a, T> From<&'a [T]> for List<'a, T> {
+    fn from(items: &'a [T]) -> Self {
+        List { items: items.as_ptr(), count: items.len(), life: PhantomData }
+    }
+}
+
+impl<'a, T> std::ops::Deref for List<'a, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // SAFETY: viene de un `&'a [T]` o del núcleo, que promete lo mismo.
+        unsafe { list(self.items, self.count) }
+    }
+}
+
+/// Sin imagen, o hueso sin padre.
+pub const NONE: u32 = u32::MAX;
+
+/// Pendiente fijada a mano en una clave. `side` es 0 al llegar y 1 al salir.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Slope {
+    pub frame: u32,
+    pub value: u32,
+    pub side: u32,
+    pub slope: f32,
+}
+
+/// Claves de una animación. Los valores van seguidos.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Track<'a> {
+    pub frames: List<'a, u32>,
+    pub eases: List<'a, u32>,
+    pub values: List<'a, f32>,
+    pub slopes: List<'a, Slope>,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Mesh<'a> {
+    pub positions: List<'a, [f32; 3]>,
+    pub triangles: List<'a, [u32; 3]>,
+    /// Lados de cada polígono y sus vértices seguidos.
+    pub sizes: List<'a, u32>,
+    pub corners: List<'a, u32>,
+    pub uvs: List<'a, [[f32; 2]; 3]>,
+    pub has_polygons: u32,
+    pub has_uvs: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Image<'a> {
+    pub name: List<'a, u8>,
+    pub file: List<'a, u8>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Bone<'a> {
+    pub name: List<'a, u8>,
+    /// Anterior a él en la lista, o `NONE`.
+    pub parent: u32,
+    pub head: [f32; 3],
+    pub tail: [f32; 3],
+    pub turn: [f32; 3],
+    pub track: Track<'a>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Object<'a> {
+    pub name: List<'a, u8>,
+    pub motion: Track<'a>,
+    pub bones: List<'a, Bone<'a>>,
+    /// Pesos hechos a mano, uno por vértice de la malla, o ninguno.
+    pub weights: List<'a, crate::skeleton::Weight>,
+    pub id: u32,
+    pub mesh: u32,
+    pub smooth: u32,
+    pub transform: [f32; 9],
+    pub color: [f32; 3],
+    /// Metal, rugosidad y emisión.
+    pub surface: [f32; 3],
+    /// Cristal, índice de refracción y escala del dibujo.
+    pub look: [f32; 3],
+    pub second: [f32; 3],
+    pub pattern: u32,
+    pub image: u32,
+    /// Un bit por eje.
+    pub mirror: u32,
+    pub smoothing: u32,
+    pub count: u32,
+    pub offset: [f32; 3],
+    pub mapped: u32,
+    /// Relieve, rugosidad y metal.
+    pub maps: [u32; 3],
+    pub relief: f32,
+    pub physics: crate::physics::Body,
+    /// Por dónde está sujeta una tela.
+    pub pins: List<'a, [f32; 3]>,
+}
+
+/// Todo lo que se guarda, en listas planas. Al leer ya están comprobados los
+/// tamaños, los índices y que los números sean finitos.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Project<'a> {
+    pub meshes: List<'a, Mesh<'a>>,
+    /// En orden de primer uso: las de color y después las demás.
+    pub images: List<'a, Image<'a>>,
+    pub objects: List<'a, Object<'a>>,
+    pub camera: Track<'a>,
+    pub next_id: u32,
+    pub end: u32,
+    pub fps: u32,
+    /// Si el cielo es el de la atmósfera, y cuánto polvo tiene.
+    pub air: u32,
+    pub haze: f32,
+    /// Giro, altura y fuerza del sol, y fuerza del cielo.
+    pub world: [f32; 4],
+    /// Gravedad, fuerza del viento y hacia dónde sopla.
+    pub forces: [f32; 3],
+}
+
+/// Archivo completo de un proyecto.
+pub fn write_project(project: &Project) -> Vec<u8> {
+    let (mut out, mut size) = (std::ptr::null(), 0);
+    // SAFETY: las listas son válidas por construcción y el núcleo comprueba los
+    // índices. El archivo dura lo que la respuesta.
+    unsafe {
+        let _arena = Arena::new(edilpir_project_write(project, &mut out, &mut size));
+        list(out, size).to_vec()
+    }
+}
+
+/// Lee un proyecto y se lo pasa a `use_it`.
+pub fn read_project<R>(data: &[u8], use_it: impl FnOnce(&Project) -> R) -> Result<R, String> {
+    let mut project = Project {
+        meshes: List::default(),
+        images: List::default(),
+        objects: List::default(),
+        camera: Track::default(),
+        next_id: 0,
+        end: 0,
+        fps: 0,
+        air: 0,
+        haze: 0.0,
+        world: [0.0; 4],
+        forces: [0.0; 3],
+    };
+    let (mut message, mut size) = (std::ptr::null(), 0);
+    // SAFETY: lo leído dura lo que la respuesta y `data`, y `use_it` no puede
+    // quedárselo porque sirve para cualquier duración.
+    let _arena = Arena::new(unsafe {
+        edilpir_project_read(data.as_ptr(), data.len(), &mut project, &mut message, &mut size)
+    });
+    if size > 0 {
+        // SAFETY: como lo anterior.
+        return Err(String::from_utf8_lossy(unsafe { list(message, size) }).into_owned());
+    }
+    Ok(use_it(&project))
+}

@@ -1,0 +1,23 @@
+# Compilación
+/target/
+.zig-cache/
+zig-out/
+*.pdb
+
+# Editores y sistema
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Configuración local y claves
+.env
+.env.*
+.claude/
+
+# Registros y temporales
+*.log
+*.tmp

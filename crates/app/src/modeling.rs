@@ -1,0 +1,289 @@
+//! Modo edición: selección de vértices, aristas y caras de un objeto.
+//!
+//! Qué corresponde a qué, qué hay bajo el ratón y cómo se marca lo decide el núcleo
+//! (`crates/kernels/native/select.zig`). Aquí se guarda la malla que se edita.
+
+use crate::orbit::native;
+use crate::project;
+use edilpir_geometry::{Edge, EditMesh, Mesh, edge};
+use edilpir_kernels::select::{self, Chosen, Model, Pointer};
+use edilpir_math::{Affine, Vec3};
+use edilpir_raster::{Camera, Mark};
+use edilpir_scene::ObjectId;
+use std::sync::Arc;
+
+pub use edilpir_kernels::select::Mode;
+
+/// Por encima, cada operación dejaría de ser interactiva.
+pub const MAX_FACES: usize = 300_000;
+
+/// Elementos del modo en el que se está, en orden: vértices, caras, o aristas con sus
+/// dos vértices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection(Vec<u32>);
+
+impl Selection {
+    fn of(mut items: Vec<u32>) -> Selection {
+        items.sort_unstable();
+        items.dedup();
+        Selection(items)
+    }
+
+    fn pairs(edges: impl Iterator<Item = Edge>) -> Selection {
+        let mut edges: Vec<Edge> = edges.collect();
+        edges.sort_unstable();
+        edges.dedup();
+        Selection(edges.into_flattened())
+    }
+
+    /// Las caras indicadas, expresadas en los elementos de cada modo.
+    pub fn of_faces(mode: Mode, mesh: &EditMesh, faces: &[usize]) -> Selection {
+        match mode {
+            Mode::Vertex => Selection::of(faces.iter().flat_map(|&f| mesh.faces[f].iter().copied()).collect()),
+            Mode::Edge => Selection::pairs(faces.iter().flat_map(|&f| sides(&mesh.faces[f]))),
+            Mode::Face => Selection::of(faces.iter().map(|&f| f as u32).collect()),
+        }
+    }
+
+    /// Las aristas indicadas; en modo cara no se pueden expresar.
+    pub fn of_edges(mode: Mode, edges: &[Edge]) -> Selection {
+        match mode {
+            Mode::Vertex => Selection::of(edges.as_flattened().to_vec()),
+            Mode::Edge => Selection::pairs(edges.iter().copied()),
+            Mode::Face => Selection::default(),
+        }
+    }
+}
+
+pub struct EditState {
+    pub id: ObjectId,
+    pub mode: Mode,
+    pub mesh: EditMesh,
+    pub selection: Selection,
+    /// Malla del documento a la que corresponde `mesh`.
+    source: Arc<Mesh>,
+    edges: Vec<Edge>,
+}
+
+/// Vista desde la que se señala, en píxeles.
+#[derive(Clone, Copy)]
+pub struct Viewpoint {
+    pub camera: Camera,
+    pub size: (f32, f32),
+    pub mouse: (f32, f32),
+}
+
+fn sides(face: &[u32]) -> impl Iterator<Item = Edge> {
+    face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| edge(a, b))
+}
+
+fn marks(list: Vec<edilpir_kernels::raster::Mark>) -> Vec<Mark> {
+    let mark = |m: edilpir_kernels::raster::Mark| Mark {
+        from: Vec3::from_array(m.from),
+        to: Vec3::from_array(m.to),
+        color: m.color,
+        width: m.width,
+    };
+    list.into_iter().map(mark).collect()
+}
+
+impl EditState {
+    pub fn new(id: ObjectId, source: &Arc<Mesh>) -> Result<EditState, String> {
+        if source.face_count() > MAX_FACES {
+            return Err(format!("La malla tiene más de {MAX_FACES} caras y no se puede editar"));
+        }
+        let mesh = EditMesh::from(&**source);
+        Ok(EditState {
+            id,
+            mode: Mode::Vertex,
+            edges: mesh.edges(),
+            mesh,
+            selection: Selection::default(),
+            source: source.clone(),
+        })
+    }
+
+    /// Se pone al día si la malla ha cambiado por fuera, por ejemplo al deshacer.
+    pub fn sync(&mut self, source: &Arc<Mesh>) {
+        if !Arc::ptr_eq(&self.source, source) {
+            self.source = source.clone();
+            self.mesh = EditMesh::from(&**source);
+            self.edges = self.mesh.edges();
+            self.keep_valid_selection();
+        }
+    }
+
+    pub fn restore(&mut self, selection: Selection) {
+        self.selection = selection;
+        self.keep_valid_selection();
+    }
+
+    fn keep_valid_selection(&mut self) {
+        // El núcleo se salta lo que no está en la malla.
+        self.selection = self.items(self.chosen_as(self.mode));
+    }
+
+    /// Adopta una malla nueva y devuelve la que debe guardar el documento.
+    pub fn replace(&mut self, mesh: EditMesh) -> Result<Arc<Mesh>, String> {
+        self.source = Arc::new(mesh.to_mesh()?);
+        // Al arrastrar un bisel solo cambian las posiciones.
+        if mesh.faces != self.mesh.faces {
+            self.edges = mesh.edges();
+        }
+        self.mesh = mesh;
+        self.keep_valid_selection();
+        Ok(self.source.clone())
+    }
+
+    /// Cambia solo posiciones, sin rehacer la lista de aristas.
+    pub fn place(&mut self, moved: impl Iterator<Item = (u32, Vec3)>) -> Result<Arc<Mesh>, String> {
+        moved.for_each(|(v, p)| self.mesh.positions[v as usize] = p);
+        self.source = Arc::new(self.mesh.to_mesh()?);
+        Ok(self.source.clone())
+    }
+
+    fn model(&self, to_world: &Affine) -> Model<'_> {
+        Model {
+            positions: Vec3::arrays(&self.mesh.positions),
+            corners: self.mesh.faces.corners(),
+            ends: self.mesh.faces.ends(),
+            edges: &self.edges,
+            triangles: self.source.triangles(),
+            to_world: to_world.columns(),
+        }
+    }
+
+    // ----------------------------------------------------------- selección
+
+    fn chosen(&self) -> Chosen<'_> {
+        Chosen { mode: self.mode, items: &self.selection.0 }
+    }
+
+    /// Números de los elementos de un modo que corresponden a lo seleccionado.
+    fn chosen_as(&self, mode: Mode) -> Vec<u32> {
+        self.model(&Affine::IDENTITY).select_as(&self.chosen(), mode)
+    }
+
+    /// Elementos del modo actual, por sus números en orden.
+    fn items(&self, numbers: Vec<u32>) -> Selection {
+        match self.mode {
+            Mode::Edge => Selection(numbers.iter().flat_map(|&e| self.edges[e as usize]).collect()),
+            _ => Selection(numbers),
+        }
+    }
+
+    pub fn vertices(&self) -> Vec<u32> {
+        self.chosen_as(Mode::Vertex)
+    }
+
+    pub fn edges(&self) -> Vec<Edge> {
+        self.chosen_as(Mode::Edge).into_iter().map(|e| self.edges[e as usize]).collect()
+    }
+
+    /// Caras seleccionadas: en los otros modos, las que tienen todo su contorno.
+    pub fn faces(&self) -> Vec<usize> {
+        self.chosen_as(Mode::Face).into_iter().map(|f| f as usize).collect()
+    }
+
+    /// De más a menos detalle solo quedan los elementos completos.
+    pub fn set_mode(&mut self, mode: Mode) {
+        let numbers = self.chosen_as(mode);
+        self.mode = mode;
+        self.selection = self.items(numbers);
+    }
+
+    pub fn select_faces(&mut self, faces: &[usize]) {
+        self.selection = Selection::of_faces(self.mode, &self.mesh, faces);
+    }
+
+    /// En modo cara pasa a modo arista, que sí puede mostrarlas.
+    pub fn select_edges(&mut self, edges: &[Edge]) {
+        if self.mode == Mode::Face {
+            self.mode = Mode::Edge;
+        }
+        self.selection = Selection::of_edges(self.mode, edges);
+    }
+
+    pub fn select_vertex(&mut self, vertex: Option<u32>) {
+        let vertex = vertex.filter(|_| self.mode == Mode::Vertex);
+        self.selection = Selection(vertex.into_iter().collect());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selection.0.is_empty()
+    }
+
+    /// Selecciona todo, o nada si ya había algo seleccionado.
+    pub fn toggle_all(&mut self) {
+        let count = match self.mode {
+            _ if !self.is_empty() => 0,
+            Mode::Vertex => self.mesh.positions.len(),
+            Mode::Edge => self.edges.len(),
+            Mode::Face => self.mesh.faces.len(),
+        };
+        self.selection = self.items((0..count as u32).collect());
+    }
+
+    /// Selecciona lo que hay bajo el ratón. Con `add` se suma a la selección, o
+    /// se quita si ya estaba.
+    pub fn click(&mut self, view: &Viewpoint, to_world: &Affine, add: bool) {
+        let found = self.pick(self.mode, view, to_world);
+        let mut numbers = if add { self.chosen_as(self.mode) } else { Vec::new() };
+        if let Some(found) = found {
+            match numbers.binary_search(&found) {
+                Ok(at) => _ = numbers.remove(at),
+                Err(at) => numbers.insert(at, found),
+            }
+        }
+        self.selection = self.items(numbers);
+    }
+
+    /// Marcas para saber qué elementos del modo actual se ven.
+    pub fn probes(&self, to_world: &Affine) -> Vec<Mark> {
+        marks(self.model(to_world).probes(self.mode))
+    }
+
+    /// Selecciona los elementos de `probes` que se ven y están en un recuadro de la
+    /// vista: izquierda, arriba, derecha y abajo.
+    pub fn select_seen(
+        &mut self,
+        to_world: &Affine,
+        seen: &[bool],
+        camera: &Camera,
+        size: (f32, f32),
+        area: [f32; 4],
+        add: bool,
+    ) {
+        let probes = self.model(to_world).probes(self.mode);
+        let mut numbers = if add { self.chosen_as(self.mode) } else { Vec::new() };
+        numbers.extend(select::inside(self.mode, &probes, seen, &native(camera), size.into(), area));
+        self.selection = self.items(Selection::of(numbers).0);
+    }
+
+    /// Posición del vértice visible más cercano al ratón, o la del propio ratón.
+    pub fn snap(&self, view: &Viewpoint, to_world: &Affine) -> (f32, f32) {
+        let found = self.pick(Mode::Vertex, view, to_world);
+        let place = |v: u32| {
+            let p = to_world.point(self.mesh.positions[v as usize]);
+            project(&view.camera, p, view.size.0, view.size.1)
+        };
+        found.and_then(place).unwrap_or(view.mouse)
+    }
+
+    fn pick(&self, mode: Mode, view: &Viewpoint, to_world: &Affine) -> Option<u32> {
+        let pointer = Pointer { camera: native(&view.camera), size: view.size.into(), mouse: view.mouse.into() };
+        self.model(to_world).pick(&pointer, mode)
+    }
+
+    // -------------------------------------------------------------- dibujo
+
+    /// Por triángulo, si pertenece a una cara seleccionada.
+    pub fn highlighted(&self) -> Vec<bool> {
+        self.model(&Affine::IDENTITY).lit(&self.chosen())
+    }
+
+    /// Lo que se dibuja encima de la malla.
+    pub fn marks(&self, to_world: &Affine) -> Vec<Mark> {
+        marks(self.model(to_world).marks(&self.chosen()))
+    }
+}

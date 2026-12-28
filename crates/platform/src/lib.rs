@@ -1,0 +1,112 @@
+//! Ventana, entrada, diálogos, tipografía y presentación de imágenes.
+//!
+//! El programa duerme hasta que llega un evento: en reposo no consume CPU.
+//! De momento solo hay implementación para Windows.
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Window, memory_use, rasterize_font, run};
+
+#[cfg(not(windows))]
+mod unsupported;
+#[cfg(not(windows))]
+pub use unsupported::{Window, memory_use, rasterize_font, run};
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Hay que dibujar y llamar a `Window::present`.
+    Redraw,
+    MouseMove { x: i32, y: i32, modifiers: Modifiers },
+    MouseDown { button: Button, x: i32, y: i32, modifiers: Modifiers },
+    MouseUp { button: Button, x: i32, y: i32 },
+    /// Positivo al alejar la rueda del usuario.
+    Wheel(f32, Modifiers),
+    Key(Key, Modifiers),
+    /// Letra escrita, con sus mayúsculas y acentos. Llega después de su `Key`.
+    Text(char),
+    FileDropped(PathBuf),
+    /// El usuario quiere cerrar; la ventana sigue abierta hasta `Window::close`.
+    CloseRequested,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// Letra mayúscula, cifra, `.` o `-`.
+    Char(char),
+    Home,
+    Escape,
+    Enter,
+    Delete,
+    Backspace,
+    Tab,
+    Space,
+    Up,
+    Down,
+    Left,
+    Right,
+    F2,
+    F3,
+    F12,
+    /// Cifra o punto del teclado numérico.
+    Pad(char),
+}
+
+/// Forma del puntero del ratón.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointer {
+    #[default]
+    Arrow,
+    /// Se arrastra a los lados, o arriba y abajo.
+    Wide,
+    Tall,
+    /// Se escribe.
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    Cancel,
+}
+
+/// Tipo de archivo de un diálogo.
+#[derive(Clone, Copy, Debug)]
+pub struct FileKind {
+    pub name: &'static str,
+    /// Sin punto. La primera se añade al guardar si falta.
+    pub extensions: &'static [&'static str],
+}
+
+/// Caracteres 32 a 255 (Latin-1), que cubren el español.
+#[derive(Clone, Debug, Default)]
+pub struct Font {
+    pub height: usize,
+    pub glyphs: Vec<Glyph>,
+    /// Opacidad de los `width * height` píxeles de cada letra, seguidos.
+    pub coverage: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Glyph {
+    /// Dónde empieza en `Font::coverage`.
+    pub start: u32,
+    pub width: u32,
+}

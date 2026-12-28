@@ -1,0 +1,1408 @@
+//! Rasterizador de la vista de trabajo. Se compila una vez por nivel de CPU.
+//!
+//! 1. Vértices: proyección a coordenadas de punto fijo.
+//! 2. Triángulos y marcas: descarte, recorte, sombreado y reparto en baldosas.
+//! 3. Baldosas: cada una se rellena en un búfer local que cabe en caché y se
+//!    copia a la imagen. Al ser disjuntas no hay bloqueos, y el resultado no
+//!    depende del número de hilos.
+//!
+//! La cobertura usa aristas enteras exactas con la regla superior-izquierda: dos
+//! triángulos que comparten arista no dejan huecos ni pintan dos veces.
+//!
+//! Quien llama reparte los trabajos entre hilos (`Table`). Los índices de las
+//! mallas se dan por buenos. Los búferes se conservan entre fotogramas.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const m = @import("math.zig");
+const Look = @import("look.zig").Look;
+const patterns = @import("look.zig");
+const surface = @import("plane.zig");
+const Buffer = @import("buffer.zig").Buffer;
+
+pub const panic = std.debug.simple_panic;
+
+const V = m.V;
+const P = m.P;
+const Uv = [2]f32;
+const splat = m.splat;
+const dot = m.dot;
+const cross = m.cross;
+
+const page = std.heap.page_allocator;
+const Error = error{OutOfMemory};
+
+const lanes = 8;
+const F = @Vector(lanes, f32);
+const I = @Vector(lanes, i32);
+const U = @Vector(lanes, u32);
+
+inline fn all(x: f32) F {
+    return @splat(x);
+}
+/// 0, 1, 2...
+const ramp: F = std.simd.iota(f32, lanes);
+const ramp_i: I = std.simd.iota(i32, lanes);
+
+// ------------------------------------------------------------------ frontera
+
+const tile_size = 64;
+const max_size = 16384;
+/// Unidad del byte que la pantalla ignora. Ahí se guarda de qué objeto
+/// seleccionado es cada píxel, o 0.
+const selected_unit: u32 = 0x0100_0000;
+const outline_color: u32 = 0x00FF_A028;
+
+const Level = extern struct { texels: [*]const u32, width: u32, height: u32 };
+
+const paint_none = 0;
+const paint_plain = 1;
+const paint_checker = 2;
+const paint_noise = 3;
+const paint_image = 4;
+
+/// Objeto que se dibuja. Debe coincidir con `Shape` en `src/raster.rs`.
+const Shape = extern struct {
+    positions: [*]const P,
+    position_count: usize,
+    triangles: [*]const [3]u32,
+    triangle_count: usize,
+    /// Por triángulo, o nulo.
+    uvs: ?[*]const [3]Uv,
+    /// Por triángulo, si se resalta; puede tener menos.
+    highlighted: [*]const u8,
+    highlighted_count: usize,
+    /// La imagen y sus reducciones.
+    levels: [*]const Level,
+    level_count: usize,
+    transform: m.Affine,
+    low: P,
+    high: P,
+    color: P,
+    look_color: P,
+    second: P,
+    average: P,
+    scale: f32,
+    paint: u32,
+    mapped: u32,
+    selected: u32,
+};
+
+/// Línea o punto sobre la imagen.
+const Mark = extern struct { from: P, to: P, color: u32, width: u8 };
+
+const PaintFn = *const fn (*const Span, [*]const f32, u32, [*]u32) callconv(.c) void;
+
+/// Tramo de píxeles de una superficie con dibujo; coincide con el de `trace.zig`.
+const Span = extern struct {
+    look: Look,
+    eye: P,
+    direction: P,
+    step: P,
+    normal: P,
+    uv: [2][4]f32,
+    average: P,
+    fade: f32,
+    level: f32,
+};
+
+const Frame = extern struct {
+    shapes: [*]const Shape,
+    shape_count: usize,
+    marks: [*]const Mark,
+    mark_count: usize,
+    /// Por marca: 1 si se ve algún píxel suyo.
+    seen: [*]u8,
+    pixels: [*]u32,
+    paint: PaintFn,
+    eye: P,
+    right: P,
+    up: P,
+    forward: P,
+    tan_half_fov: f32,
+    near: f32,
+    width: u32,
+    height: u32,
+    threads: u32,
+    cull: u32,
+    grid: u32,
+    /// En lugar de la imagen, escribe el índice de cada objeto más 1.
+    ids: u32,
+};
+
+/// Cuántos trabajos tiene cada fase; el contorno se hace en dos.
+const Plan = extern struct { vertices: usize, triangles: usize, marks: usize, tiles: usize, outline: usize };
+
+const Table = extern struct {
+    create: *const fn () callconv(.c) ?*Raster,
+    destroy: *const fn (*Raster) callconv(.c) void,
+    /// Falso si no hay memoria. Lo que indica `Frame` debe durar hasta el final.
+    begin: *const fn (*Raster, *const Frame, *Plan) callconv(.c) bool,
+    vertices: *const fn (*Raster, usize) callconv(.c) void,
+    triangles: *const fn (*Raster, usize) callconv(.c) void,
+    marks: *const fn (*Raster, usize) callconv(.c) void,
+    tile: *const fn (*Raster, usize) callconv(.c) void,
+    find_outline: *const fn (*Raster, usize) callconv(.c) void,
+    draw_outline: *const fn (*Raster, usize) callconv(.c) void,
+    /// Triángulos que han sobrevivido al descarte.
+    drawn: *const fn (*const Raster) callconv(.c) usize,
+};
+
+const table: Table = .{
+    .create = create,
+    .destroy = destroy,
+    .begin = begin,
+    .vertices = projectBatch,
+    .triangles = fillChunk,
+    .marks = fillMarks,
+    .tile = drawTile,
+    .find_outline = findOutline,
+    .draw_outline = drawOutline,
+    .drawn = drawn,
+};
+
+comptime {
+    const wide = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+    @export(&table, .{ .name = if (wide) "edilpir_raster_v3" else "edilpir_raster_base" });
+}
+
+// ------------------------------------------------------------------ memoria
+
+/// Qué elementos tocan cada baldosa. Primero se apuntan todos y luego se
+/// ordenan contando, así que no hay una lista por baldosa.
+const Bins = struct {
+    /// Baldosas de cada elemento: primera y última columna y fila, en bytes.
+    ranges: Buffer([4]u8) = .{},
+    starts: Buffer(u32) = .{},
+    items: Buffer(u32) = .{},
+
+    fn sort(b: *Bins, columns: usize, tiles: usize) Error!void {
+        try b.starts.resize(tiles + 2);
+        const starts = b.starts.items;
+        @memset(starts, 0);
+        for (b.ranges.items) |r| {
+            var row: usize = r[2];
+            while (row <= r[3]) : (row += 1) {
+                for (starts[row * columns + r[0] + 2 ..][0 .. @as(usize, r[1]) - r[0] + 1]) |*s| s.* += 1;
+            }
+        }
+        for (2..starts.len) |i| starts[i] += starts[i - 1];
+        try b.items.resize(starts[tiles + 1]);
+        for (b.ranges.items, 0..) |r, i| {
+            var row: usize = r[2];
+            while (row <= r[3]) : (row += 1) {
+                for (starts[row * columns + r[0] + 1 ..][0 .. @as(usize, r[1]) - r[0] + 1]) |*s| {
+                    b.items.items[s.*] = @intCast(i);
+                    s.* += 1;
+                }
+            }
+        }
+    }
+    fn of(b: *const Bins, tile: usize) []const u32 {
+        return b.items.items[b.starts.items[tile]..b.starts.items[tile + 1]];
+    }
+    fn free(b: *Bins) void {
+        b.ranges.free();
+        b.starts.free();
+        b.items.free();
+    }
+};
+
+/// Triángulos de un lote.
+const Chunk = struct {
+    triangles: Buffer(Triangle) = .{},
+    bins: Bins = .{},
+    painted: Buffer(Painted) = .{},
+    painted_bins: Bins = .{},
+    /// Si faltó memoria se queda vacío.
+    ready: bool = false,
+};
+
+const MarkChunk = struct {
+    marks: Buffer(ScreenMark) = .{},
+    bins: Bins = .{},
+    ready: bool = false,
+};
+
+/// Objeto que puede verse, con dónde empiezan sus datos en los búferes.
+const Visible = struct { index: u32, first_vertex: usize, first_triangle: usize };
+
+const Batch = struct { visible: u32, first: usize, count: usize };
+const batch_size = 8192;
+const mark_batch = 8192;
+
+const Raster = struct {
+    frame: Frame,
+    view: View,
+    columns: usize,
+    rows: usize,
+    triangle_count: usize,
+    chunk_size: usize,
+    vertices: Buffer(Vertex) = .{},
+    visible: Buffer(Visible) = .{},
+    batches: Buffer(Batch) = .{},
+    chunks: Buffer(Chunk) = .{},
+    mark_chunks: Buffer(MarkChunk) = .{},
+    /// Por objeto, la cámara vista desde él; vacío si ninguno lleva dibujo.
+    places: Buffer(Place) = .{},
+    /// Un bit por píxel, por filas de palabras completas.
+    outline: Buffer(u64) = .{},
+
+    fn shape(r: *const Raster, i: u32) *const Shape {
+        return &r.frame.shapes[i];
+    }
+};
+
+fn create() callconv(.c) ?*Raster {
+    const r = page.create(Raster) catch return null;
+    r.* = .{ .frame = undefined, .view = undefined, .columns = 0, .rows = 0, .triangle_count = 0, .chunk_size = 1 };
+    return r;
+}
+
+fn destroy(r: *Raster) callconv(.c) void {
+    for (r.chunks.room) |*c| {
+        c.triangles.free();
+        c.bins.free();
+        c.painted.free();
+        c.painted_bins.free();
+    }
+    for (r.mark_chunks.room) |*c| {
+        c.marks.free();
+        c.bins.free();
+    }
+    r.vertices.free();
+    r.visible.free();
+    r.batches.free();
+    r.chunks.free();
+    r.mark_chunks.free();
+    r.places.free();
+    r.outline.free();
+    page.destroy(r);
+}
+
+/// Los elementos nuevos de una lista de lotes empiezan vacíos; los de antes
+/// conservan su memoria aunque ahora sobren.
+fn lots(comptime T: type, list: *Buffer(T), count: usize) Error!void {
+    const old = list.room.len;
+    list.items = list.room;
+    try list.reserve(count);
+    for (list.room[old..]) |*c| c.* = .{};
+    list.items = list.room[0..count];
+}
+
+fn begin(r: *Raster, frame: *const Frame, plan: *Plan) callconv(.c) bool {
+    prepare(r, frame, plan) catch return false;
+    return true;
+}
+
+fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
+    r.frame = frame.*;
+    r.view = View.init(frame);
+    r.columns = std.math.divCeil(usize, frame.width, tile_size) catch unreachable;
+    r.rows = std.math.divCeil(usize, frame.height, tile_size) catch unreachable;
+    r.visible.clear();
+    r.batches.clear();
+    var vertices: usize = 0;
+    var triangles: usize = 0;
+    var painted = false;
+    var outlined = false;
+    for (frame.shapes[0..frame.shape_count], 0..) |*s, i| {
+        painted = painted or s.paint != paint_none;
+        outlined = outlined or s.selected != 0;
+        if (s.position_count == 0 or !r.view.maySee(s)) continue;
+        var first: usize = 0;
+        while (first < s.position_count) : (first += batch_size) {
+            const count = @min(batch_size, s.position_count - first);
+            try r.batches.push(.{ .visible = @intCast(r.visible.items.len), .first = first, .count = count });
+        }
+        try r.visible.push(.{ .index = @intCast(i), .first_vertex = vertices, .first_triangle = triangles });
+        vertices += s.position_count;
+        triangles += s.triangle_count;
+    }
+    try r.vertices.resize(vertices);
+    r.triangle_count = triangles;
+    const count = @max(@min(frame.threads * 4, (triangles + 511) / 512), 1);
+    r.chunk_size = @max((triangles + count - 1) / count, 1);
+    try lots(Chunk, &r.chunks, count);
+    try lots(MarkChunk, &r.mark_chunks, (frame.mark_count + mark_batch - 1) / mark_batch);
+    @memset(frame.seen[0..frame.mark_count], 0);
+    r.places.clear();
+    if (painted and frame.ids == 0) {
+        try r.places.reserve(frame.shape_count);
+        const base = Place.Rays.init(&r.view);
+        for (frame.shapes[0..frame.shape_count]) |*s| try r.places.push(Place.init(s, &base));
+    }
+    const has_outline = outlined and frame.ids == 0;
+    const words = (@as(usize, frame.width) + 63) / 64;
+    if (has_outline) try r.outline.resize(words * frame.height);
+    plan.* = .{
+        .vertices = r.batches.items.len,
+        .triangles = count,
+        .marks = r.mark_chunks.items.len,
+        .tiles = r.columns * r.rows,
+        .outline = if (has_outline) (frame.height + outline_rows - 1) / outline_rows else 0,
+    };
+}
+
+fn drawn(r: *const Raster) callconv(.c) usize {
+    var count: usize = 0;
+    for (r.chunks.items) |c| count += c.triangles.items.len;
+    return count;
+}
+
+// ------------------------------------------------------------------ proyección
+
+const subpixel_bits = 8;
+const one = 1 << subpixel_bits;
+const half_pixel = one / 2;
+
+/// Un triángulo solo se recorta por los lados si sobresale más de `guard` veces
+/// de la vista. Con `max_size` acota las coordenadas a 2^27, de modo que las
+/// funciones de arista caben de sobra en 64 bits.
+const guard = 64.0;
+
+const code_left = 1;
+const code_right = 2;
+const code_bottom = 4;
+const code_top = 8;
+const code_near = 16;
+const code_guard = 32;
+const code_outside = code_left | code_right | code_bottom | code_top | code_near;
+
+const Vertex = struct {
+    /// X, Y y W, antes de dividir.
+    clip: P,
+    /// Punto fijo; solo vale si `code` no exige recorte.
+    x: i32,
+    y: i32,
+    /// `near / w`: 1 en el plano cercano, 0 en el infinito.
+    z: f32,
+    code: u32,
+};
+
+/// Al entero más cercano, y al par en los empates. Lo que no cabe da un número
+/// cualquiera, sin más consecuencias.
+inline fn fixed(v: f32) i32 {
+    const shifted = @as(f64, v) + 6755399441055744.0; // 2^52 + 2^51
+    return @truncate(@as(i64, @bitCast(shifted)));
+}
+
+/// De un número cualquiera a un entero entre `low` y `high`, quitando decimales.
+inline fn whole(v: f32, low: i32, high: i32) i32 {
+    // Al revés de lo habitual para que NaN acabe en `low`.
+    return @intFromFloat(@min(@max(v, @as(f32, @floatFromInt(low))), @as(f32, @floatFromInt(high))));
+}
+
+const View = struct {
+    camera: Frame,
+    eye: V,
+    right: V,
+    up: V,
+    forward: V,
+    near: f32,
+    light: V,
+    /// Tamaño en unidades de punto fijo.
+    wide: f32,
+    tall: f32,
+
+    fn init(f: *const Frame) View {
+        const aspect = @as(f32, @floatFromInt(f.width)) / @as(f32, @floatFromInt(f.height));
+        const right: V = f.right;
+        const up: V = f.up;
+        const forward: V = f.forward;
+        return .{
+            .camera = f.*,
+            .eye = f.eye,
+            .right = right * splat(1.0 / (f.tan_half_fov * aspect)),
+            .up = up * splat(1.0 / f.tan_half_fov),
+            .forward = forward,
+            .near = f.near,
+            .light = m.normalize(up * splat(0.6) - right * splat(0.45) - forward),
+            .wide = @floatFromInt(f.width * one),
+            .tall = @floatFromInt(f.height * one),
+        };
+    }
+
+    inline fn project(s: *const View, p: V) Vertex {
+        const d = p - s.eye;
+        return s.toScreen(.{ dot(d, s.right), dot(d, s.up), dot(d, s.forward) });
+    }
+
+    inline fn toScreen(s: *const View, at: P) Vertex {
+        const x, const y, const w = at;
+        var code: u32 = 0;
+        code |= if (x < -w) code_left else 0;
+        code |= if (x > w) code_right else 0;
+        code |= if (y < -w) code_bottom else 0;
+        code |= if (y > w) code_top else 0;
+        // Negado para que un NaN también quede fuera.
+        code |= if (!(w >= s.near)) code_near else 0;
+        code |= if (@max(@abs(x), @abs(y)) > guard * w) code_guard else 0;
+        const inv = 1.0 / w;
+        return .{
+            .clip = at,
+            .x = fixed((0.5 + 0.5 * x * inv) * s.wide),
+            .y = fixed((0.5 - 0.5 * y * inv) * s.tall),
+            .z = s.near * inv,
+            .code = code,
+        };
+    }
+
+    /// Falso solo si la caja del objeto queda entera fuera de la vista.
+    fn maySee(s: *const View, shape: *const Shape) bool {
+        var every: u32 = code_outside;
+        for (0..8) |i| {
+            const p: V = .{
+                if (i & 1 == 0) shape.low[0] else shape.high[0],
+                if (i & 2 == 0) shape.low[1] else shape.high[1],
+                if (i & 4 == 0) shape.low[2] else shape.high[2],
+            };
+            every &= s.project(m.point(&shape.transform, p)).code;
+        }
+        return every == 0;
+    }
+
+    /// Iluminación de una cara, de 0 a 255. `normal` va sin normalizar y `at` es
+    /// un punto suyo, en el mundo.
+    inline fn shade(s: *const View, normal: V, at: V) f32 {
+        const length2 = dot(normal, normal);
+        const scale = if (length2 > 0) 1.0 / @sqrt(length2) else 0;
+        const sign = if (dot(normal, s.eye - at) < 0) -scale else scale;
+        const diffuse = @min(@max(dot(normal, s.light) * sign, 0), 1);
+        // La raíz aproxima la codificación sRGB.
+        return @sqrt(0.12 + 0.88 * diffuse) * 255.0;
+    }
+
+    /// Segmento recortado a la vista, con extremos (x, y, profundidad) en píxeles.
+    fn segment(s: *const View, from: P, to: P) ?[2]P {
+        const D = @Vector(3, f64);
+        const near: f64 = s.near;
+        var ends: [2]D = undefined;
+        for (&ends, [2]P{ from, to }) |*e, p| {
+            const d = @as(V, p) - s.eye;
+            e.* = .{ dot(d, s.right), dot(d, s.up), dot(d, s.forward) };
+        }
+        const a = ends[0];
+        const b = ends[1];
+        // Distancias a los cinco planos: el cercano y los cuatro lados.
+        const da = [5]f64{ a[2] - near, a[2] - a[0], a[2] + a[0], a[2] - a[1], a[2] + a[1] };
+        const db = [5]f64{ b[2] - near, b[2] - b[0], b[2] + b[0], b[2] - b[1], b[2] + b[1] };
+        var t0: f64 = 0;
+        var t1: f64 = 1;
+        for (da, db) |p, q| {
+            if (p >= 0 and q >= 0) continue;
+            if (!(p >= 0) and !(q >= 0)) return null;
+            const t = p / (p - q);
+            if (p >= 0) t1 = @min(t1, t) else t0 = @max(t0, t);
+        }
+        if (t0 > t1) return null;
+        const width: f64 = @floatFromInt(s.camera.width);
+        const height: f64 = @floatFromInt(s.camera.height);
+        var out: [2]P = undefined;
+        for (&out, [2]f64{ t0, t1 }) |*o, t| {
+            const p = a + (b - a) * @as(D, @splat(t));
+            const inv = 1.0 / @max(p[2], near);
+            o.* = .{
+                @floatCast((0.5 + 0.5 * p[0] * inv) * width),
+                @floatCast((0.5 - 0.5 * p[1] * inv) * height),
+                @floatCast(near * inv),
+            };
+        }
+        return out;
+    }
+};
+
+fn projectBatch(r: *Raster, job: usize) callconv(.c) void {
+    const batch = r.batches.items[job];
+    const visible = r.visible.items[batch.visible];
+    const s = r.shape(visible.index);
+    const view = r.view;
+    const transform = s.transform;
+    const out = r.vertices.items[visible.first_vertex + batch.first ..][0..batch.count];
+    for (out, s.positions[batch.first..][0..batch.count]) |*o, p| o.* = view.project(m.point(&transform, p));
+}
+
+// ------------------------------------------------------------------ triángulos
+
+/// Aristas de un triángulo evaluadas en el centro de un píxel. Un valor negativo
+/// significa fuera; las tres deben ser no negativas.
+const Edges = struct {
+    value: [3]i64,
+    /// Cambio al avanzar un píxel en X y en Y.
+    step_x: [3]i64,
+    step_y: [3]i64,
+
+    inline fn at(xs: *const [3]i32, ys: *const [3]i32, x: usize, y: usize) Edges {
+        const px = (@as(i64, @intCast(x)) << subpixel_bits) + half_pixel;
+        const py = (@as(i64, @intCast(y)) << subpixel_bits) + half_pixel;
+        var e: Edges = undefined;
+        inline for (0..3) |i| {
+            const j = (i + 1) % 3;
+            const ax: i64 = xs[i];
+            const ay: i64 = ys[i];
+            const dx = xs[j] - ax;
+            const dy = ys[j] - ay;
+            // Un centro justo sobre la arista solo cuenta si es superior o izquierda.
+            const owns = dy < 0 or (dy == 0 and dx > 0);
+            e.value[i] = dx * (py - ay) - dy * (px - ax) - @intFromBool(!owns);
+            e.step_x[i] = -dy << subpixel_bits;
+            e.step_y[i] = dx << subpixel_bits;
+        }
+        return e;
+    }
+
+    inline fn inside(e: *const Edges, x: i64, y: i64) bool {
+        var signs: i64 = 0;
+        inline for (0..3) |i| signs |= e.value[i] + e.step_x[i] * x + e.step_y[i] * y;
+        return signs >= 0;
+    }
+
+    /// Si contiene algún centro de un bloque de hasta 2x2 píxeles.
+    inline fn touches(e: *const Edges, wide: bool, tall: bool) bool {
+        return e.inside(0, 0) or (wide and e.inside(1, 0)) or
+            (tall and (e.inside(0, 1) or (wide and e.inside(1, 1))));
+    }
+};
+
+/// Triángulo listo para rasterizar, con área positiva en pantalla.
+const Triangle = struct {
+    x: [3]i32,
+    y: [3]i32,
+    /// Píxeles cubiertos por la caja envolvente, extremos incluidos.
+    min_x: u16,
+    min_y: u16,
+    max_x: u16,
+    max_y: u16,
+    /// Profundidad en el centro del píxel (`min_x`, `min_y`) y sus gradientes.
+    z: f32,
+    dz_dx: f32,
+    dz_dy: f32,
+    z_min: f32,
+    z_max: f32,
+    color: u32,
+
+    /// `null` si es degenerado, no cubre ningún centro de píxel o es una cara
+    /// trasera que se debe descartar.
+    inline fn init(a: *const Vertex, b_: *const Vertex, c_: *const Vertex, cull: bool, width: i32, height: i32) ?Triangle {
+        const min_x = @max((@min(a.x, b_.x, c_.x) + half_pixel - 1) >> subpixel_bits, 0);
+        const min_y = @max((@min(a.y, b_.y, c_.y) + half_pixel - 1) >> subpixel_bits, 0);
+        const max_x = @min((@max(a.x, b_.x, c_.x) - half_pixel) >> subpixel_bits, width - 1);
+        const max_y = @min((@max(a.y, b_.y, c_.y) - half_pixel) >> subpixel_bits, height - 1);
+        if (min_x > max_x or min_y > max_y) return null;
+
+        var area = @as(i64, b_.x - a.x) * (c_.y - a.y) - @as(i64, b_.y - a.y) * (c_.x - a.x);
+        // Las caras frontales son antihorarias; con Y hacia abajo, área negativa.
+        if (area == 0 or (cull and area > 0)) return null;
+        const b, const c = if (area < 0) .{ c_, b_ } else .{ b_, c_ };
+        area = @intCast(@abs(area));
+        var t: Triangle = undefined;
+        t.x = .{ a.x, b.x, c.x };
+        t.y = .{ a.y, b.y, c.y };
+        // En mallas densas, muchos triángulos caen entre centros de píxel.
+        if (max_x - min_x <= 1 and max_y - min_y <= 1) {
+            const edges = Edges.at(&t.x, &t.y, @intCast(min_x), @intCast(min_y));
+            if (!edges.touches(max_x > min_x, max_y > min_y)) return null;
+        }
+
+        // En 64 bits: en triángulos enormes la referencia queda lejos de `a`.
+        const scale = 1.0 / @as(f64, @floatFromInt(area));
+        const z1: f64 = b.z - a.z;
+        const z2: f64 = c.z - a.z;
+        const dz_dx = (z1 * wideReal(c.y - a.y) - z2 * wideReal(b.y - a.y)) * scale;
+        const dz_dy = (z2 * wideReal(b.x - a.x) - z1 * wideReal(c.x - a.x)) * scale;
+        const z = a.z + dz_dx * wideReal(min_x * one + half_pixel - a.x) + dz_dy * wideReal(min_y * one + half_pixel - a.y);
+        t.min_x = @intCast(min_x);
+        t.min_y = @intCast(min_y);
+        t.max_x = @intCast(max_x);
+        t.max_y = @intCast(max_y);
+        t.z = @floatCast(z);
+        t.dz_dx = @floatCast(dz_dx * one);
+        t.dz_dy = @floatCast(dz_dy * one);
+        t.z_min = @min(a.z, b.z, c.z);
+        t.z_max = @max(a.z, b.z, c.z);
+        t.color = 0;
+        return t;
+    }
+
+    inline fn tiles(t: *const Triangle) [4]u8 {
+        return .{
+            @intCast(t.min_x / tile_size), @intCast(t.max_x / tile_size),
+            @intCast(t.min_y / tile_size), @intCast(t.max_y / tile_size),
+        };
+    }
+};
+
+/// Triángulo que además lleva dibujo.
+const Painted = struct {
+    /// Posición en `Chunk.triangles` y en la lista de objetos.
+    triangle: u32,
+    shape: u32,
+    /// Triángulo de la malla del que procede.
+    source: u32,
+    /// En el espacio del objeto, sin normalizar.
+    normal: P,
+    level: f32,
+};
+
+fn fillChunk(r: *Raster, job: usize) callconv(.c) void {
+    const chunk = &r.chunks.items[job];
+    chunk.ready = false;
+    chunk.triangles.clear();
+    chunk.bins.ranges.clear();
+    chunk.painted.clear();
+    chunk.painted_bins.ranges.clear();
+    fillTriangles(r, chunk, job) catch return;
+    chunk.ready = true;
+}
+
+fn fillTriangles(r: *Raster, chunk: *Chunk, job: usize) Error!void {
+    // El lote cuenta los triángulos de todos los objetos seguidos.
+    const from = @min(job * r.chunk_size, r.triangle_count);
+    const to = @min(from + r.chunk_size, r.triangle_count);
+    try chunk.triangles.reserve((to - from) / 2);
+    for (r.visible.items) |v| {
+        const s = r.shape(v.index);
+        if (v.first_triangle >= to) break;
+        if (v.first_triangle + s.triangle_count <= from) continue;
+        const first = from -| v.first_triangle;
+        const end = @min(to - v.first_triangle, s.triangle_count);
+        try fillShape(r, chunk, s, v, first, end);
+    }
+    try chunk.bins.sort(r.columns, r.columns * r.rows);
+    if (r.places.items.len > 0) try chunk.painted_bins.sort(r.columns, r.columns * r.rows);
+}
+
+const highlight = [3]f32{ 1.0, 0.62, 0.2 };
+
+/// Lo que comparten los triángulos de un objeto.
+const Coat = struct {
+    index: u32,
+    transform: m.Affine,
+    /// Cofactores: llevan normales al mundo sin invertir nada.
+    normals: [3]V,
+    mirrored: bool,
+    color: V,
+    bright: V,
+    mark: u32,
+    cull: bool,
+    ids: bool,
+    paint: bool,
+    width: i32,
+    height: i32,
+};
+
+fn fillShape(r: *Raster, chunk: *Chunk, s: *const Shape, v: Visible, first: usize, end: usize) Error!void {
+    const x: V = s.transform[0];
+    const y: V = s.transform[1];
+    const z: V = s.transform[2];
+    const f = &r.frame;
+    const color = @sqrt(@min(@max(@as(V, s.color), splat(0)), splat(1)));
+    const coat: Coat = .{
+        .index = v.index,
+        .transform = s.transform,
+        .normals = .{ cross(y, z), cross(z, x), cross(x, y) },
+        .mirrored = dot(x, cross(y, z)) < 0,
+        .color = color,
+        .bright = color * splat(0.35) + @as(V, highlight) * splat(0.65),
+        // Dos objetos seleccionados vecinos deben distinguirse.
+        .mark = if (s.selected != 0) (v.index % 255 + 1) * selected_unit else 0,
+        .cull = f.cull != 0,
+        .ids = f.ids != 0,
+        .paint = s.paint != paint_none,
+        .width = @intCast(f.width),
+        .height = @intCast(f.height),
+    };
+    const vertices = r.vertices.items[v.first_vertex..][0..s.position_count];
+    for (s.triangles[first..end], first..) |own, number| {
+        const a = &vertices[own[0]];
+        const b = &vertices[own[1]];
+        const c = &vertices[own[2]];
+        if (a.code & b.code & c.code & code_outside != 0) continue;
+        if ((a.code | b.code | c.code) & (code_near | code_guard) == 0) {
+            try push(r, chunk, s, &coat, .{ a, b, c }, number);
+            continue;
+        }
+        var polygon: [8]P = undefined;
+        const count = clip(r.view.near, .{ a.clip, b.clip, c.clip }, &polygon);
+        if (count < 3) continue;
+        var corners: [8]Vertex = undefined;
+        for (corners[0..count], polygon[0..count]) |*o, p| o.* = r.view.toScreen(p);
+        for (2..count) |i| try push(r, chunk, s, &coat, .{ &corners[0], &corners[i - 1], &corners[i] }, number);
+    }
+}
+
+inline fn push(r: *Raster, chunk: *Chunk, s: *const Shape, coat: *const Coat, v: [3]*const Vertex, number: usize) Error!void {
+    const b, const c = if (coat.mirrored) .{ v[2], v[1] } else .{ v[1], v[2] };
+    var t = Triangle.init(v[0], b, c, coat.cull, coat.width, coat.height) orelse return;
+    const tiles = t.tiles();
+    if (coat.ids) {
+        t.color = coat.index + 1;
+    } else {
+        const own = s.triangles[number];
+        const p: V = s.positions[own[0]];
+        const n = cross(@as(V, s.positions[own[1]]) - p, @as(V, s.positions[own[2]]) - p);
+        const lit = number < s.highlighted_count and s.highlighted[number] != 0;
+        const color = if (lit) coat.bright else coat.color;
+        const world = coat.normals[0] * splat(n[0]) + coat.normals[1] * splat(n[1]) + coat.normals[2] * splat(n[2]);
+        const level = r.view.shade(world, m.point(&coat.transform, p));
+        if (coat.paint and !lit) {
+            try chunk.painted.push(.{
+                .triangle = @intCast(chunk.triangles.items.len),
+                .shape = coat.index,
+                .source = @intCast(number),
+                .normal = n,
+                .level = level,
+            });
+            try chunk.painted_bins.ranges.push(tiles);
+        }
+        // `color` ya lleva aplicada la raíz.
+        const bytes: [3]u32 = @as(@Vector(3, u32), @intFromFloat(color * splat(level)));
+        t.color = bytes[0] << 16 | bytes[1] << 8 | bytes[2] | coat.mark;
+    }
+    try chunk.triangles.push(t);
+    try chunk.bins.ranges.push(tiles);
+}
+
+/// Distancia de un punto a uno de los cinco planos de recorte.
+inline fn beyond(plane: usize, near: f32, v: P) f32 {
+    // Algo menos que `guard`, para que el redondeo no devuelva puntos fuera.
+    const limit = guard * 0.99;
+    return switch (plane) {
+        0 => v[2] - near,
+        1 => limit * v[2] - v[0],
+        2 => limit * v[2] + v[0],
+        3 => limit * v[2] - v[1],
+        else => limit * v[2] + v[1],
+    };
+}
+
+/// Recorte de Sutherland-Hodgman. Cada plano añade como mucho un vértice, así que
+/// 8 bastan.
+fn clip(near: f32, triangle: [3]P, polygon: *[8]P) usize {
+    polygon[0..3].* = triangle;
+    var count: usize = 3;
+    for (0..5) |plane| {
+        const input = polygon.*;
+        var out: usize = 0;
+        for (0..count) |k| {
+            var p = input[k];
+            var q = input[(k + 1) % count];
+            var dp = beyond(plane, near, p);
+            var dq = beyond(plane, near, q);
+            if (dp >= 0) {
+                polygon[out] = p;
+                out += 1;
+            }
+            if ((dp >= 0) == (dq >= 0)) continue;
+            // Siempre de dentro a fuera: así dos triángulos que comparten arista
+            // calculan exactamente el mismo punto.
+            if (!(dp >= 0)) {
+                std.mem.swap(P, &p, &q);
+                std.mem.swap(f32, &dp, &dq);
+            }
+            const t = dp / (dp - dq);
+            var at: P = @as(V, p) + (@as(V, q) - @as(V, p)) * splat(t);
+            at[2] = if (plane == 0) near else @max(at[2], near);
+            polygon[out] = at;
+            out += 1;
+        }
+        count = out;
+        if (count < 3) return 0;
+    }
+    return count;
+}
+
+// ------------------------------------------------------------------ marcas
+
+/// Acerca un poco las marcas para que no las tape la superficie que recorren.
+const bias = 1.004;
+
+const ScreenMark = struct { from: P, to: P, color: u32, width: i32, index: u32 };
+
+fn fillMarks(r: *Raster, job: usize) callconv(.c) void {
+    const chunk = &r.mark_chunks.items[job];
+    chunk.ready = false;
+    chunk.marks.clear();
+    chunk.bins.ranges.clear();
+    placeMarks(r, chunk, job) catch return;
+    chunk.ready = true;
+}
+
+fn placeMarks(r: *Raster, chunk: *MarkChunk, job: usize) Error!void {
+    const first = job * mark_batch;
+    const end = @min(first + mark_batch, r.frame.mark_count);
+    for (r.frame.marks[first..end], first..) |mark, index| {
+        const from, const to = r.view.segment(mark.from, mark.to) orelse continue;
+        const margin: f32 = @floatFromInt(mark.width);
+        const spot = struct {
+            fn spot(v: f32, count: usize) u8 {
+                return @intCast(@min(@divTrunc(whole(v, 0, max_size), tile_size), @as(i32, @intCast(count - 1))));
+            }
+        }.spot;
+        try chunk.bins.ranges.push(.{
+            spot(@min(from[0], to[0]) - margin, r.columns),
+            spot(@max(from[0], to[0]) + margin, r.columns),
+            spot(@min(from[1], to[1]) - margin, r.rows),
+            spot(@max(from[1], to[1]) + margin, r.rows),
+        });
+        try chunk.marks.push(.{ .from = from, .to = to, .color = mark.color, .width = mark.width, .index = @intCast(index) });
+    }
+    try chunk.bins.sort(r.columns, r.columns * r.rows);
+}
+
+/// Avanza píxel a píxel por el eje más largo y evalúa en el centro de cada uno,
+/// así que el redondeo no puede dejar huecos. Devuelve si algo queda a la vista.
+fn drawMark(tile: *Tile, mark: *const ScreenMark) bool {
+    const far = 1 << 20;
+    const delta = [2]f32{ mark.to[0] - mark.from[0], mark.to[1] - mark.from[1] };
+    const long: usize = @intFromBool(@abs(delta[1]) > @abs(delta[0]));
+    const origin = [2]i32{ @intCast(tile.ox), @intCast(tile.oy) };
+    const size = [2]i32{ @intCast(tile.w), @intCast(tile.h) };
+    const width = mark.width;
+    const a = whole(@min(mark.from[long], mark.to[long]), -far, far);
+    const b = whole(@max(mark.from[long], mark.to[long]), -far, far);
+    // Solo los píxeles cuyo grosor puede tocar la baldosa.
+    var pixel = @max(a, origin[long] - width);
+    const last = @min(b, origin[long] + size[long] + width);
+    var seen = false;
+    while (pixel <= last) : (pixel += 1) {
+        const s = (@as(f32, @floatFromInt(pixel)) + 0.5 - mark.from[long]) / delta[long];
+        const t = if (std.math.isFinite(s)) @min(@max(s, 0), 1) else 0;
+        var at: [2]i32 = undefined;
+        for (&at, 0..) |*o, i| o.* = whole(mark.from[i] + delta[i] * t, -far, far);
+        at[long] = pixel;
+        const z = (mark.from[2] + (mark.to[2] - mark.from[2]) * t) * bias;
+        const x = at[0] - @divTrunc(width, 2) - origin[0];
+        const y = at[1] - @divTrunc(width, 2) - origin[1];
+        var row = @max(y, 0);
+        while (row < @min(y + width, size[1])) : (row += 1) {
+            var column = @max(x, 0);
+            while (column < @min(x + width, size[0])) : (column += 1) {
+                const color = &tile.color[@intCast(row)][@intCast(column)];
+                if (!(z >= tile.depth[@intCast(row)][@intCast(column)])) continue;
+                seen = true;
+                color.* = color.* & 0xFF00_0000 | mark.color;
+            }
+        }
+    }
+    return seen;
+}
+
+// ------------------------------------------------------------------ baldosas
+
+const Tile = struct {
+    ox: usize,
+    oy: usize,
+    w: usize,
+    h: usize,
+    color: [tile_size][tile_size]u32,
+    /// `near / w`: mayor es más cerca.
+    depth: [tile_size][tile_size]f32,
+};
+
+fn drawTile(r: *Raster, index: usize) callconv(.c) void {
+    const f = &r.frame;
+    var tile: Tile = undefined;
+    tile.ox = index % r.columns * tile_size;
+    tile.oy = index / r.columns * tile_size;
+    tile.w = @min(tile_size, f.width - tile.ox);
+    tile.h = @min(tile_size, f.height - tile.oy);
+    for (&tile.color, 0..) |*row, y| @memset(row, if (f.ids != 0) 0 else background(tile.oy + y, f.height));
+    @memset(std.mem.asBytes(&tile.depth), 0);
+    for (r.chunks.items) |*chunk| {
+        if (!chunk.ready) continue;
+        for (chunk.bins.of(index)) |i| fillTriangle(&tile, &chunk.triangles.items[i]);
+    }
+    if (r.places.items.len > 0) for (r.chunks.items) |*chunk| {
+        if (!chunk.ready) continue;
+        for (chunk.painted_bins.of(index)) |i| {
+            const painted = &chunk.painted.items[i];
+            paintTriangle(r, &tile, &chunk.triangles.items[painted.triangle], painted);
+        }
+    };
+    if (f.grid != 0 and f.ids == 0) drawGrid(&tile, &r.view);
+    for (r.mark_chunks.items) |*chunk| {
+        if (!chunk.ready) continue;
+        for (chunk.bins.of(index)) |i| {
+            const mark = &chunk.marks.items[i];
+            // Varias baldosas pueden ver la misma marca a la vez.
+            if (drawMark(&tile, mark)) @atomicStore(u8, &f.seen[mark.index], 1, .monotonic);
+        }
+    }
+    for (tile.color[0..tile.h], tile.oy..) |*row, y| {
+        @memcpy(f.pixels[y * f.width + tile.ox ..][0..tile.w], row[0..tile.w]);
+    }
+}
+
+fn background(y: usize, height: u32) u32 {
+    const t = @as(f32, @floatFromInt(y)) / @as(f32, @floatFromInt(height));
+    var color: u32 = 0;
+    for ([3][2]f32{ .{ 58, 26 }, .{ 62, 27 }, .{ 70, 31 } }) |c| {
+        color = color << 8 | @as(u32, @intCast(whole(c[0] + (c[1] - c[0]) * t, 0, 255)));
+    }
+    return color;
+}
+
+/// Tramo exacto de `0..=last` en el que las tres aristas son no negativas.
+inline fn span(edge: *const [3]i64, step: *const [3]i64, last: i64) ?[2]usize {
+    var lo: i64 = 0;
+    var hi = last;
+    inline for (0..3) |i| {
+        const e = edge[i];
+        const s = step[i];
+        const starts = e >= 0;
+        const ends = e + s * last >= 0;
+        if (!starts and !ends) return null;
+        if (!starts) lo = @max(lo, @divTrunc(-e + s - 1, s));
+        if (!ends) hi = @min(hi, @divTrunc(e, -s));
+    }
+    return if (lo <= hi) .{ @intCast(lo), @intCast(hi) } else null;
+}
+
+/// Parte de un triángulo dentro de una baldosa, en píxeles de la imagen.
+const Box = struct {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+
+    inline fn init(tile: *const Tile, t: *const Triangle) ?Box {
+        const b: Box = .{
+            .x0 = @max(t.min_x, tile.ox),
+            .x1 = @min(t.max_x, tile.ox + tile.w - 1),
+            .y0 = @max(t.min_y, tile.oy),
+            .y1 = @min(t.max_y, tile.oy + tile.h - 1),
+        };
+        return if (b.x0 > b.x1 or b.y0 > b.y1) null else b;
+    }
+};
+
+inline fn wideReal(i: i32) f64 {
+    return @floatFromInt(i);
+}
+
+inline fn real(i: usize) f32 {
+    return @floatFromInt(@as(i32, @intCast(i)));
+}
+
+fn fillTriangle(tile: *Tile, t: *const Triangle) void {
+    const box = Box.init(tile, t) orelse return;
+    var e = Edges.at(&t.x, &t.y, box.x0, box.y0);
+    const z_left = t.z + t.dz_dx * real(box.x0 - t.min_x);
+    const left = box.x0 - tile.ox;
+    const last = box.x1 - box.x0;
+    if (last < lanes) {
+        const reach = 1 << 14;
+        const extent = @max(
+            @max(t.x[0], t.x[1], t.x[2]) - @min(t.x[0], t.x[1], t.x[2]),
+            @max(t.y[0], t.y[1], t.y[2]) - @min(t.y[0], t.y[1], t.y[2]),
+        );
+        if (extent <= reach) return fillSmall(tile, t, box, &e, z_left);
+    }
+    for (box.y0..box.y1 + 1) |y| {
+        defer inline for (0..3) |k| {
+            e.value[k] += e.step_y[k];
+        };
+        const lo, const hi = span(&e.value, &e.step_x, @intCast(last)) orelse continue;
+        const z = z_left + t.dz_dy * real(y - t.min_y);
+        const depth = &tile.depth[y - tile.oy];
+        const color = &tile.color[y - tile.oy];
+        const from = left + lo;
+        const to = left + hi;
+        // Bloques alineados: nunca se salen de la fila.
+        var at = from / lanes * lanes;
+        while (at <= to) : (at += lanes) {
+            const column = ramp + all(real(at));
+            const steps = column - all(real(left));
+            const inside = both(column >= all(real(from)), column <= all(real(to)));
+            writeLanes(depth[at..][0..lanes], color[at..][0..lanes], t, z, steps, inside);
+        }
+    }
+}
+
+const Lane = @Vector(lanes, bool);
+
+inline fn both(a: Lane, b: Lane) Lane {
+    return @select(bool, a, b, @as(Lane, @splat(false)));
+}
+
+inline fn writeLanes(depth: *[lanes]f32, color: *[lanes]u32, t: *const Triangle, z: f32, steps: F, inside: Lane) void {
+    const own = @min(@max(all(z) + all(t.dz_dx) * steps, all(t.z_min)), all(t.z_max));
+    const old: F = depth.*;
+    const visible = both(inside, own > old);
+    depth.* = @select(f32, visible, own, old);
+    color.* = @select(u32, visible, @as(U, @splat(t.color)), @as(U, color.*));
+}
+
+/// Hasta 8 píxeles de ancho y con aristas que caben en 32 bits: se prueban todos
+/// los de una fila a la vez. Es el caso de casi todos los de una malla densa.
+fn fillSmall(tile: *Tile, t: *const Triangle, box: Box, e: *const Edges, z_left: f32) void {
+    const left = box.x0 - tile.ox;
+    const start = @min(left, tile_size - lanes);
+    const offset: i32 = @as(i32, @intCast(start)) - @as(i32, @intCast(left));
+    const columns = ramp_i + @as(I, @splat(offset));
+    const steps: F = @floatFromInt(columns);
+    var value: [3]I = undefined;
+    var step: [3]I = undefined;
+    inline for (0..3) |k| {
+        value[k] = @as(I, @splat(@intCast(e.value[k]))) + @as(I, @splat(@intCast(e.step_x[k]))) * columns;
+        step[k] = @splat(@intCast(e.step_y[k]));
+    }
+    // Fuera de la caja las aristas ya son negativas, salvo si la corta la baldosa.
+    const last: i32 = @intCast(box.x1 - box.x0);
+    const inside = both(columns >= @as(I, @splat(0)), columns <= @as(I, @splat(last)));
+    for (box.y0..box.y1 + 1) |y| {
+        const covered = both(inside, (value[0] | value[1] | value[2]) >= @as(I, @splat(0)));
+        if (@reduce(.Or, covered)) {
+            const z = z_left + t.dz_dy * real(y - t.min_y);
+            const row = y - tile.oy;
+            writeLanes(tile.depth[row][start..][0..lanes], tile.color[row][start..][0..lanes], t, z, steps, covered);
+        }
+        inline for (0..3) |k| value[k] +%= step[k];
+    }
+}
+
+// ------------------------------------------------------------------ cuadrícula
+
+/// Mezcla la cuadrícula del suelo donde queda delante de lo ya dibujado. Se
+/// calcula por píxel, así que es infinita y no genera geometría.
+fn drawGrid(tile: *Tile, view: *const View) void {
+    const c = &view.camera;
+    const height: f32 = @floatFromInt(c.height);
+    const width: f32 = @floatFromInt(c.width);
+    const step_x = @as(V, c.right) * splat(2.0 * c.tan_half_fov / height);
+    const step_y = @as(V, c.up) * splat(-2.0 * c.tan_half_fov / height);
+    for (0..tile.h) |y| {
+        const row = @as(V, c.forward) + step_y * splat(real(tile.oy + y) + 0.5 - height * 0.5);
+        var x: usize = 0;
+        while (x < tile.w) : (x += lanes) {
+            const at = ramp + all(real(tile.ox + x)) + all(0.5) - all(width * 0.5);
+            // `d` avanza 1 en profundidad, por lo que `t` es la profundidad.
+            const dx = all(row[0]) + all(step_x[0]) * at;
+            const dy = all(row[1]) + all(step_x[1]) * at;
+            const dz = all(row[2]) + all(step_x[2]) * at;
+            const t = all(-c.eye[1]) / dy;
+            const depth: F = tile.depth[y][x..][0..lanes].*;
+            // El margen evita que parpadee sobre un suelo a la misma altura.
+            const shown = both(both(t > all(c.near), t < all(1e6)), all(c.near) / t > depth * all(1.001));
+            if (!@reduce(.Or, shown)) continue;
+            const px = all(c.eye[0]) + dx * t;
+            const pz = all(c.eye[2]) + dz * t;
+            // Cuánto cambia cada coordenada al moverse un píxel.
+            const kx = dx / dy;
+            const kz = dz / dy;
+            const fx = t * (@abs(all(step_x[0]) - kx * all(step_x[1])) + @abs(all(step_y[0]) - kx * all(step_y[1])));
+            const fz = t * (@abs(all(step_x[2]) - kz * all(step_x[1])) + @abs(all(step_y[2]) - kz * all(step_y[1])));
+            const fine = @max(line(px, fx, 1), line(pz, fz, 1)) * all(0.16);
+            const coarse = @max(line(px, fx, 10), line(pz, fz, 10)) * all(0.3);
+            var alpha = @max(fine, coarse);
+            var color = [3]F{ all(190), all(195), all(205) };
+            for ([2]F{ pz, px }, [2]F{ fz, fx }, [2]P{ .{ 235, 70, 85 }, .{ 70, 130, 245 } }) |p, f, axis| {
+                const a = @max(all(1) - @abs(p) / f, all(0)) * all(0.8);
+                const over = a > alpha;
+                alpha = @select(f32, over, a, alpha);
+                for (&color, axis) |*channel, own| channel.* = @select(f32, over, all(own), channel.*);
+            }
+            const visible = both(shown, alpha > all(0));
+            if (!@reduce(.Or, visible)) continue;
+            // Donde no se ve puede no ser un número.
+            alpha = @select(f32, visible, alpha, all(0));
+            const old: U = tile.color[y][x..][0..lanes].*;
+            var mixed = old & @as(U, @splat(0xFF00_0000));
+            inline for (.{ 16, 8, 0 }, color) |shift, own| {
+                const o: F = @floatFromInt(old >> @splat(shift) & @as(U, @splat(255)));
+                mixed |= @as(U, @intFromFloat(o + (own - o) * alpha)) << @splat(shift);
+            }
+            tile.color[y][x..][0..lanes].* = @select(u32, visible, mixed, old);
+        }
+    }
+}
+
+/// Intensidad de las líneas separadas `cell` en un punto, según lo que ocupa allí
+/// un píxel.
+inline fn line(p: F, f: F, cell: f32) F {
+    const place = p / all(cell);
+    const distance = @abs(place - @floor(place + all(0.5))) * all(cell);
+    return @max(all(1) - distance / f, all(0)) * @max(all(1) - all(2.5) * f / all(cell), all(0));
+}
+
+// ------------------------------------------------------------------ dibujos
+
+/// La cámara en el espacio de un objeto con dibujo. El rayo del píxel (x, y) es
+/// `corner + across * x + down * y` y avanza 1 en profundidad.
+const Place = struct {
+    usable: bool,
+    eye: V,
+    corner: V,
+    across: V,
+    down: V,
+
+    const Rays = struct {
+        eye: V,
+        corner: V,
+        across: V,
+        down: V,
+
+        fn init(view: *const View) Rays {
+            const c = &view.camera;
+            const pixel = 2.0 * c.tan_half_fov / @as(f32, @floatFromInt(c.height));
+            const across = @as(V, c.right) * splat(pixel);
+            const down = @as(V, c.up) * splat(-pixel);
+            const w: f32 = @floatFromInt(c.width);
+            const h: f32 = @floatFromInt(c.height);
+            return .{
+                .eye = c.eye,
+                .corner = @as(V, c.forward) + across * splat(0.5 - w * 0.5) + down * splat(0.5 - h * 0.5),
+                .across = across,
+                .down = down,
+            };
+        }
+    };
+
+    fn init(s: *const Shape, rays: *const Rays) Place {
+        var inverse: m.Affine = undefined;
+        if (s.paint == paint_none or !m.inverse(&s.transform, &inverse)) {
+            return .{ .usable = false, .eye = m.zero, .corner = m.zero, .across = m.zero, .down = m.zero };
+        }
+        return .{
+            .usable = true,
+            .eye = m.point(&inverse, rays.eye),
+            .corner = m.vector(&inverse, rays.corner),
+            .across = m.vector(&inverse, rays.across),
+            .down = m.vector(&inverse, rays.down),
+        };
+    }
+};
+
+fn lookOf(s: *const Shape, level: usize) Look {
+    var look: Look = .{
+        .texels = null,
+        .color = s.look_color,
+        .pattern = switch (s.paint) {
+            paint_checker => patterns.pattern_checker,
+            paint_noise => patterns.pattern_noise,
+            else => 0,
+        },
+        .second = s.second,
+        .scale = s.scale,
+        .width = 0,
+        .height = 0,
+        .mapped = s.mapped,
+    };
+    if (s.paint == paint_image and s.level_count > 0) {
+        const own = s.levels[@min(level, s.level_count - 1)];
+        if (own.width > 0 and own.height > 0) {
+            look.texels = own.texels;
+            look.width = own.width;
+            look.height = own.height;
+            look.pattern = patterns.pattern_image;
+        }
+    }
+    return look;
+}
+
+/// Pinta un triángulo ya rellenado, solo donde quedó visible: lo que no lleva
+/// dibujo no paga nada. El color lo calcula el mismo núcleo que usa el render.
+fn paintTriangle(r: *const Raster, tile: *Tile, t: *const Triangle, painted: *const Painted) void {
+    const place = &r.places.items[painted.shape];
+    if (!place.usable) return;
+    const s = r.shape(painted.shape);
+    const box = Box.init(tile, t) orelse return;
+    var e = Edges.at(&t.x, &t.y, box.x0, box.y0);
+    // Las mismas cuentas que al rellenar: la profundidad debe salir idéntica.
+    const z_left = t.z + t.dz_dx * real(box.x0 - t.min_x);
+    const normal: V = painted.normal;
+    var uv = std.mem.zeroes([2][4]f32); // sin área apenas se ve
+    const mapped = s.mapped != 0;
+    if (mapped) if (s.uvs) |uvs| {
+        var corners: [3]P = undefined;
+        for (&corners, s.triangles[painted.source]) |*c, v| c.* = s.positions[v];
+        _ = surface.uvPlane(&corners, &uvs[painted.source], &uv);
+    };
+    for (box.y0..box.y1 + 1) |y| {
+        defer inline for (0..3) |k| {
+            e.value[k] += e.step_y[k];
+        };
+        const lo, const hi = span(&e.value, &e.step_x, @intCast(box.x1 - box.x0)) orelse continue;
+        const z_row = z_left + t.dz_dy * real(y - t.min_y);
+        const first = box.x0 - tile.ox + lo;
+        const colors = tile.color[y - tile.oy][first..][0 .. hi - lo + 1];
+        const depths = tile.depth[y - tile.oy][first..][0 .. hi - lo + 1];
+        var distances: [tile_size]f32 = undefined;
+        var seen: [tile_size]bool = undefined;
+        var from: usize = tile_size;
+        var to: usize = 0;
+        for (colors, depths, 0..) |color, depth, i| {
+            const z = @min(@max(z_row + t.dz_dx * real(lo + i), t.z_min), t.z_max);
+            distances[i] = r.frame.near / z;
+            // El color descarta otra superficie que coincida en el mismo sitio.
+            seen[i] = z == depth and color == t.color;
+            if (seen[i]) {
+                from = @min(from, i);
+                to = i + 1;
+            }
+        }
+        if (from >= to) continue;
+        const start = place.corner + place.down * splat(real(y));
+        const ray = struct {
+            inline fn ray(base: V, across: V, x: usize) V {
+                return base + across * splat(real(x));
+            }
+        }.ray;
+        const middle = (from + to) / 2;
+        // Cuánto se mueve el punto sobre la cara al pasar al píxel vecino.
+        const d = ray(start, place.across, box.x0 + lo + middle);
+        const facing = dot(d, normal);
+        var footprint: f32 = 0;
+        for ([2]V{ place.across, place.down }) |step| {
+            const moved = step - d * splat(dot(step, normal) / facing);
+            footprint += if (mapped) blk: {
+                const u = dot(moved, .{ uv[0][0], uv[0][1], uv[0][2] });
+                const v = dot(moved, .{ uv[1][0], uv[1][1], uv[1][2] });
+                break :blk @sqrt(u * u + v * v);
+            } else m.length(moved);
+        }
+        footprint *= distances[middle] * 0.5 * @abs(s.scale);
+        var level: usize = 0;
+        var fade: f32 = 0;
+        if (s.paint == paint_image) {
+            const size: f32 = if (s.level_count > 0) @floatFromInt(@max(s.levels[0].width, s.levels[0].height)) else 1;
+            // Se redondea; de infinito o NaN sale un nivel válido.
+            level = @intCast(whole(@log2(footprint * size) + 0.5, 0, 64));
+        } else if (s.paint != paint_plain) {
+            fade = (footprint - 0.4) / 0.8;
+            fade = if (std.math.isNan(fade)) 1 else @min(@max(fade, 0), 1);
+        }
+        const own: Span = .{
+            .look = lookOf(s, level),
+            .eye = place.eye,
+            .direction = ray(start, place.across, box.x0 + lo + from),
+            .step = place.across,
+            .normal = normal,
+            .uv = uv,
+            .average = s.average,
+            .fade = fade,
+            .level = painted.level,
+        };
+        var out: [tile_size]u32 = undefined;
+        r.frame.paint(&own, distances[from..].ptr, @intCast(to - from), &out);
+        for (from..to) |i| {
+            if (seen[i]) colors[i] = colors[i] & 0xFF00_0000 | out[i - from];
+        }
+    }
+}
+
+// ------------------------------------------------------------------ contorno
+
+const outline_rows = 16;
+const reach_x = [8]isize{ -1, 1, 0, 0, -2, 2, 0, 0 };
+const reach_y = [8]isize{ 0, 0, -1, 1, 0, 0, -2, 2 };
+
+/// Marca los píxeles que tocan un objeto seleccionado distinto del suyo. Entre
+/// dos seleccionados, la línea va solo por uno de los lados.
+fn findOutline(r: *Raster, job: usize) callconv(.c) void {
+    const width: usize = r.frame.width;
+    const height: usize = r.frame.height;
+    const words = (width + 63) / 64;
+    const pixels = r.frame.pixels[0 .. width * height];
+    for (job * outline_rows..@min((job + 1) * outline_rows, height)) |y| {
+        const found = r.outline.items[y * words ..][0..words];
+        @memset(found, 0);
+        const inner = y >= 2 and y + 2 < height;
+        var x: usize = 0;
+        while (x < width) {
+            if (inner and x >= 2 and x + lanes + 2 <= width) {
+                const at = y * width + x;
+                const own = @as(U, pixels[at..][0..lanes].*) >> @splat(24);
+                var top: U = @splat(0);
+                inline for (reach_x, reach_y) |dx, dy| {
+                    const near = @as(isize, @intCast(at)) + dy * @as(isize, @intCast(width)) + dx;
+                    top = @max(top, @as(U, pixels[@intCast(near)..][0..lanes].*) >> @splat(24));
+                }
+                const bits: u64 = @as(std.meta.Int(.unsigned, lanes), @bitCast(top > own));
+                const low = x % 64;
+                found[x / 64] |= bits << @intCast(low);
+                if (low > 64 - lanes) found[x / 64 + 1] |= bits >> @intCast(64 - low);
+                x += lanes;
+                continue;
+            }
+            const own = pixels[y * width + x] >> 24;
+            for (reach_x, reach_y) |dx, dy| {
+                const nx = @as(isize, @intCast(x)) + dx;
+                const ny = @as(isize, @intCast(y)) + dy;
+                if (nx < 0 or ny < 0 or nx >= width or ny >= height) continue;
+                if (pixels[@as(usize, @intCast(ny)) * width + @as(usize, @intCast(nx))] >> 24 > own) {
+                    found[x / 64] |= @as(u64, 1) << @intCast(x % 64);
+                    break;
+                }
+            }
+            x += 1;
+        }
+    }
+}
+
+fn drawOutline(r: *Raster, job: usize) callconv(.c) void {
+    const width: usize = r.frame.width;
+    const words = (width + 63) / 64;
+    for (job * outline_rows..@min((job + 1) * outline_rows, r.frame.height)) |y| {
+        for (r.outline.items[y * words ..][0..words], 0..) |word, i| {
+            var rest = word;
+            while (rest != 0) : (rest &= rest - 1) {
+                r.frame.pixels[y * width + i * 64 + @ctz(rest)] = outline_color;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ pruebas
+
+// Abanicos que cubren la baldosa: cada píxel debe pintarse exactamente una vez,
+// con triángulos estrechos, anchos y vértices sobre centros de píxel.
+test "las aristas compartidas no dejan huecos ni se pintan dos veces" {
+    const end = tile_size << subpixel_bits;
+    var random = std.Random.DefaultPrng.init(12345);
+    const rng = random.random();
+    for (0..300) |round| {
+        var rim: [64][2]i32 = undefined;
+        var count: usize = 0;
+        for (0..4) |side| {
+            var stops: [12]i32 = undefined;
+            const used = rng.uintLessThan(usize, 12) + 1;
+            for (stops[0..used]) |*s| s.* = rng.uintLessThan(u31, end);
+            stops[0] = 0;
+            std.mem.sort(i32, stops[0..used], {}, std.sort.asc(i32));
+            for (stops[0..used]) |s| {
+                rim[count] = switch (side) {
+                    0 => .{ s, 0 },
+                    1 => .{ end, s },
+                    2 => .{ end - s, end },
+                    else => .{ 0, end - s },
+                };
+                count += 1;
+            }
+        }
+        var hub = [2]i32{ rng.uintLessThan(u31, end), rng.uintLessThan(u31, end) };
+        if (round % 2 == 0) hub = .{ hub[0] & ~@as(i32, 255) | 128, hub[1] & ~@as(i32, 255) | 128 };
+        var hits = std.mem.zeroes([tile_size][tile_size]u32);
+        for (0..count) |i| {
+            const vertex = struct {
+                fn vertex(p: [2]i32) Vertex {
+                    return .{ .clip = .{ 0, 0, 0 }, .x = p[0], .y = p[1], .z = 0.5, .code = 0 };
+                }
+            }.vertex;
+            const a = vertex(hub);
+            const b = vertex(rim[i]);
+            const c = vertex(rim[(i + 1) % count]);
+            var t = Triangle.init(&a, &b, &c, false, tile_size, tile_size) orelse continue;
+            t.color = 1;
+            var tile = std.mem.zeroes(Tile);
+            tile.w = tile_size;
+            tile.h = tile_size;
+            fillTriangle(&tile, &t);
+            for (&hits, tile.color) |*row, colors| {
+                for (row, colors) |*h, color| h.* += color;
+            }
+        }
+        for (hits) |row| for (row) |h| try std.testing.expectEqual(@as(u32, 1), h);
+    }
+}

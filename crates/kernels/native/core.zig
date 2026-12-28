@@ -1,0 +1,31 @@
+//! Núcleo de cálculo que se compila una sola vez, sin instrucciones especiales:
+//! matemáticas, mallas, escultura, esqueletos, animación, documento e interfaz.
+
+const std = @import("std");
+const m = @import("math.zig");
+
+/// Solo actúa en las compilaciones de prueba: dice qué ha pasado y para.
+pub const panic = std.debug.simple_panic;
+
+comptime {
+    @export(&m.rotation, .{ .name = "edilpir_rotation" });
+    @export(&m.euler, .{ .name = "edilpir_euler" });
+    @export(&m.inverse, .{ .name = "edilpir_inverse" });
+    @export(&m.nearestTurn, .{ .name = "edilpir_nearest_turn" });
+    _ = @import("geometry.zig");
+    _ = @import("gizmo.zig");
+    _ = @import("menus.zig");
+    _ = @import("bars.zig");
+    _ = @import("bvh.zig");
+    _ = @import("sculpt.zig");
+    _ = @import("skeleton.zig");
+    _ = @import("side.zig");
+    _ = @import("physics.zig");
+    _ = @import("tasks.zig");
+    _ = @import("track.zig");
+    _ = @import("scene.zig");
+    _ = @import("select.zig");
+    _ = @import("timeline.zig");
+    _ = @import("ui.zig");
+    _ = @import("view.zig");
+}

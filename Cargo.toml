@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+edilpir-math = { path = "crates/math" }
+edilpir-geometry = { path = "crates/geometry" }
+edilpir-raster = { path = "crates/raster" }
+edilpir-platform = { path = "crates/platform" }
+edilpir-kernels = { path = "crates/kernels" }
+edilpir-pathtrace = { path = "crates/pathtrace" }
+edilpir-scene = { path = "crates/scene" }
+edilpir-ui = { path = "crates/ui" }
+edilpir-exchange = { path = "crates/exchange" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

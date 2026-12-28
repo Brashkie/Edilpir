@@ -1,0 +1,10 @@
+[package]
+name = "edilpir-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+edilpir-platform.workspace = true
+edilpir-kernels.workspace = true

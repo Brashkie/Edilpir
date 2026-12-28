@@ -1,0 +1,17 @@
+[package]
+name = "edilpir"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+edilpir-math.workspace = true
+edilpir-geometry.workspace = true
+edilpir-raster.workspace = true
+edilpir-platform.workspace = true
+edilpir-pathtrace.workspace = true
+edilpir-scene.workspace = true
+edilpir-exchange.workspace = true
+edilpir-ui.workspace = true
+edilpir-kernels.workspace = true

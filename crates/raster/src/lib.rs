@@ -1,0 +1,398 @@
+//! Imagen de la vista de trabajo.
+//!
+//! Aquí solo están los tipos que usa el resto y el reparto entre hilos: dibuja el
+//! núcleo, en `kernels/native/raster.zig`.
+
+mod look;
+
+pub use look::{Look, Paint, Picture};
+
+use edilpir_geometry::Mesh;
+use edilpir_math::{Affine, Vec3};
+use edilpir_kernels::tasks::Pool;
+use edilpir_kernels::raster::{self as native, Phase, Raster};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const MAX_SIZE: usize = 16384;
+
+/// `right`, `up` y `forward` deben ser ortonormales.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    /// Tangente de la mitad del campo de visión vertical.
+    pub tan_half_fov: f32,
+    pub near: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Instance<'a> {
+    pub mesh: &'a Mesh,
+    pub transform: Affine,
+    /// Color lineal.
+    pub color: [f32; 3],
+    /// Dibujo de la superficie; sin él se usa `color`.
+    pub look: Option<Look<'a>>,
+    /// Se dibuja con contorno.
+    pub selected: bool,
+    /// Triángulos que se resaltan; puede estar vacío.
+    pub highlighted: &'a [bool],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Descarta las caras traseras. Sin esto se ven ambas caras.
+    pub cull_backfaces: bool,
+    /// Cuadrícula en el plano Y = 0.
+    pub grid: bool,
+    /// En lugar de la imagen, escribe en cada píxel el índice de su instancia
+    /// más 1, o 0 en el fondo.
+    pub ids: bool,
+}
+
+/// Línea o punto sobre la imagen, oculto por lo que tenga delante.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Mark {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub color: u32,
+    /// Grosor en píxeles.
+    pub width: u8,
+}
+
+impl Mark {
+    pub fn point(at: Vec3, color: u32, width: u8) -> Mark {
+        Mark { from: at, to: at, color, width }
+    }
+
+    fn native(marks: &[Mark]) -> &[native::Mark] {
+        const { assert!(size_of::<Mark>() == size_of::<native::Mark>()) };
+        // SAFETY: los mismos campos en el mismo orden, y `Vec3` es `repr(C)`.
+        unsafe { std::slice::from_raw_parts(marks.as_ptr().cast(), marks.len()) }
+    }
+}
+
+/// Imagen de píxeles `0x00RRGGBB`, fila superior primero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Image {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+impl Image {
+    /// Las dimensiones se limitan a `MAX_SIZE`.
+    pub fn new(width: usize, height: usize) -> Image {
+        let mut image = Image::default();
+        image.resize(width, height);
+        image
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width.min(MAX_SIZE);
+        self.height = height.min(MAX_SIZE);
+        self.pixels.resize(self.width * self.height, 0);
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        &mut self.pixels
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Triángulos que sobreviven al descarte.
+    pub drawn: usize,
+    pub vertices: Duration,
+    pub triangles: Duration,
+    pub tiles: Duration,
+}
+
+impl Stats {
+    pub fn total(&self) -> Duration {
+        self.vertices + self.triangles + self.tiles
+    }
+}
+
+/// Conserva sus búferes entre fotogramas para no reasignar memoria.
+pub struct Renderer {
+    pool: Arc<Pool>,
+    raster: Raster,
+    /// Líneas y puntos que se dibujan encima. No afectan a `Options::ids`.
+    pub overlay: Vec<Mark>,
+    seen: Vec<bool>,
+}
+
+impl Renderer {
+    pub fn new(pool: Arc<Pool>) -> Renderer {
+        Renderer { pool, raster: Raster::default(), overlay: Vec::new(), seen: Vec::new() }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.pool.threads()
+    }
+
+    /// Por cada marca de `overlay`, si se veía en el último `render`.
+    pub fn overlay_seen(&self) -> &[bool] {
+        &self.seen
+    }
+
+    pub fn render(
+        &mut self,
+        instances: &[Instance],
+        camera: &Camera,
+        options: Options,
+        image: &mut Image,
+    ) -> Stats {
+        let (width, height) = (image.width, image.height);
+        if width == 0 || height == 0 {
+            return Stats::default();
+        }
+        let start = Instant::now();
+        let levels: Vec<Vec<native::Level>> = instances.iter().map(|i| look::levels(i.look)).collect();
+        let shapes: Vec<_> = instances.iter().zip(&levels).map(|(i, levels)| shape(i, levels)).collect();
+        let view = native::View {
+            eye: camera.eye.to_array(),
+            right: camera.right.to_array(),
+            up: camera.up.to_array(),
+            forward: camera.forward.to_array(),
+            tan_half_fov: camera.tan_half_fov,
+            near: camera.near,
+            width: width as u32,
+            height: height as u32,
+            cull: options.cull_backfaces,
+            grid: options.grid,
+            ids: options.ids,
+        };
+        let marks = if options.ids { &[][..] } else { &self.overlay };
+        self.seen.clear();
+        self.seen.resize(marks.len(), false);
+        let (mut stats, mut last) = (Stats::default(), start);
+        let done = |phase| {
+            let now = Instant::now();
+            let time = match phase {
+                Phase::Vertices => &mut stats.vertices,
+                Phase::Triangles => &mut stats.triangles,
+                Phase::Tiles => &mut stats.tiles,
+            };
+            *time = now - last;
+            last = now;
+        };
+        let pool = &self.pool;
+        // SAFETY: las formas apuntan a mallas e imágenes prestadas durante la
+        // llamada, y `Mesh` garantiza que sus índices son válidos.
+        let drawn = unsafe {
+            self.raster.render(
+                &view,
+                &shapes,
+                Mark::native(marks),
+                &mut self.seen,
+                &mut image.pixels,
+                pool.threads(),
+                |count, task| pool.run(count, task),
+                done,
+            )
+        };
+        Stats { drawn, ..stats }
+    }
+}
+
+fn shape(i: &Instance, levels: &[native::Level]) -> native::Shape {
+    let (positions, triangles) = (Vec3::arrays(i.mesh.positions()), i.mesh.triangles());
+    let (low, high) = i.mesh.bounds().unwrap_or_default();
+    let look = i.look.unwrap_or(Look {
+        paint: Paint::Plain,
+        color: i.color,
+        second: i.color,
+        scale: 1.0,
+        mapped: false,
+        average: i.color,
+    });
+    native::Shape {
+        positions: positions.as_ptr(),
+        position_count: positions.len(),
+        triangles: triangles.as_ptr(),
+        triangle_count: triangles.len(),
+        uvs: i.mesh.uvs().map_or(std::ptr::null(), |uvs| uvs.as_ptr()),
+        highlighted: i.highlighted.as_ptr(),
+        highlighted_count: i.highlighted.len(),
+        levels: levels.as_ptr(),
+        level_count: levels.len(),
+        transform: [i.transform.x, i.transform.y, i.transform.z, i.transform.t].map(Vec3::to_array),
+        low: low.to_array(),
+        high: high.to_array(),
+        color: i.color,
+        look_color: look.color,
+        second: look.second,
+        average: look.average,
+        scale: look.scale,
+        paint: if i.look.is_some() { look.paint.code() } else { native::PAINT_NONE },
+        mapped: look.mapped as u32,
+        selected: i.selected as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OUTLINE: u32 = 0x00FF_A028;
+    use edilpir_geometry::{cube, torus};
+    use edilpir_math::vec3;
+
+    fn camera(eye: Vec3) -> Camera {
+        Camera {
+            eye,
+            right: vec3(1.0, 0.0, 0.0),
+            up: Vec3::Y,
+            forward: vec3(0.0, 0.0, -1.0),
+            tan_half_fov: 0.5,
+            near: 0.01,
+        }
+    }
+
+    fn instance(mesh: &Mesh) -> Instance<'_> {
+        Instance { mesh, transform: Affine::IDENTITY, color: [0.8, 0.3, 0.1], look: None, selected: false, highlighted: &[] }
+    }
+
+    fn render(mesh: &Mesh, camera: &Camera, threads: usize, cull: bool) -> (Image, Stats) {
+        let mut image = Image::new(333, 200);
+        let stats = Renderer::new(Arc::new(Pool::new(threads))).render(
+            &[instance(mesh)],
+            camera,
+            Options { cull_backfaces: cull, ..Default::default() },
+            &mut image,
+        );
+        (image, stats)
+    }
+
+    #[test]
+    fn result_does_not_depend_on_threads() {
+        let mesh = torus(1.0, 0.4, 100, 60);
+        let camera = camera(vec3(0.0, 0.2, 3.0));
+        assert_eq!(render(&mesh, &camera, 1, false).0, render(&mesh, &camera, 7, false).0);
+    }
+
+    #[test]
+    fn culling_a_closed_mesh_does_not_change_the_image() {
+        let mesh = cube(1.0);
+        let camera = camera(vec3(0.3, 0.2, 3.0));
+        let (all, all_stats) = render(&mesh, &camera, 2, false);
+        let (culled, culled_stats) = render(&mesh, &camera, 2, true);
+        assert_eq!(all, culled);
+        assert!(culled_stats.drawn > 0 && culled_stats.drawn < all_stats.drawn);
+    }
+
+    /// Desde dentro del cubo hay que recortar triángulos y no debe verse fondo.
+    #[test]
+    fn camera_inside_mesh_sees_no_background() {
+        let camera = camera(vec3(0.1, 0.1, 0.4));
+        let (empty, _) = render(&Mesh::default(), &camera, 2, false);
+        let (image, _) = render(&cube(1.0), &camera, 2, false);
+        assert!(image.pixels.iter().zip(&empty.pixels).all(|(a, b)| a != b));
+    }
+
+    /// Con escala negativa las caras se invierten y el descarte debe tenerlo en cuenta.
+    #[test]
+    fn ids_and_mirrored_instances() {
+        let mesh = cube(1.0);
+        let place = |x: f32, mirror: f32| {
+            let mut i = instance(&mesh);
+            i.transform.t.x = x;
+            i.transform.x.x = mirror;
+            i
+        };
+        let instances = [place(-1.0, 1.0), place(1.0, -1.0)];
+        let options = Options { cull_backfaces: true, ids: true, grid: true };
+        let mut image = Image::new(200, 100);
+        let view = camera(vec3(0.0, 0.0, 4.0));
+        Renderer::new(Arc::new(Pool::new(3))).render(&instances, &view, options, &mut image);
+        let at = |x: usize| image.pixels[50 * 200 + x];
+        assert_eq!((at(75), at(100), at(125)), (1, 0, 2));
+    }
+
+    #[test]
+    fn overlapping_selected_objects_have_their_own_outline() {
+        let mesh = cube(1.0);
+        let outline = |selected: [bool; 2]| {
+            let (mut back, mut front) = (instance(&mesh), instance(&mesh));
+            (back.selected, front.selected) = (selected[0], selected[1]);
+            back.transform.t.z = -1.0;
+            back.transform.x.x = 3.0;
+            back.transform.y.y = 3.0;
+            let mut image = Image::new(200, 200);
+            let view = camera(vec3(0.0, 0.0, 4.0));
+            Renderer::new(Arc::new(Pool::new(2))).render(
+                &[back, front],
+                &view,
+                Options::default(),
+                &mut image,
+            );
+            image.pixels.iter().filter(|&&p| p == OUTLINE).count()
+        };
+        let [both, front] = [[true, true], [false, true]].map(outline);
+        assert!(front > 100 && both > front + 100, "{both} {front}");
+    }
+
+    #[test]
+    fn marks_are_hidden_by_what_is_in_front() {
+        const RED: u32 = 0xFF0000;
+        let mesh = cube(1.0);
+        let count = |z: f32| {
+            let mut image = Image::new(200, 100);
+            let mut renderer = Renderer::new(Arc::new(Pool::new(2)));
+            // De lado a lado, y mucho más allá de la vista.
+            renderer.overlay = vec![Mark::point(vec3(0.0, 0.0, 9.0), RED, 3), Mark {
+                from: vec3(-1e6, 0.0, z),
+                to: vec3(1e6, 0.0, z),
+                color: RED,
+                width: 1,
+            }];
+            let view = camera(vec3(0.0, 0.0, 4.0));
+            renderer.render(&[instance(&mesh)], &view, Options::default(), &mut image);
+            let count = image.pixels.iter().filter(|&&p| p == RED).count();
+            assert_eq!(renderer.overlay_seen(), [false, count > 0]);
+            count
+        };
+        assert_eq!(count(0.5), 200, "sobre la cara delantera se ve entera");
+        assert!((130..190).contains(&count(-0.5)), "{}", count(-0.5));
+    }
+
+    #[test]
+    fn mesh_behind_camera_is_not_drawn() {
+        assert_eq!(render(&cube(1.0), &camera(vec3(0.0, 0.0, -5.0)), 2, false).1.drawn, 0);
+    }
+
+    #[test]
+    fn nearest_surface_wins_in_any_order() {
+        let positions = vec![
+            vec3(-9.0, -9.0, 0.0),
+            vec3(9.0, -9.0, 0.0),
+            vec3(0.0, 9.0, 0.0),
+            vec3(-9.0, -9.0, -1.0),
+            vec3(9.0, -9.0, -3.0),
+            vec3(0.0, 9.0, -1.0),
+        ];
+        let camera = camera(vec3(0.0, 0.0, 2.0));
+        let mesh = |t: Vec<[u32; 3]>| Mesh::new(positions.clone(), t).unwrap();
+        let near_only = render(&mesh(vec![[0, 1, 2]]), &camera, 1, false).0;
+        assert_eq!(render(&mesh(vec![[0, 1, 2], [3, 4, 5]]), &camera, 1, false).0, near_only);
+        assert_eq!(render(&mesh(vec![[3, 4, 5], [0, 1, 2]]), &camera, 1, false).0, near_only);
+    }
+}

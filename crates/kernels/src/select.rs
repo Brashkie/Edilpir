@@ -1,0 +1,177 @@
+//! Entrada segura a la selección del modo edición (`native/select.zig`).
+
+use crate::raster::Mark;
+use crate::view::Camera;
+
+type Point = [f32; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Mode {
+    Vertex,
+    Edge,
+    Face,
+}
+
+/// La malla que se edita. Los índices tienen que estar dentro de ella.
+#[derive(Clone, Copy)]
+pub struct Model<'a> {
+    pub positions: &'a [Point],
+    pub corners: &'a [u32],
+    pub ends: &'a [u32],
+    /// En orden.
+    pub edges: &'a [[u32; 2]],
+    pub triangles: &'a [[u32; 3]],
+    pub to_world: [Point; 4],
+}
+
+/// Lo elegido, en orden: vértices, aristas (dos números cada una) o caras.
+#[derive(Clone, Copy)]
+pub struct Chosen<'a> {
+    pub mode: Mode,
+    pub items: &'a [u32],
+}
+
+/// Desde dónde se señala, en píxeles.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Pointer {
+    pub camera: Camera,
+    pub size: [f32; 2],
+    pub mouse: [f32; 2],
+}
+
+#[repr(C)]
+struct RawModel {
+    positions: *const Point,
+    count: usize,
+    corners: *const u32,
+    ends: *const u32,
+    face_count: usize,
+    edges: *const [u32; 2],
+    edge_count: usize,
+    triangles: *const [u32; 3],
+    triangle_count: usize,
+    to_world: [Point; 4],
+}
+
+#[repr(C)]
+struct RawChosen {
+    mode: Mode,
+    items: *const u32,
+    count: usize,
+}
+
+unsafe extern "C" {
+    fn edilpir_select_as(s: *const RawModel, c: *const RawChosen, want: Mode, out: *mut u32) -> usize;
+    fn edilpir_select_pick(s: *const RawModel, p: *const Pointer, mode: Mode, out: *mut u32) -> bool;
+    fn edilpir_select_probes(s: *const RawModel, mode: Mode, out: *mut Mark);
+    fn edilpir_select_inside(
+        mode: Mode,
+        probes: *const Mark,
+        seen: *const bool,
+        count: usize,
+        camera: *const Camera,
+        size: *const [f32; 2],
+        area: *const [f32; 4],
+        out: *mut u32,
+    ) -> usize;
+    fn edilpir_select_lit(s: *const RawModel, c: *const RawChosen, out: *mut bool);
+    fn edilpir_select_marks(s: *const RawModel, c: *const RawChosen, out: *mut Mark) -> usize;
+}
+
+/// Lista de `room` elementos como mucho, que llena `fill` diciendo cuántos son.
+fn filled<T: Clone>(empty: T, room: usize, fill: impl FnOnce(*mut T) -> usize) -> Vec<T> {
+    let mut out = vec![empty; room];
+    let count = fill(out.as_mut_ptr());
+    out.truncate(count);
+    out
+}
+
+impl Chosen<'_> {
+    fn raw(&self) -> RawChosen {
+        let each = if self.mode == Mode::Edge { 2 } else { 1 };
+        RawChosen { mode: self.mode, items: self.items.as_ptr(), count: self.items.len() / each }
+    }
+}
+
+const NOWHERE: Mark = Mark { from: [0.0; 3], to: [0.0; 3], color: 0, width: 0 };
+
+impl Model<'_> {
+    fn raw(&self) -> RawModel {
+        // Lo barato se comprueba siempre; que los índices sean de la malla lo garantiza
+        // quien la ha hecho, y recorrerlos en cada llamada costaría lo mismo que ella.
+        assert!(self.ends.last().map_or(0, |&e| e as usize) == self.corners.len());
+        assert!(self.triangles.len() + self.ends.len() * 2 == self.corners.len());
+        debug_assert!(self.corners.iter().chain(self.edges.as_flattened()).all(|&v| (v as usize) < self.positions.len()));
+        RawModel {
+            positions: self.positions.as_ptr(),
+            count: self.positions.len(),
+            corners: self.corners.as_ptr(),
+            ends: self.ends.as_ptr(),
+            face_count: self.ends.len(),
+            edges: self.edges.as_ptr(),
+            edge_count: self.edges.len(),
+            triangles: self.triangles.as_ptr(),
+            triangle_count: self.triangles.len(),
+            to_world: self.to_world,
+        }
+    }
+
+    fn count(&self, mode: Mode) -> usize {
+        match mode {
+            Mode::Vertex => self.positions.len(),
+            Mode::Edge => self.edges.len(),
+            Mode::Face => self.ends.len(),
+        }
+    }
+
+    /// Números de los elementos de otro modo que corresponden a lo elegido, en orden.
+    pub fn select_as(&self, chosen: &Chosen, want: Mode) -> Vec<u32> {
+        // SAFETY: la malla está comprobada y hay sitio para todos sus elementos.
+        filled(0, self.count(want), |out| unsafe { edilpir_select_as(&self.raw(), &chosen.raw(), want, out) })
+    }
+
+    /// Lo que se ve bajo el ratón.
+    pub fn pick(&self, pointer: &Pointer, mode: Mode) -> Option<u32> {
+        let mut out = 0;
+        // SAFETY: la malla está comprobada.
+        unsafe { edilpir_select_pick(&self.raw(), pointer, mode, &mut out) }.then_some(out)
+    }
+
+    /// Marcas para saber qué elementos se ven: una por cada uno, o dos si son caras.
+    pub fn probes(&self, mode: Mode) -> Vec<Mark> {
+        let room = self.count(mode) * if mode == Mode::Face { 2 } else { 1 };
+        filled(NOWHERE, room, |out| {
+            // SAFETY: como en `select_as`.
+            unsafe { edilpir_select_probes(&self.raw(), mode, out) };
+            room
+        })
+    }
+
+    /// Por triángulo, si es de una cara elegida.
+    pub fn lit(&self, chosen: &Chosen) -> Vec<bool> {
+        filled(false, self.triangles.len(), |out| {
+            // SAFETY: como en `select_as`; hay tantos triángulos como suman las caras.
+            unsafe { edilpir_select_lit(&self.raw(), &chosen.raw(), out) };
+            self.triangles.len()
+        })
+    }
+
+    /// Lo que se dibuja encima de la malla.
+    pub fn marks(&self, chosen: &Chosen) -> Vec<Mark> {
+        let room = self.edges.len() + self.positions.len();
+        // SAFETY: como en `select_as`.
+        filled(NOWHERE, room, |out| unsafe { edilpir_select_marks(&self.raw(), &chosen.raw(), out) })
+    }
+}
+
+/// Números de los elementos cuyas marcas se ven y están enteras en un recuadro de la
+/// vista: izquierda, arriba, derecha y abajo.
+pub fn inside(mode: Mode, probes: &[Mark], seen: &[bool], camera: &Camera, size: [f32; 2], area: [f32; 4]) -> Vec<u32> {
+    let count = probes.len().min(seen.len());
+    filled(0, count, |out| {
+        // SAFETY: hay `count` marcas y sitio para todas.
+        unsafe { edilpir_select_inside(mode, probes.as_ptr(), seen.as_ptr(), count, camera, &size, &area, out) }
+    })
+}

@@ -1,0 +1,284 @@
+//! Frontera con el núcleo en Zig (`native/*.zig`) y C (`native/image.c`).
+//!
+//! Las estructuras siguen la ABI de C y deben coincidir con las nativas. Se
+//! llama por baldosas o filas completas, nunca por píxel.
+
+pub mod bvh;
+pub mod files;
+pub mod geometry;
+pub mod physics;
+pub mod raster;
+pub mod sculpt;
+pub mod select;
+pub mod skeleton;
+pub mod tasks;
+pub mod view;
+
+/// Hijos por nodo; debe coincidir con `width` en `trace.zig`.
+pub const WIDTH: usize = 8;
+pub const LEAF: u32 = 0x8000_0000;
+pub const EMPTY: u32 = u32::MAX;
+/// Lado de la tabla del cielo.
+pub const SKY_SIZE: usize = 64;
+/// Profundidad máxima de BVH que admite la pila del recorrido.
+pub const MAX_DEPTH: usize = 80;
+
+pub const PATTERN_CHECKER: u32 = 1;
+pub const PATTERN_NOISE: u32 = 2;
+pub const PATTERN_IMAGE: u32 = 3;
+
+/// Nodo de BVH con `WIDTH` hijos. Un hijo es un nodo, una hoja (`LEAF | índice`)
+/// o `EMPTY`. La raíz es el nodo 0.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Node {
+    pub lo: [[f32; WIDTH]; 3],
+    pub hi: [[f32; WIDTH]; 3],
+    pub child: [u32; WIDTH],
+    pub pad: [u32; WIDTH],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Tri4 {
+    pub v0: [[f32; 4]; 3],
+    pub e1: [[f32; 4]; 3],
+    pub e2: [[f32; 4]; 3],
+    pub id: [u32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Blas {
+    pub nodes: *const Node,
+    pub tris: *const Tri4,
+    pub indices: *const [u32; 3],
+    pub normals: *const [f32; 3],
+    /// Por triángulo, o nulo.
+    pub uvs: *const [[f32; 2]; 3],
+}
+
+/// Color de una superficie, con su dibujo.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Look {
+    /// Píxeles R, G, B y uno libre en sRGB; solo se leen con `PATTERN_IMAGE`.
+    pub texels: *const u32,
+    pub color: [f32; 3],
+    /// 0, `PATTERN_CHECKER`, `PATTERN_NOISE` o `PATTERN_IMAGE`.
+    pub pattern: u32,
+    pub second: [f32; 3],
+    pub scale: f32,
+    pub width: u32,
+    pub height: u32,
+    pub mapped: u32,
+}
+
+/// Tramo horizontal de píxeles de un triángulo, en el espacio de su objeto.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Span {
+    pub look: Look,
+    pub eye: [f32; 3],
+    pub direction: [f32; 3],
+    pub step: [f32; 3],
+    pub normal: [f32; 3],
+    /// De punto del objeto a U y V: tres factores y un término.
+    pub uv: [[f32; 4]; 2],
+    pub average: [f32; 3],
+    pub fade: f32,
+    pub level: f32,
+}
+
+/// Triángulo que emite luz, en el mundo.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Lamp {
+    pub v0: [f32; 3],
+    pub e1: [f32; 3],
+    pub e2: [f32; 3],
+    /// Probabilidad de elegir este o uno anterior.
+    pub until: f32,
+    pub instance: u32,
+    pub triangle: u32,
+}
+
+/// Imagen con datos en vez de colores, o `Map::NONE`.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Map {
+    pub texels: *const u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Map {
+    pub const NONE: Map = Map { texels: std::ptr::null(), width: 0, height: 0 };
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Instance {
+    pub blas: *const Blas,
+    pub look: Look,
+    pub relief: Map,
+    pub rough_map: Map,
+    pub metal_map: Map,
+    pub relief_strength: f32,
+    pub to_local: [[f32; 3]; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emission: f32,
+    pub glass: f32,
+    pub ior: f32,
+    /// Probabilidad por unidad de área de elegir un punto suyo como lámpara.
+    pub light_density: f32,
+    pub smooth: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Scene {
+    pub tlas: *const Node,
+    pub instances: *const Instance,
+    pub lamps: *const Lamp,
+    /// `SKY_SIZE` filas de `SKY_SIZE` colores, o nulo.
+    pub sky: *const [f32; 3],
+    pub eye: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub sun_direction: [f32; 3],
+    pub sun: [f32; 3],
+    pub zenith: [f32; 3],
+    pub horizon: [f32; 3],
+    pub ground: [f32; 3],
+    pub width: u32,
+    pub height: u32,
+    pub max_bounces: u32,
+    pub has_glass: u32,
+    pub lamp_count: u32,
+}
+
+/// Sumas acumuladas de un píxel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Pixel {
+    pub color: [f32; 3],
+    pub count: f32,
+    pub albedo: [f32; 3],
+    pub depth: f32,
+    pub normal: [f32; 3],
+    pub pad: f32,
+}
+
+type Trace = unsafe extern "C" fn(*const Scene, u32, u32, u32, u32, u32, *mut Pixel);
+type Paint = unsafe extern "C" fn(*const Span, *const f32, u32, *mut u32);
+type Prepare = unsafe extern "C" fn(*const Pixel, *mut f32, *mut f32, i32, i32, i32, i32);
+type Filter =
+    unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, i32, i32, i32, i32, f32);
+type Resolve = unsafe extern "C" fn(*const Pixel, *const f32, *mut u32, i32, i32, i32, i32, f32);
+
+/// Un juego de núcleos compilado para un nivel de CPU.
+pub struct Kernels {
+    pub name: &'static str,
+    /// (escena, x0, y0, x1, y1, muestra, píxeles)
+    pub trace: Trace,
+    /// (tramo, distancias, cantidad, colores)
+    pub paint: Paint,
+    pub raster: &'static raster::Table,
+    /// (píxeles, luz, guía, ancho, separación, y0, y1). Cada búfer son 4 planos
+    /// que empiezan cada `separación` valores.
+    pub prepare: Prepare,
+    /// (luz, guía, luz filtrada, ancho, alto, separación, y0, y1, paso, tolerancia)
+    pub filter: Filter,
+    /// (píxeles, luz o nulo, salida, ancho, separación, y0, y1, exposición)
+    pub resolve: Resolve,
+}
+
+macro_rules! level {
+    ($constant:ident, $name:literal, $trace:ident, $paint:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident) => {
+        unsafe extern "C" {
+            fn $trace(s: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, n: u32, p: *mut Pixel);
+            static $raster: raster::Table;
+            fn $paint(s: *const Span, d: *const f32, n: u32, o: *mut u32);
+            fn $prepare(
+                p: *const Pixel, l: *mut f32, g: *mut f32, w: i32, p4: i32, y0: i32, y1: i32,
+            );
+            fn $filter(
+                i: *const f32, g: *const f32, o: *mut f32, w: i32, h: i32, p4: i32, y0: i32,
+                y1: i32, s: i32, t: f32,
+            );
+            fn $resolve(
+                p: *const Pixel, l: *const f32, o: *mut u32, w: i32, p4: i32, y0: i32, y1: i32,
+                e: f32,
+            );
+        }
+        static $constant: Kernels = Kernels {
+            name: $name,
+            trace: $trace,
+            paint: $paint,
+            // SAFETY: tabla constante, con la misma forma que en `raster.zig`.
+            raster: unsafe { &$raster },
+            prepare: $prepare,
+            filter: $filter,
+            resolve: $resolve,
+        };
+    };
+}
+
+level!(BASE, "base", edilpir_trace_base, edilpir_paint_base, edilpir_raster_base, edilpir_prepare_base, edilpir_filter_base, edilpir_resolve_base);
+#[cfg(target_arch = "x86_64")]
+level!(V3, "avx2", edilpir_trace_v3, edilpir_paint_v3, edilpir_raster_v3, edilpir_prepare_v3, edilpir_filter_v3, edilpir_resolve_v3);
+
+/// Niveles que admite esta CPU, del más básico al mejor.
+pub fn supported() -> Vec<&'static Kernels> {
+    #[allow(unused_mut)] // solo crece en x86-64
+    let mut levels = vec![&BASE];
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Todo lo que `x86_64_v3` permite usar al compilador.
+        let v3 = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("movbe")
+            && is_x86_feature_detected!("f16c");
+        if v3 {
+            levels.push(&V3);
+        }
+    }
+    levels
+}
+
+pub fn best() -> &'static Kernels {
+    static BEST: std::sync::OnceLock<&Kernels> = std::sync::OnceLock::new();
+    BEST.get_or_init(|| supported().last().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Las pruebas escritas en Zig, con lo que solo se ve desde dentro.
+    #[test]
+    fn native_tests_pass() {
+        let zig = std::env::var("ZIG").unwrap_or_else(|_| "zig".into());
+        let cache = std::path::Path::new(env!("OUT_DIR")).join("zig-test");
+        let start = |file: &'static str| {
+            let child = std::process::Command::new(&zig)
+                .args(["test", file, "-lc"])
+                .args((file == "files.zig" && cfg!(target_arch = "x86_64")).then_some("crc.S"))
+                .arg("--cache-dir")
+                .arg(&cache)
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            (file, child.expect("Zig"))
+        };
+        for (file, child) in ["raster.zig", "sculpt.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+}

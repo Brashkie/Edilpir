@@ -1,0 +1,920 @@
+//! El documento: objetos, animación, selección e historial.
+//!
+//! La memoria de todo esto es del núcleo. Los objetos se comparten entre los pasos
+//! del historial y se copian al cambiarlos. Las mallas y las imágenes, que son
+//! inmutables, las crea quien llama: aquí se guarda una referencia a cada una, que
+//! se comparte y se suelta por medio de `Hooks`.
+//!
+//! Las estructuras coinciden con las de `crates/scene`, que comprueba sus tamaños.
+
+const std = @import("std");
+const memory = @import("memory.zig");
+const m = @import("math.zig");
+const Track = @import("track.zig").Track;
+const Joint = @import("skeleton.zig").Joint;
+const P = m.P;
+const a = memory.a;
+const must = memory.must;
+
+/// Referencia a algo que no es del núcleo. Dos iguales son lo mismo.
+const Token = usize;
+const Kind = enum(u32) { mesh, texture, skin, painted };
+
+const Hooks = extern struct {
+    /// Otra referencia a lo mismo.
+    share: *const fn (kind: Kind, from: *const Token) callconv(.c) Token,
+    drop: *const fn (kind: Kind, token: *Token) callconv(.c) void,
+    /// Lo que ocupa una malla o un reparto.
+    bytes: *const fn (kind: Kind, token: *const Token) callconv(.c) usize,
+};
+
+var hooks: Hooks = undefined;
+
+/// Hay que llamarla antes que a ninguna otra.
+export fn edilpir_scene_hooks(table: *const Hooks) void {
+    hooks = table.*;
+}
+
+// ------------------------------------------------------------ textos y huesos
+
+/// Lista con varios dueños que no cambia de tamaño. Vacía es nula.
+fn Shared(comptime T: type) type {
+    return extern struct {
+        items: ?[*]T = null,
+        len: usize = 0,
+
+        const Self = @This();
+        /// Delante de los elementos, alineado para cualquiera de ellos.
+        const head = 16;
+
+        fn block(s: Self) []align(16) u8 {
+            const start: [*]align(16) u8 = @alignCast(@as([*]u8, @ptrCast(s.items.?)) - head);
+            return start[0 .. head + s.len * @sizeOf(T)];
+        }
+
+        fn refs(s: Self) *memory.Count {
+            return @ptrCast(s.block().ptr);
+        }
+
+        pub fn slice(s: Self) []T {
+            return if (s.items) |p| p[0..s.len] else &.{};
+        }
+
+        fn alloc(len: usize) Self {
+            if (len == 0) return .{};
+            const bytes = must(a.alignedAlloc(u8, 16, head + len * @sizeOf(T)));
+            const s: Self = .{ .items = @ptrCast(@alignCast(bytes.ptr + head)), .len = len };
+            s.refs().* = .init(1);
+            return s;
+        }
+
+        fn retain(s: Self) Self {
+            if (s.items != null) memory.retain(s.refs());
+            return s;
+        }
+
+        fn release(s: *Self) void {
+            if (s.items != null and memory.release(s.refs())) {
+                if (T == Bone) for (s.slice()) |*b| b.release();
+                a.free(s.block());
+            }
+            s.* = .{};
+        }
+
+        /// Los elementos, para cambiarlos sin que lo noten los demás dueños.
+        fn own(s: *Self) []T {
+            if (s.items == null or memory.single(s.refs())) return s.slice();
+            const new = alloc(s.len);
+            @memcpy(new.slice(), s.slice());
+            if (T == Bone) for (new.slice()) |b| b.retain();
+            s.release();
+            s.* = new;
+            return s.slice();
+        }
+    };
+}
+
+const Text = Shared(u8);
+
+fn text(bytes: []const u8) Text {
+    const t = Text.alloc(bytes.len);
+    @memcpy(t.slice(), bytes);
+    return t;
+}
+
+const none = std.math.maxInt(u32);
+
+const Bone = extern struct {
+    name: Text,
+    track: Track,
+    head: P,
+    tail: P,
+    turn: P,
+    parent: u32,
+
+    fn retain(b: Bone) void {
+        _ = b.name.retain();
+        _ = b.track.retain();
+    }
+
+    fn release(b: *Bone) void {
+        b.name.release();
+        b.track.release();
+    }
+
+    fn equal(x: Bone, y: Bone) bool {
+        return std.mem.eql(u8, x.name.slice(), y.name.slice()) and x.parent == y.parent and
+            alike(x.head, y.head) and alike(x.tail, y.tail) and x.track.equal(y.track) and
+            // Con claves, el giro solo dice en qué fotograma se está.
+            (!x.track.isEmpty() or alike(x.turn, y.turn));
+    }
+};
+
+const Bones = Shared(Bone);
+
+fn alike(x: anytype, y: @TypeOf(x)) bool {
+    return std.meta.eql(x, y);
+}
+
+// ------------------------------------------------------------------- objetos
+
+pub const Material = extern struct {
+    color: [3]f32,
+    metallic: f32,
+    roughness: f32,
+    emission: f32,
+    glass: f32,
+    ior: f32,
+    pattern: u32,
+    second: [3]f32,
+    pattern_scale: f32,
+    mapped: bool,
+    relief: f32,
+};
+
+pub const Modifiers = extern struct { mirror: [3]bool, smooth: u32, count: u32, offset: P };
+
+/// Qué es en la simulación y cómo se comporta: `Body` de `physics.zig`.
+pub const Physics = extern struct { kind: u32, values: [8]f32 };
+
+var pool: memory.Pool(Object) = .{};
+
+pub const Object = extern struct {
+    refs: memory.Count,
+    /// Lo que sigue es lo que ve quien llama, que empieza en un múltiplo de 8.
+    spare: u32 = 0,
+    id: u32,
+    smooth: bool,
+    resting: bool,
+    /// Ni se ve ni sale en el render.
+    hidden: bool,
+    /// La malla que se ve. Lo que se mira en cada fotograma va junto.
+    mesh: Token,
+    /// Posición, giro y escala.
+    transform: [9]f32,
+    material: Material,
+    name: Text,
+    /// La malla de partida. Si no hay nada que aplicarle, la misma que se ve.
+    base: Token,
+    texture: Token,
+    maps: [3]Token,
+    /// Reparto de la malla entre los huesos: el último calculado y el hecho a mano.
+    skin: Token,
+    painted: Token,
+    motion: Track,
+    bones: Bones,
+    /// Huesos con los que se ha hecho `mesh`; ninguno en reposo.
+    shown: Bones,
+    modifiers: Modifiers,
+    physics: Physics,
+    /// Puntos por los que está sujeta una tela, en reposo y en sus ejes.
+    pins: Shared(P),
+
+    const tokens = .{
+        .{ "mesh", Kind.mesh }, .{ "base", Kind.mesh },       .{ "texture", Kind.texture },
+        .{ "skin", Kind.skin }, .{ "painted", Kind.painted },
+    };
+
+    fn retain(o: *Object) *Object {
+        memory.retain(&o.refs);
+        return o;
+    }
+
+    fn release(o: *Object) void {
+        if (!memory.release(&o.refs)) return;
+        inline for (tokens) |t| hooks.drop(t[1], &@field(o, t[0]));
+        for (&o.maps) |*map| hooks.drop(.texture, map);
+        inline for (.{ "name", "motion", "bones", "shown", "pins" }) |f| @field(o, f).release();
+        pool.destroy(o);
+    }
+
+    fn copy(o: *const Object) *Object {
+        const new = pool.create();
+        new.* = o.*;
+        new.refs = .init(1);
+        inline for (tokens) |t| @field(new, t[0]) = hooks.share(t[1], &@field(o, t[0]));
+        for (&new.maps, &o.maps) |*map, *old| map.* = hooks.share(.texture, old);
+        inline for (.{ "name", "motion", "bones", "shown", "pins" }) |f| _ = @field(o, f).retain();
+        return new;
+    }
+
+    /// Si al guardarlos darían lo mismo, aunque estén en otra postura.
+    fn savesLike(x: *const Object, y: *const Object) bool {
+        if (x == y) return true;
+        inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics" }) |f| {
+            if (!alike(@field(x, f), @field(y, f))) return false;
+        }
+        if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion)) return false;
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(x.pins.slice()), std.mem.sliceAsBytes(y.pins.slice()))) return false;
+        if (x.bones.items == y.bones.items) return true;
+        if (x.bones.len != y.bones.len) return false;
+        for (x.bones.slice(), y.bones.slice()) |b, c| if (!b.equal(c)) return false;
+        return true;
+    }
+
+    /// Lo que ocupa de más que la versión anterior, contando mallas y pesos.
+    fn bytes(o: *const Object, last: ?*const Object) usize {
+        var sum: usize = 0;
+        if (last == null or last.?.mesh != o.mesh) {
+            sum += hooks.bytes(.mesh, &o.mesh);
+            if (o.base != o.mesh) sum += hooks.bytes(.mesh, &o.base);
+        }
+        if (last == null or last.?.painted != o.painted) sum += hooks.bytes(.painted, &o.painted);
+        return sum;
+    }
+
+    fn hasBoneKeys(o: *const Object) bool {
+        for (o.bones.slice()) |b| if (!b.track.isEmpty()) return true;
+        return false;
+    }
+
+    /// Los huesos con los que hay que verlo; ninguno en reposo.
+    fn wanted(o: *const Object, resting: bool) []const Bone {
+        if (!resting) for (o.bones.slice()) |b| if (!alike(b.turn, .{ 0, 0, 0 })) return o.bones.slice();
+        return &.{};
+    }
+
+    /// Si la malla que se ve no es la que toca.
+    fn stale(o: *const Object, resting: bool) bool {
+        const want = o.wanted(resting);
+        const shown = o.shown.slice();
+        if (want.len != shown.len) return true;
+        if (want.ptr == shown.ptr) return false;
+        for (want, shown) |x, y| {
+            if (!alike(x.turn, y.turn) or !alike(x.head, y.head) or !alike(x.tail, y.tail) or x.parent != y.parent) return true;
+        }
+        return false;
+    }
+
+    /// Pone una clave con la posición, el giro y la escala actuales.
+    fn key(o: *Object, frame: u32) void {
+        o.motion.set(frame, &o.transform);
+    }
+
+    /// Pone una clave con la postura actual de todos los huesos.
+    fn keyBones(o: *Object, frame: u32) void {
+        for (o.bones.own()) |*b| {
+            // Sin vueltas de más desde la clave anterior.
+            var last: P = undefined;
+            if (frame > 0) if (b.track.before(frame - 1)) |i| {
+                const k = b.track.keys.?;
+                if (k.frames.items[i] < @as(f32, @floatFromInt(frame))) {
+                    last = k.values.items[i * 3 ..][0..3].*;
+                    var near: P = undefined;
+                    m.nearestTurn(&b.turn, &last, &near);
+                    b.turn = near;
+                }
+            };
+            b.track.set(frame, &b.turn);
+        }
+    }
+};
+
+export fn edilpir_text(bytes: [*]const u8, len: usize) Text {
+    return text(bytes[0..len]);
+}
+
+export fn edilpir_text_retain(t: *const Text) Text {
+    return t.retain();
+}
+
+export fn edilpir_text_release(t: *Text) void {
+    t.release();
+}
+
+/// Se queda con lo que hay en `from`, que quien llama ya no debe tocar.
+export fn edilpir_bones(from: [*]const Bone, count: usize) Bones {
+    const b = Bones.alloc(count);
+    @memcpy(b.slice(), from[0..count]);
+    return b;
+}
+
+export fn edilpir_bones_retain(b: *const Bones) Bones {
+    return b.retain();
+}
+
+export fn edilpir_bones_release(b: *Bones) void {
+    b.release();
+}
+
+export fn edilpir_bones_own(b: *Bones) void {
+    _ = b.own();
+}
+
+export fn edilpir_points(from: [*]const P, count: usize) Shared(P) {
+    const s = Shared(P).alloc(count);
+    @memcpy(s.slice(), from[0..count]);
+    return s;
+}
+
+export fn edilpir_points_retain(s: *const Shared(P)) Shared(P) {
+    return s.retain();
+}
+
+export fn edilpir_points_release(s: *Shared(P)) void {
+    s.release();
+}
+
+/// Tamaños para comprobar que coinciden con los de quien llama.
+export fn edilpir_scene_sizes(out: *[7]usize) void {
+    const o = Object;
+    out.* = .{ @sizeOf(o), @sizeOf(Bone), @sizeOf(Scene), @sizeOf(Document), @offsetOf(o, "id"), @offsetOf(o, "transform"), @offsetOf(o, "resting") };
+}
+
+/// Una copia aparte, que comparte con el original las mallas y lo demás.
+export fn edilpir_object_copy(o: *const Object) *Object {
+    return o.copy();
+}
+
+/// Se queda con lo que hay en `from`, que quien llama ya no debe tocar.
+export fn edilpir_object(from: *const Object) *Object {
+    const o = pool.create();
+    o.* = from.*;
+    o.refs = .init(1);
+    return o;
+}
+
+export fn edilpir_object_retain(o: *Object) *Object {
+    return o.retain();
+}
+
+export fn edilpir_object_release(o: *Object) void {
+    o.release();
+}
+
+/// Deja en `slot` un objeto que se puede cambiar sin que lo noten otros dueños.
+export fn edilpir_object_own(slot: **Object) *Object {
+    if (!memory.single(&slot.*.refs)) {
+        const new = slot.*.copy();
+        slot.*.release();
+        slot.* = new;
+    }
+    return slot.*;
+}
+
+export fn edilpir_object_saves_like(x: *const Object, y: *const Object) bool {
+    return x.savesLike(y);
+}
+
+export fn edilpir_object_stale(o: *const Object, resting: bool) bool {
+    return o.stale(resting);
+}
+
+export fn edilpir_object_key(o: *Object, frame: u32) void {
+    o.key(frame);
+}
+
+export fn edilpir_object_key_bones(o: *Object, frame: u32) void {
+    o.keyBones(frame);
+}
+
+/// Cambia la postura. Si está animada, en una clave.
+export fn edilpir_object_turn(o: *Object, turns: [*]const P, count: usize, frame: u32) void {
+    const bones = o.bones.own();
+    const n = @min(count, bones.len);
+    for (bones[0..n], turns[0..n]) |*b, turn| if (m.finite(turn)) {
+        b.turn = turn;
+    };
+    if (o.hasBoneKeys()) o.keyBones(frame);
+}
+
+fn changeEase(t: *Track, frame: u32, ease: u32) void {
+    const i = t.before(frame) orelse return;
+    t.setEase(@intFromFloat(t.keys.?.frames.items[i]), ease);
+}
+
+/// Cómo se sale de la clave que precede a un fotograma.
+export fn edilpir_object_ease(o: *Object, frame: u32, ease: u32) void {
+    changeEase(&o.motion, frame, ease);
+    if (o.hasBoneKeys()) for (o.bones.own()) |*b| changeEase(&b.track, frame, ease);
+}
+
+/// Cambia de sitio las claves de un fotograma.
+export fn edilpir_object_shift(o: *Object, from: u32, to: u32) void {
+    _ = o.motion.shift(from, to);
+    if (o.hasBoneKeys()) for (o.bones.own()) |*b| {
+        _ = b.track.shift(from, to);
+    };
+}
+
+/// Devuelve si había una clave en ese fotograma.
+export fn edilpir_object_unkey(o: *Object, frame: u32) bool {
+    var removed = o.motion.remove(frame);
+    if (o.hasBoneKeys()) for (o.bones.own()) |*b| {
+        removed = b.track.remove(frame) or removed;
+    };
+    return removed;
+}
+
+// --------------------------------------------------------------------- escena
+
+const Objects = extern struct {
+    items: ?[*]*Object = null,
+    len: usize = 0,
+    room: usize = 0,
+
+    pub fn slice(s: Objects) []*Object {
+        return if (s.items) |p| p[0..s.len] else &.{};
+    }
+
+    fn reserve(s: *Objects, room: usize) void {
+        if (room <= s.room) return;
+        const size = @max(room, s.room * 2, 8);
+        const new = must(a.alloc(*Object, size));
+        @memcpy(new[0..s.len], s.slice());
+        if (s.items) |p| a.free(p[0..s.room]);
+        s.items = new.ptr;
+        s.room = size;
+    }
+
+    fn push(s: *Objects, o: *Object) void {
+        s.reserve(s.len + 1);
+        s.items.?[s.len] = o;
+        s.len += 1;
+    }
+
+    fn copy(s: Objects) Objects {
+        var new: Objects = .{};
+        if (s.len > 0) {
+            // Justo, porque los pasos del historial no crecen.
+            const own = must(a.alloc(*Object, s.len));
+            for (own, s.slice()) |*o, old| o.* = old.retain();
+            new = .{ .items = own.ptr, .len = s.len, .room = s.len };
+        }
+        return new;
+    }
+
+    fn free(s: *Objects) void {
+        for (s.slice()) |o| o.release();
+        if (s.items) |p| a.free(p[0..s.room]);
+        s.* = .{};
+    }
+};
+
+pub const World = extern struct { sun: [3]f32, sky_strength: f32, sky: u32, haze: f32, gravity: f32, wind: f32, wind_azimuth: f32 };
+/// Posición, distancia y giro de la cámara en `camera`.
+const Timeline = extern struct { end: u32, fps: u32, camera: Track };
+
+const Scene = extern struct {
+    objects: Objects,
+    world: World,
+    timeline: Timeline,
+    next_id: u32,
+
+    fn copy(s: *const Scene) Scene {
+        var new = s.*;
+        new.objects = s.objects.copy();
+        new.timeline.camera = s.timeline.camera.retain();
+        return new;
+    }
+
+    fn free(s: *Scene) void {
+        s.objects.free();
+        s.timeline.camera.release();
+    }
+
+    pub fn find(s: *const Scene, id: u32) ?usize {
+        for (s.objects.slice(), 0..) |o, i| if (o.id == id) return i;
+        return null;
+    }
+
+    fn savesLike(x: *const Scene, y: *const Scene) bool {
+        if (!alike(x.world, y.world) or x.next_id != y.next_id or x.objects.len != y.objects.len) return false;
+        if (x.timeline.end != y.timeline.end or x.timeline.fps != y.timeline.fps) return false;
+        if (!x.timeline.camera.equal(y.timeline.camera)) return false;
+        for (x.objects.slice(), y.objects.slice()) |o, p| if (!o.savesLike(p)) return false;
+        return true;
+    }
+
+    /// Coloca los objetos con claves, y sus huesos, donde les toca en un instante.
+    fn place(s: *Scene, frame: f32) void {
+        for (s.objects.slice()) |*slot| {
+            var transform: [9]f32 = undefined;
+            if (slot.*.motion.sample(frame, &transform) and !alike(transform, slot.*.transform)) {
+                edilpir_object_own(slot).transform = transform;
+            }
+            const moved = for (slot.*.bones.slice()) |b| {
+                var turn: P = undefined;
+                if (b.track.sample(frame, &turn) and !alike(turn, b.turn)) break true;
+            } else false;
+            if (moved) for (edilpir_object_own(slot).bones.own()) |*b| {
+                _ = b.track.sample(frame, &b.turn);
+            };
+        }
+    }
+
+    /// Continúa la numeración del último objeto con el mismo nombre base.
+    fn freeName(s: *const Scene, name: []const u8) Text {
+        const base = split(name).base;
+        var i = s.objects.len;
+        while (i > 0) {
+            i -= 1;
+            const last = split(s.objects.slice()[i].name.slice());
+            if (!std.mem.eql(u8, last.base, base)) continue;
+            const full = must(std.fmt.allocPrint(a, "{s}.{d:0>3}", .{ base, last.number +| 1 }));
+            defer a.free(full);
+            return text(full);
+        }
+        return text(name);
+    }
+
+    fn number(s: *Scene) u32 {
+        defer s.next_id += 1;
+        return s.next_id;
+    }
+};
+
+/// Separa "Cubo.002" en "Cubo" y 2. Sin número es 0.
+fn split(name: []const u8) struct { base: []const u8, number: u32 } {
+    if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
+        const digits = name[dot + 1 ..];
+        const plain = for (digits) |c| {
+            if (!std.ascii.isDigit(c)) break false;
+        } else digits.len >= 3;
+        if (plain) if (std.fmt.parseInt(u32, digits, 10)) |n| {
+            return .{ .base = name[0..dot], .number = n };
+        } else |_| {};
+    }
+    return .{ .base = name, .number = 0 };
+}
+
+export fn edilpir_objects_copy(s: *const Objects) Objects {
+    return s.copy();
+}
+
+export fn edilpir_objects_free(s: *Objects) void {
+    s.free();
+}
+
+/// Se queda con la referencia.
+export fn edilpir_objects_push(s: *Objects, o: *Object) void {
+    s.push(o);
+}
+
+/// Quita los que no estén marcados.
+export fn edilpir_objects_keep(s: *Objects, keep: [*]const bool) void {
+    var n: usize = 0;
+    for (s.slice(), keep[0..s.len]) |o, stays| {
+        if (stays) {
+            s.items.?[n] = o;
+            n += 1;
+        } else o.release();
+    }
+    s.len = n;
+}
+
+/// Dónde está un objeto, o el máximo si no está.
+export fn edilpir_scene_find(s: *const Scene, id: u32) usize {
+    return s.find(id) orelse std.math.maxInt(usize);
+}
+
+/// Añade un objeto con número propio y un nombre que no esté ya. Se queda con lo
+/// que hay en `from`, salvo el nombre.
+export fn edilpir_scene_add(s: *Scene, from: *const Object, name: [*]const u8, len: usize) void {
+    const o = edilpir_object(from);
+    o.name = s.freeName(name[0..len]);
+    o.id = s.number();
+    s.objects.push(o);
+}
+
+/// Añade una copia de un objeto, de esta escena o de otra.
+export fn edilpir_scene_adopt(s: *Scene, from: *const Object, plain: bool) u32 {
+    const o = from.copy();
+    const old = from.name.slice();
+    const name = s.freeName(if (plain) split(old).base else old);
+    o.name.release();
+    o.name = name;
+    o.id = s.number();
+    s.objects.push(o);
+    return o.id;
+}
+
+export fn edilpir_scene_saves_like(x: *const Scene, y: *const Scene) bool {
+    return x.savesLike(y);
+}
+
+export fn edilpir_scene_place(s: *Scene, frame: f32) void {
+    s.place(frame);
+}
+
+/// El primer objeto desde `from` cuya malla hay que rehacer, o la cantidad si no
+/// queda ninguno. `rest` es el que se muestra en reposo.
+export fn edilpir_scene_stale(s: *const Scene, from: usize, rest: u32) usize {
+    const all = s.objects.slice();
+    for (all[@min(from, all.len)..], from..) |o, i| {
+        const resting = o.id == rest;
+        if (o.resting != resting and o.bones.len > 0 or o.stale(resting)) return i;
+    }
+    return all.len;
+}
+
+// ------------------------------------------------------------------ historial
+
+const most_steps = 200;
+
+const Step = struct {
+    scene: Scene,
+    selection: []u32,
+    /// Tamaño de las mallas que no estaban en el paso anterior.
+    bytes: usize,
+
+    fn free(s: *Step) void {
+        s.scene.free();
+        a.free(s.selection);
+    }
+};
+
+const History = struct {
+    undo: std.ArrayListUnmanaged(Step) = .empty,
+    redo: std.ArrayListUnmanaged(Step) = .empty,
+    /// En orden; el último es el activo. Puede contener objetos borrados.
+    selection: std.ArrayListUnmanaged(u32) = .empty,
+    /// Para devolver los que existen.
+    found: std.ArrayListUnmanaged(u32) = .empty,
+};
+
+pub const Document = extern struct {
+    scene: Scene,
+    /// Como se guardó por última vez.
+    saved: Scene,
+    history: *History,
+    /// Geometría que puede retener el historial. El último paso se conserva siempre.
+    most_bytes: usize,
+    /// Fotograma en el que están colocados los objetos animados.
+    frame: f32,
+    /// Se muestra en reposo mientras se edita.
+    resting: u32,
+
+    /// Se queda con la escena.
+    fn step(d: *const Document, scene: Scene) Step {
+        // Suele cambiar un solo objeto, así que basta comparar por posición.
+        const undo = d.history.undo.items;
+        const last: []const *Object = if (undo.len > 0) undo[undo.len - 1].scene.objects.slice() else &.{};
+        var bytes: usize = 0;
+        for (scene.objects.slice(), 0..) |o, i| {
+            const old = if (i < last.len) last[i] else null;
+            if (old != o) bytes += o.bytes(old);
+        }
+        return .{ .scene = scene, .selection = must(a.dupe(u32, d.history.selection.items)), .bytes = bytes };
+    }
+
+    fn checkpoint(d: *Document) void {
+        const h = d.history;
+        must(h.undo.append(a, d.step(d.scene.copy())));
+        var bytes: usize = 0;
+        for (h.undo.items) |s| bytes += s.bytes;
+        var gone: usize = 0;
+        while (h.undo.items.len - gone > most_steps or (bytes > d.most_bytes and h.undo.items.len - gone > 1)) {
+            bytes -= h.undo.items[gone].bytes;
+            h.undo.items[gone].free();
+            gone += 1;
+        }
+        h.undo.replaceRangeAssumeCapacity(0, gone, &.{});
+        clear(&h.redo);
+    }
+
+    fn clear(steps: *std.ArrayListUnmanaged(Step)) void {
+        for (steps.items) |*s| s.free();
+        steps.clearRetainingCapacity();
+    }
+
+    fn select(d: *Document, ids: []const u32) void {
+        d.history.selection.clearRetainingCapacity();
+        must(d.history.selection.appendSlice(a, ids));
+    }
+
+    /// Pone la escena y la selección de un paso, que deja de existir.
+    fn restore(d: *Document, s: Step) void {
+        d.scene = s.scene;
+        d.select(s.selection);
+        a.free(s.selection);
+        d.scene.place(d.frame); // el paso puede ser de otro fotograma
+    }
+
+    /// Cambia la escena por el último paso de una lista y pone la actual en la otra.
+    fn swap(d: *Document, from: *std.ArrayListUnmanaged(Step), to: *std.ArrayListUnmanaged(Step)) bool {
+        const s = from.pop() orelse return false;
+        must(to.append(a, d.step(d.scene)));
+        d.restore(s);
+        return true;
+    }
+};
+
+/// Prepara el historial de un documento al que ya se le han puesto las escenas.
+export fn edilpir_document_open(d: *Document) void {
+    d.history = memory.create(History);
+    d.history.* = .{};
+}
+
+/// Suelta el historial. Las dos escenas las suelta quien llama.
+export fn edilpir_document_close(d: *Document) void {
+    const h = d.history;
+    Document.clear(&h.undo);
+    Document.clear(&h.redo);
+    h.undo.deinit(a);
+    h.redo.deinit(a);
+    h.selection.deinit(a);
+    h.found.deinit(a);
+    a.destroy(h);
+}
+
+/// Llamar justo antes de modificar la escena.
+export fn edilpir_document_checkpoint(d: *Document) void {
+    d.checkpoint();
+}
+
+/// Descarta los cambios hechos desde el último `checkpoint`.
+export fn edilpir_document_rollback(d: *Document) void {
+    const s = d.history.undo.pop() orelse return;
+    d.scene.free();
+    d.restore(s);
+}
+
+export fn edilpir_document_undo(d: *Document) bool {
+    return d.swap(&d.history.undo, &d.history.redo);
+}
+
+export fn edilpir_document_redo(d: *Document) bool {
+    return d.swap(&d.history.redo, &d.history.undo);
+}
+
+export fn edilpir_document_steps(d: *const Document) usize {
+    return d.history.undo.items.len;
+}
+
+/// Pasa a otro fotograma. No es un cambio que haya que guardar o deshacer.
+export fn edilpir_document_frame(d: *Document, frame: f32) void {
+    d.frame = frame;
+    d.scene.place(frame);
+    d.saved.place(frame);
+}
+
+export fn edilpir_document_select(d: *Document, ids: [*]const u32, count: usize) void {
+    d.select(ids[0..count]);
+}
+
+/// Suma un objeto a la selección, o lo quita si ya estaba.
+export fn edilpir_document_toggle(d: *Document, id: u32) void {
+    const s = &d.history.selection;
+    var n: usize = 0;
+    for (s.items) |other| {
+        if (other == id) continue;
+        s.items[n] = other;
+        n += 1;
+    }
+    const was = n < s.items.len;
+    s.shrinkRetainingCapacity(n);
+    if (!was) must(s.append(a, id));
+}
+
+/// El último seleccionado que todavía existe, o el máximo si no hay ninguno.
+pub export fn edilpir_document_active(d: *const Document) u32 {
+    const s = d.history.selection.items;
+    var i = s.len;
+    while (i > 0) {
+        i -= 1;
+        if (d.scene.find(s[i]) != null) return s[i];
+    }
+    return none;
+}
+
+/// Los seleccionados que existen, en el orden de la escena. Vale hasta la próxima
+/// llamada.
+export fn edilpir_document_selected(d: *const Document, count: *usize) [*]const u32 {
+    const h = d.history;
+    h.found.clearRetainingCapacity();
+    var chosen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer chosen.deinit(a);
+    for (h.selection.items) |id| must(chosen.put(a, id, {}));
+    if (chosen.count() > 0) for (d.scene.objects.slice()) |o| {
+        if (chosen.contains(o.id)) must(h.found.append(a, o.id));
+    };
+    count.* = h.found.items.len;
+    return h.found.items.ptr;
+}
+
+// ------------------------------------------------------------------- pruebas
+
+const testing = std.testing;
+
+/// Referencias vivas a cada malla de mentira.
+var alive: [64]i32 = @splat(0);
+
+const fake: Hooks = .{
+    .share = struct {
+        fn f(_: Kind, t: *const Token) callconv(.c) Token {
+            if (t.* != 0) alive[t.*] += 1;
+            return t.*;
+        }
+    }.f,
+    .drop = struct {
+        fn f(_: Kind, t: *Token) callconv(.c) void {
+            if (t.* != 0) alive[t.*] -= 1;
+        }
+    }.f,
+    .bytes = struct {
+        fn f(kind: Kind, t: *const Token) callconv(.c) usize {
+            return if (kind == .mesh) 100 else t.*;
+        }
+    }.f,
+};
+
+fn sample(d: *Document, name: []const u8, mesh: Token) *Object {
+    var o = std.mem.zeroes(Object);
+    o.mesh = mesh;
+    o.base = mesh;
+    alive[mesh] += 2;
+    edilpir_scene_add(&d.scene, &o, name.ptr, name.len);
+    return d.scene.objects.slice()[d.scene.objects.len - 1];
+}
+
+test "deshacer, rehacer y descartar devuelven todas las referencias" {
+    edilpir_scene_hooks(&fake);
+    @memset(&alive, 0);
+    var d = std.mem.zeroes(Document);
+    d.most_bytes = 1000;
+    edilpir_document_open(&d);
+    const first = sample(&d, "Cubo", 1);
+    first.bones = edilpir_bones(&[_]Bone{.{
+        .name = text("a"),
+        .track = .{},
+        .head = .{ 0, 0, 0 },
+        .tail = .{ 0, 1, 0 },
+        .turn = .{ 0, 0, 0 },
+        .parent = none,
+    }}, 1);
+    _ = sample(&d, "Cubo", 2);
+    try testing.expectEqualStrings("Cubo.001", d.scene.objects.slice()[1].name.slice());
+    var random = std.Random.DefaultPrng.init(5);
+    const r = random.random();
+    for (0..3000) |i| {
+        const n = d.scene.objects.len;
+        const frame = r.uintLessThan(u32, 50);
+        switch (r.uintLessThan(u32, 9)) {
+            0 => edilpir_document_checkpoint(&d),
+            1 => _ = edilpir_document_undo(&d),
+            2 => _ = edilpir_document_redo(&d),
+            3 => edilpir_document_rollback(&d),
+            4 => edilpir_document_frame(&d, @floatFromInt(frame)),
+            5 => if (n > 0 and n < 40) {
+                edilpir_document_checkpoint(&d);
+                edilpir_document_toggle(&d, edilpir_scene_adopt(&d.scene, d.scene.objects.slice()[i % n], true));
+            },
+            6 => if (n > 2) {
+                edilpir_document_checkpoint(&d);
+                var keep: [64]bool = @splat(true);
+                keep[r.uintLessThan(usize, n)] = false;
+                edilpir_objects_keep(&d.scene.objects, &keep);
+            },
+            else => if (n > 0) {
+                edilpir_document_checkpoint(&d);
+                const o = edilpir_object_own(&d.scene.objects.slice()[i % n]);
+                o.transform[0] = @floatFromInt(i);
+                o.key(frame);
+                edilpir_object_turn(o, &.{.{ 0, 0, @floatFromInt(frame) }}, 1, frame);
+                o.keyBones(frame);
+                edilpir_object_shift(o, frame, frame + 3);
+                if (i % 3 == 0) _ = edilpir_object_unkey(o, frame + 3);
+                try testing.expect(o.bones.len == 0 or o.stale(false) == (o.wanted(false).len > 0));
+            },
+        }
+        // Cada objeto vivo tiene su sitio en la escena.
+        const active = edilpir_document_active(&d);
+        try testing.expect(active == none or d.scene.find(active) != null);
+        try testing.expect(d.history.undo.items.len <= most_steps);
+    }
+    // Quedan referencias, y ninguna cuando se cierra. La memoria la mira el asignador.
+    try testing.expect(alive[1] + alive[2] > 0);
+    edilpir_document_close(&d);
+    d.scene.free();
+    d.saved.free();
+    try testing.expect(alive[1] == 0 and alive[2] == 0);
+}
+
+test "los nombres siguen la numeración" {
+    try testing.expectEqualStrings("Cubo", split("Cubo.002").base);
+    try testing.expectEqual(2, split("Cubo.002").number);
+    for ([_][]const u8{ "Cubo.02", "Cubo.0a2", "Cubo.99999999999", "Cubo.", "" }) |name| {
+        try testing.expectEqualStrings(name, split(name).base);
+    }
+}

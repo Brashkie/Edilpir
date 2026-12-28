@@ -1,0 +1,752 @@
+//! Formato `.edil`: cabecera y bloques `etiqueta, longitud, datos, CRC-32`,
+//! todo en little-endian.
+//!
+//! Los bloques desconocidos se saltan, de modo que una versión puede añadir
+//! datos sin romper a las anteriores. `FIN ` permite detectar archivos cortados.
+//!
+//! Como `picture.zig`, se compila siempre con comprobaciones.
+
+const std = @import("std");
+const picture = @import("picture.zig");
+const Allocator = std.mem.Allocator;
+const Arena = picture.Arena;
+const Failure = picture.Failure;
+const Report = picture.Report;
+const crc32 = picture.crc32;
+
+const magic = "EDILPIR\x00";
+/// Solo cambia si un programa anterior ya no puede entender el archivo.
+/// La 2 incluye la etiqueta en el CRC; la 1 se sigue leyendo.
+const version = 2;
+
+/// Sin imagen, o hueso sin padre.
+pub const none = std.math.maxInt(u32);
+const max_frame = 100_000;
+const max_bones = 255;
+
+fn List(comptime T: type) type {
+    return extern struct {
+        items: [*]const T = undefined,
+        count: usize = 0,
+
+        const Self = @This();
+        fn slice(l: Self) []const T {
+            return l.items[0..l.count];
+        }
+        fn from(values: []const T) Self {
+            return .{ .items = values.ptr, .count = values.len };
+        }
+    };
+}
+
+/// Pendiente fijada a mano: fotograma, valor y lado de la clave.
+const Slope = extern struct { frame: u32, value: u32, side: u32, slope: f32 };
+
+/// Claves de un número de valores que depende de para qué sean.
+const Track = extern struct {
+    frames: List(u32) = .{},
+    eases: List(u32) = .{},
+    values: List(f32) = .{},
+    slopes: List(Slope) = .{},
+};
+
+const Mesh = extern struct {
+    positions: List([3]f32),
+    triangles: List([3]u32),
+    /// Si está hecha de polígonos: lados de cada uno y sus vértices seguidos.
+    sizes: List(u32) = .{},
+    corners: List(u32) = .{},
+    /// Tres por triángulo.
+    uvs: List([6]f32) = .{},
+    has_polygons: u32 = 0,
+    has_uvs: u32 = 0,
+};
+
+const Picture = extern struct { name: List(u8), file: List(u8) };
+
+const Modifiers = extern struct {
+    mirror: u32 = 0,
+    smooth: u32 = 0,
+    count: u32 = 1,
+    offset: [3]f32 = .{ 1.5, 0, 0 },
+
+    fn active(m: Modifiers) bool {
+        return m.mirror != 0 or m.smooth > 0 or m.count > 1;
+    }
+};
+
+const Bone = extern struct {
+    name: List(u8),
+    /// Anterior a él en la lista, o `none`.
+    parent: u32,
+    head: [3]f32,
+    tail: [3]f32,
+    turn: [3]f32,
+    track: Track,
+};
+
+/// Huesos que mueven un vértice y cuánto.
+const Weight = extern struct { bones: [4]u8, parts: [4]f32 };
+
+/// `Body` de `physics.zig`: qué es y cómo se comporta.
+const Physics = extern struct {
+    kind: u32 = 0,
+    /// Peso, rozamiento, rebote, elasticidad, rigidez al doblar, aire, separación y
+    /// volumen.
+    values: [8]f32 = .{ 1, 0.5, 0, 0, 0.2, 1, 0.005, 0 },
+};
+
+const Object = extern struct {
+    name: List(u8),
+    motion: Track = .{},
+    bones: List(Bone) = .{},
+    /// Hechos a mano, uno por vértice de la malla, o ninguno.
+    weights: List(Weight) = .{},
+    id: u32,
+    mesh: u32,
+    /// 1 si las normales son suaves, más 2 si está oculto.
+    smooth: u32,
+    /// Posición, giro, escala, color, metal, rugosidad y emisión.
+    values: [15]f32,
+    /// Cristal, índice de refracción, escala del dibujo y segundo color.
+    look: [6]f32 = .{ 0, 1.5, 1, 0.1, 0.1, 0.1 },
+    pattern: u32 = 0,
+    image: u32 = none,
+    modifiers: Modifiers = .{},
+    mapped: u32 = 0,
+    /// Imágenes de relieve, rugosidad y metal.
+    maps: [3]u32 = @splat(none),
+    relief: f32 = 1,
+    physics: Physics = .{},
+    /// Por dónde está sujeta una tela.
+    pins: List([3]f32) = .{},
+};
+
+const calm = [3]f32{ 9.81, 0, 0 };
+
+const Project = extern struct {
+    meshes: List(Mesh) = .{},
+    /// En orden de primer uso: las de color y después las demás.
+    images: List(Picture) = .{},
+    objects: List(Object) = .{},
+    camera: Track = .{},
+    next_id: u32 = 0,
+    end: u32 = 100,
+    fps: u32 = 24,
+    /// Si el cielo es el de la atmósfera, y cuánto polvo tiene.
+    air: u32 = 0,
+    haze: f32 = 1,
+    /// Giro, altura y fuerza del sol, y fuerza del cielo.
+    world: [4]f32 = .{ -0.7, 0.7, 3, 0.8 },
+    /// Gravedad, fuerza del viento y hacia dónde sopla.
+    forces: [3]f32 = calm,
+};
+
+// ---------------------------------------------------------------- escritura
+
+const Writer = struct {
+    a: Allocator,
+    out: std.ArrayListUnmanaged(u8) = .{},
+    /// Dónde empieza el bloque abierto.
+    start: usize = 0,
+
+    fn bytes(w: *Writer, data: []const u8) Allocator.Error!void {
+        try w.out.appendSlice(w.a, data);
+    }
+    /// Cualquier dato de 32 bits, o varios seguidos.
+    fn put(w: *Writer, value: anytype) Allocator.Error!void {
+        try w.bytes(std.mem.asBytes(&value));
+    }
+    fn many(w: *Writer, values: anytype) Allocator.Error!void {
+        try w.bytes(std.mem.sliceAsBytes(values));
+    }
+    fn text(w: *Writer, value: List(u8)) Allocator.Error!void {
+        try w.put(@as(u32, @intCast(value.count)));
+        try w.bytes(value.slice());
+    }
+    fn begin(w: *Writer, tag: *const [4]u8) Allocator.Error!void {
+        w.start = w.out.items.len;
+        try w.bytes(tag);
+        try w.put(@as(u64, 0));
+    }
+    fn body(w: *Writer) []u8 {
+        return w.out.items[w.start + 12 ..];
+    }
+    fn close(w: *Writer) Allocator.Error!void {
+        const own = w.out.items[w.start..];
+        std.mem.writeInt(u64, own[4..12], w.body().len, .little);
+        try w.put(crc32(crc32(0, own[0..4]), w.body()));
+    }
+    fn image(w: *Writer, p: Picture) Allocator.Error!void {
+        try w.begin("IMAG");
+        try w.text(p.name);
+        try w.bytes(p.file.slice());
+        try w.close();
+    }
+    fn track(w: *Writer, t: Track, comptime width: usize) Allocator.Error!void {
+        try w.put(@as(u32, @intCast(t.frames.count)));
+        for (t.frames.slice(), t.eases.slice(), 0..) |frame, ease, i| {
+            try w.put([2]u32{ frame, ease });
+            try w.many(t.values.slice()[i * width ..][0..width]);
+        }
+    }
+};
+
+fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
+    var w: Writer = .{ .a = a };
+    const objects = p.objects.slice();
+    // Lo que ocupa casi todo, para no tener que mover los datos al crecer.
+    var size: usize = 4096 + objects.len * 256;
+    for (p.meshes.slice()) |m| {
+        size += 80 + m.positions.count * 12 + m.triangles.count * 12 + (m.sizes.count + m.corners.count) * 4 + m.uvs.count * 24;
+    }
+    for (p.images.slice()) |i| size += i.file.count + i.name.count + 32;
+    try w.out.ensureTotalCapacity(a, size);
+
+    try w.bytes(magic);
+    try w.put(@as(u32, version));
+    for (p.meshes.slice()) |m| {
+        try w.begin("MALL");
+        try w.put([2]u32{ @intCast(m.positions.count), @intCast(m.triangles.count) });
+        try w.many(m.positions.slice());
+        try w.many(m.triangles.slice());
+        try w.close();
+        // Aparte, para que una versión sin polígonos pueda leer los triángulos.
+        if (m.has_polygons != 0) {
+            try w.begin("POLI");
+            try w.put(@as(u32, @intCast(m.sizes.count)));
+            try w.many(m.sizes.slice());
+            try w.many(m.corners.slice());
+            try w.close();
+        }
+        if (m.has_uvs != 0) {
+            try w.begin("UVS ");
+            try w.many(m.uvs.slice());
+            try w.close();
+        }
+    }
+
+    try w.begin("OBJS");
+    try w.put([2]u32{ p.next_id, @intCast(objects.len) });
+    for (objects) |o| {
+        try w.put(o.id);
+        try w.text(o.name);
+        try w.put([2]u32{ o.mesh, o.smooth });
+        try w.put(o.values);
+    }
+    try w.close();
+
+    var colors: usize = 0;
+    var modified = false;
+    var mapped = false;
+    var maps = false;
+    var animated = p.camera.frames.count > 0 or p.end != 100 or p.fps != 24;
+    var bones = false;
+    var weights = false;
+    var physics = !std.meta.eql(p.forces, calm);
+    for (objects) |o| {
+        if (o.image != none) colors = @max(colors, o.image + 1);
+        modified = modified or o.modifiers.active();
+        mapped = mapped or o.mapped != 0;
+        for (o.maps) |m| maps = maps or m != none;
+        animated = animated or o.motion.frames.count > 0;
+        bones = bones or o.bones.count > 0;
+        weights = weights or o.weights.count > 0;
+        physics = physics or o.pins.count > 0 or !std.meta.eql(o.physics, .{});
+    }
+    for (p.images.slice()[0..colors]) |i| try w.image(i);
+    // Desde aquí, un elemento por objeto en el orden de OBJS.
+    try w.begin("ASPE");
+    for (objects) |o| {
+        try w.put(o.look);
+        try w.put([2]u32{ o.pattern, o.image });
+    }
+    try w.close();
+    if (modified) {
+        try w.begin("MODI");
+        for (objects) |o| try w.put(o.modifiers);
+        try w.close();
+    }
+    if (mapped) {
+        try w.begin("MAPA");
+        for (objects) |o| try w.put(o.mapped);
+        try w.close();
+    }
+    if (maps) {
+        for (p.images.slice()[colors..]) |i| try w.image(i);
+        try w.begin("MAPS");
+        for (objects) |o| {
+            try w.put(o.maps);
+            try w.put(o.relief);
+        }
+        try w.close();
+    }
+    if (animated) {
+        try w.begin("ANIM");
+        try w.put([2]u32{ p.end, p.fps });
+        try w.track(p.camera, 6);
+        for (objects) |o| try w.track(o.motion, 9);
+        try w.close();
+        // Pendientes a mano. La pista 0 es la de la cámara.
+        const before = w.out.items.len;
+        try w.begin("CURV");
+        for (p.camera.slopes.slice()) |s| {
+            try w.put(@as(u32, 0));
+            try w.put(s);
+        }
+        for (objects, 1..) |o, i| for (o.motion.slopes.slice()) |s| {
+            try w.put(@as(u32, @intCast(i)));
+            try w.put(s);
+        };
+        if (w.body().len > 0) try w.close() else w.out.shrinkRetainingCapacity(before);
+    }
+    if (bones) {
+        try w.begin("HUES");
+        for (objects) |o| {
+            try w.put(@as(u32, @intCast(o.bones.count)));
+            for (o.bones.slice()) |b| {
+                try w.text(b.name);
+                try w.put(b.parent);
+                try w.put([3][3]f32{ b.head, b.tail, b.turn });
+                try w.track(b.track, 3);
+                try w.put(@as(u32, @intCast(b.track.slopes.count)));
+                try w.many(b.track.slopes.slice());
+            }
+        }
+        try w.close();
+    }
+    if (weights) {
+        try w.begin("PESO");
+        for (objects) |o| {
+            try w.put(@as(u32, @intCast(o.weights.count)));
+            try w.many(o.weights.slice());
+        }
+        try w.close();
+    }
+    try w.begin("MUND");
+    try w.put(p.world);
+    try w.close();
+    if (p.air != 0) {
+        try w.begin("AIRE");
+        try w.put(p.haze);
+        try w.close();
+    }
+    if (physics) {
+        try w.begin("FISI");
+        try w.put(p.forces);
+        for (objects) |o| {
+            try w.put(o.physics);
+            try w.put(@as(u32, @intCast(o.pins.count)));
+            try w.many(o.pins.slice());
+        }
+        try w.close();
+    }
+    try w.begin("FIN ");
+    try w.close();
+    return w.out.items;
+}
+
+// ------------------------------------------------------------------ lectura
+
+const Reader = struct {
+    a: Allocator,
+    data: []const u8,
+    report: *Report,
+
+    fn take(r: *Reader, n: usize) Failure![]const u8 {
+        if (n > r.data.len) return r.report.say("el archivo está incompleto");
+        defer r.data = r.data[n..];
+        return r.data[0..n];
+    }
+    fn u(r: *Reader) Failure!u32 {
+        return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
+    }
+    fn f(r: *Reader) Failure!f32 {
+        return (try r.floats(1))[0];
+    }
+    fn floats(r: *Reader, comptime n: usize) Failure![n]f32 {
+        const values = std.mem.bytesToValue([n]f32, (try r.take(n * 4))[0 .. n * 4]);
+        try r.finite(&values);
+        return values;
+    }
+    fn finite(r: *Reader, values: []const f32) Failure!void {
+        var bad: u32 = 0;
+        for (values) |v| bad |= @intFromBool(@as(u32, @bitCast(v)) & 0x7F80_0000 == 0x7F80_0000);
+        if (bad != 0) return r.report.say("número no finito");
+    }
+    /// Copia alineada de `n` elementos seguidos. No reserva más de lo que hay.
+    fn copy(r: *Reader, comptime T: type, n: usize) Failure!List(T) {
+        const data = try r.take(std.math.mul(usize, n, @sizeOf(T)) catch std.math.maxInt(usize));
+        const out = try r.a.alloc(T, n);
+        @memcpy(std.mem.sliceAsBytes(out), data);
+        return List(T).from(out);
+    }
+    fn text(r: *Reader) Failure!List(u8) {
+        return List(u8).from(try r.take(try r.u()));
+    }
+    fn track(r: *Reader, comptime width: usize) Failure!Track {
+        const count: usize = try r.u();
+        const Key = extern struct { frame: u32, ease: u32, values: [width]f32 };
+        const keys = (try r.copy(Key, count)).slice();
+        const frames = try r.a.alloc(u32, count);
+        const eases = try r.a.alloc(u32, count);
+        const values = try r.a.alloc([width]f32, count);
+        for (keys, frames, eases, values) |k, *frame, *ease, *value| {
+            frame.* = @min(k.frame, max_frame);
+            ease.* = if (k.ease > 2) 0 else k.ease;
+            value.* = k.values;
+        }
+        const flat = @as([*]const f32, @ptrCast(values.ptr))[0 .. count * width];
+        try r.finite(flat);
+        return .{ .frames = List(u32).from(frames), .eases = List(u32).from(eases), .values = List(f32).from(flat) };
+    }
+    fn slope(r: *Reader) Failure!Slope {
+        return .{ .frame = try r.u(), .value = try r.u(), .side = @min(try r.u(), 1), .slope = try r.f() };
+    }
+};
+
+fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!void {
+    var file: Reader = .{ .a = a, .data = data, .report = report };
+    if (!std.mem.startsWith(u8, data, magic)) return report.say("no es un proyecto de Edilpir");
+    file.data = data[magic.len..];
+    const own_version = try file.u();
+    if (own_version < 1 or own_version > version) {
+        return report.print("versión de formato {} no compatible", .{own_version});
+    }
+    var meshes: std.ArrayListUnmanaged(Mesh) = .{};
+    var images: std.ArrayListUnmanaged(Picture) = .{};
+    var objects: std.ArrayListUnmanaged(Object) = .{};
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .{};
+    var camera_slopes: std.ArrayListUnmanaged(Slope) = .{};
+    while (true) {
+        const tag = (try file.take(4))[0..4];
+        const length = std.mem.readInt(u64, (try file.take(8))[0..8], .little);
+        const body = try file.take(std.math.cast(usize, length) orelse std.math.maxInt(usize));
+        const sum = crc32(if (own_version == 1) 0 else crc32(0, tag), body);
+        if (sum != try file.u()) return report.say("los datos están dañados (CRC incorrecto)");
+        var r: Reader = .{ .a = a, .data = body, .report = report };
+        switch (std.mem.readInt(u32, tag, .big)) {
+            name("MALL") => {
+                const vertices: usize = try r.u();
+                const triangles: usize = try r.u();
+                if ((vertices + triangles) * 12 != r.data.len) return report.say("malla con tamaño incorrecto");
+                const positions = try r.copy([3]f32, vertices);
+                try r.finite(@as([*]const f32, @ptrCast(positions.items))[0 .. vertices * 3]);
+                try meshes.append(a, .{ .positions = positions, .triangles = try r.copy([3]u32, triangles) });
+            },
+            name("POLI") => {
+                if (meshes.items.len == 0) return report.say("polígonos sin malla");
+                const mesh = &meshes.items[meshes.items.len - 1];
+                const wrong = "polígonos con tamaño incorrecto";
+                mesh.sizes = try r.copy(u32, try r.u());
+                var total: usize = 0;
+                for (mesh.sizes.slice()) |n| {
+                    if (n < 3) return report.say(wrong);
+                    total += n;
+                }
+                if (total * 4 != r.data.len) return report.say(wrong);
+                mesh.corners = try r.copy(u32, total);
+                mesh.has_polygons = 1;
+            },
+            name("UVS ") => {
+                if (meshes.items.len == 0) return report.say("UV sin malla");
+                const mesh = &meshes.items[meshes.items.len - 1];
+                if (r.data.len != mesh.triangles.count * 24) return report.say("UV con tamaño incorrecto");
+                mesh.uvs = try r.copy([6]f32, mesh.triangles.count);
+                try r.finite(@as([*]const f32, @ptrCast(mesh.uvs.items))[0 .. mesh.uvs.count * 6]);
+                mesh.has_uvs = 1;
+            },
+            name("OBJS") => {
+                p.next_id = try r.u();
+                for (0..try r.u()) |_| {
+                    const id = try r.u();
+                    const own_name = try r.text();
+                    const mesh = try r.u();
+                    if (mesh >= meshes.items.len) return report.say("objeto sin malla");
+                    if (id >= p.next_id or (try seen.getOrPut(a, id)).found_existing) {
+                        return report.say("identificador de objeto repetido o no válido");
+                    }
+                    const smooth = try r.u();
+                    try objects.append(a, .{
+                        .id = id,
+                        .name = own_name,
+                        .mesh = mesh,
+                        .smooth = smooth & 3,
+                        .values = try r.floats(15),
+                    });
+                }
+            },
+            name("IMAG") => try images.append(a, .{ .name = try r.text(), .file = List(u8).from(r.data) }),
+            name("ASPE") => for (objects.items) |*o| {
+                o.look = try r.floats(6);
+                o.pattern = try r.u();
+                if (o.pattern > 3) return report.say("dibujo de material desconocido");
+                o.image = try image(&r, images.items.len);
+            },
+            name("MODI") => for (objects.items) |*o| {
+                o.modifiers = .{
+                    .mirror = try r.u() & 7,
+                    .smooth = try r.u(),
+                    .count = try r.u(),
+                    .offset = try r.floats(3),
+                };
+            },
+            name("MAPA") => for (objects.items) |*o| {
+                o.mapped = @intFromBool(try r.u() != 0);
+            },
+            name("MAPS") => for (objects.items) |*o| {
+                for (&o.maps) |*m| m.* = try image(&r, images.items.len);
+                o.relief = try r.f();
+            },
+            name("ANIM") => {
+                p.end = std.math.clamp(try r.u(), 1, max_frame);
+                p.fps = std.math.clamp(try r.u(), 1, 240);
+                p.camera = try r.track(6);
+                for (objects.items) |*o| o.motion = try r.track(9);
+            },
+            name("CURV") => {
+                var last: u32 = none;
+                var list: std.ArrayListUnmanaged(Slope) = .{};
+                while (r.data.len > 0) {
+                    const track = try r.u();
+                    const slope = try r.slope();
+                    if (track == 0) {
+                        try camera_slopes.append(a, slope);
+                        continue;
+                    }
+                    if (track > objects.items.len or objects.items[track - 1].motion.frames.count == 0) {
+                        return report.say("pendientes de una animación que no existe");
+                    }
+                    const slopes = &objects.items[track - 1].motion.slopes;
+                    // Las de una pista van seguidas.
+                    if (track != last) list = .{};
+                    last = track;
+                    if (list.items.len == 0) try list.appendSlice(a, slopes.slice());
+                    try list.append(a, slope);
+                    slopes.* = List(Slope).from(list.items);
+                }
+            },
+            name("HUES") => for (objects.items) |*o| {
+                const wrong = "esqueleto no válido";
+                const count = try r.u();
+                if (count > max_bones) return report.say(wrong);
+                const bones = try a.alloc(Bone, count);
+                for (bones, 0..) |*b, i| {
+                    b.name = try r.text();
+                    b.parent = try r.u();
+                    if (b.parent != none and b.parent >= i) return report.say(wrong);
+                    b.head = try r.floats(3);
+                    b.tail = try r.floats(3);
+                    b.turn = try r.floats(3);
+                    b.track = try r.track(3);
+                    b.track.slopes = try r.copy(Slope, try r.u());
+                    for (b.track.slopes.slice()) |s| {
+                        try r.finite(&.{s.slope});
+                        if (s.side > 1) return report.say(wrong);
+                    }
+                }
+                o.bones = List(Bone).from(bones);
+            },
+            name("PESO") => for (objects.items) |*o| {
+                const wrong = "pesos no válidos";
+                o.weights = try r.copy(Weight, try r.u());
+                if (o.weights.count == 0) continue;
+                if (o.bones.count == 0 or o.weights.count != meshes.items[o.mesh].positions.count) return report.say(wrong);
+                for (o.weights.slice()) |w| {
+                    try r.finite(&w.parts);
+                    var whole: f32 = 0;
+                    for (w.bones, w.parts) |b, part| {
+                        if (part < 0 or (part > 0 and b >= o.bones.count)) return report.say(wrong);
+                        whole += part;
+                    }
+                    if (!(whole > 0.5 and whole < 2)) return report.say(wrong);
+                }
+            },
+            name("MUND") => {
+                p.world = try r.floats(4);
+                p.air = 0;
+                p.haze = 1;
+            },
+            name("AIRE") => {
+                p.air = 1;
+                p.haze = try r.f();
+            },
+            name("FISI") => {
+                p.forces = try r.floats(3);
+                for (objects.items) |*o| {
+                    o.physics = .{ .kind = try r.u(), .values = try r.floats(8) };
+                    if (o.physics.kind > 3) return report.say("física desconocida");
+                    o.pins = try r.copy([3]f32, try r.u());
+                    try r.finite(@as([*]const f32, @ptrCast(o.pins.items))[0 .. o.pins.count * 3]);
+                }
+            },
+            name("FIN ") => break,
+            else => {},
+        }
+    }
+    p.meshes = List(Mesh).from(meshes.items);
+    p.images = List(Picture).from(images.items);
+    p.objects = List(Object).from(objects.items);
+    p.camera.slopes = List(Slope).from(camera_slopes.items);
+}
+
+fn name(comptime tag: *const [4]u8) u32 {
+    return comptime std.mem.readInt(u32, tag, .big);
+}
+
+fn image(r: *Reader, count: usize) Failure!u32 {
+    const i = try r.u();
+    if (i != none and i >= count) return r.report.say("falta una imagen");
+    return i;
+}
+
+// ----------------------------------------------------------------- frontera
+
+/// Archivo completo de un proyecto. Nulo si no hay memoria.
+export fn edilpir_project_write(p: *const Project, out: *[*]const u8, size: *usize) ?*Arena {
+    const own = picture.arena() orelse return null;
+    const file = write(own.allocator(), p) catch {
+        picture.edilpir_files_release(own);
+        return null;
+    };
+    out.* = file.ptr;
+    size.* = file.len;
+    return own;
+}
+
+/// Lee un proyecto. `data` debe seguir existiendo mientras se use el resultado. Si
+/// falla deja en `message` el motivo; si no, lo deja vacío.
+export fn edilpir_project_read(data: [*]const u8, size: usize, out: *Project, message: *[*]const u8, message_size: *usize) ?*Arena {
+    const own = picture.arena() orelse return null;
+    out.* = .{};
+    message_size.* = 0;
+    var report: Report = .{};
+    read(own.allocator(), data[0..size], out, &report) catch {
+        const text = own.allocator().dupe(u8, report.text) catch "?";
+        message.* = text.ptr;
+        message_size.* = text.len;
+    };
+    return own;
+}
+
+// ------------------------------------------------------------------ pruebas
+
+const testing = std.testing;
+
+test "ida y vuelta, cortes y daños" {
+    var own = Arena.init(testing.allocator);
+    defer own.deinit();
+    const a = own.allocator();
+    const mesh: Mesh = .{
+        .positions = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } }),
+        .triangles = List([3]u32).from(&.{.{ 0, 1, 2 }}),
+        .sizes = List(u32).from(&.{3}),
+        .corners = List(u32).from(&.{ 0, 1, 2 }),
+        .uvs = List([6]f32).from(&.{.{ 0, 0, 1, 0, 0, 1 }}),
+        .has_polygons = 1,
+        .has_uvs = 1,
+    };
+    const track: Track = .{
+        .frames = List(u32).from(&.{ 3, 9 }),
+        .eases = List(u32).from(&.{ 0, 2 }),
+        .values = List(f32).from(&(.{1.0} ** 9 ++ .{2.0} ** 9)),
+        .slopes = List(Slope).from(&.{ .{ .frame = 3, .value = 1, .side = 1, .slope = 4 }, .{ .frame = 9, .value = 0, .side = 0, .slope = 5 } }),
+    };
+    var bone: Bone = .{
+        .name = List(u8).from("Hueso"),
+        .parent = none,
+        .head = .{ 0, 0, 0 },
+        .tail = .{ 0, 1, 0 },
+        .turn = .{ 0.1, 0.2, 0.3 },
+        .track = track,
+    };
+    bone.track.values.count = 6;
+    var child = bone;
+    child.parent = 0;
+    const base: Object = .{
+        .name = List(u8).from("Uno"),
+        .id = 4,
+        .mesh = 0,
+        .smooth = 1,
+        .values = @splat(0.5),
+        .motion = track,
+        .bones = List(Bone).from(&.{ bone, child }),
+        .weights = List(Weight).from(&(.{Weight{ .bones = .{ 1, 0, 0, 0 }, .parts = .{ 0.75, 0.25, 0, 0 } }} ** 3)),
+        .image = 0,
+        .pattern = 3,
+        .maps = .{ 1, 0, none },
+        .modifiers = .{ .mirror = 5, .count = 3 },
+        .physics = .{ .kind = 1 },
+        .pins = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }),
+    };
+    var other = base;
+    other.id = 7;
+    other.motion = .{};
+    const png: Picture = .{ .name = List(u8).from("a.png"), .file = List(u8).from("datos") };
+    var camera = track;
+    camera.values.count = 12;
+    const project: Project = .{
+        .meshes = List(Mesh).from(&.{mesh}),
+        .images = List(Picture).from(&.{ png, png }),
+        .objects = List(Object).from(&.{ base, other, .{ .name = List(u8).from(""), .id = 0, .mesh = 0, .smooth = 0, .values = @splat(1) } }),
+        .camera = camera,
+        .next_id = 9,
+        .air = 1,
+        .haze = 2,
+    };
+    const good = try write(a, &project);
+    var report: Report = .{};
+    var back: Project = .{};
+    try read(a, good, &back, &report);
+    try testing.expectEqualSlices(u8, good, try write(a, &back));
+    try testing.expectEqual(2, back.objects.slice()[1].pins.count);
+    try testing.expectEqual(2, back.objects.slice()[1].bones.slice()[1].track.slopes.count);
+    var bad = try a.dupe(u8, good);
+    for (0..good.len) |i| {
+        back = .{};
+        try testing.expectError(error.Wrong, read(a, good[0..i], &back, &report));
+        bad[i] ^= 0x41;
+        try testing.expectError(error.Wrong, read(a, bad, &back, &report));
+        bad[i] = good[i];
+    }
+}
+
+test "contenido absurdo con sumas correctas" {
+    var random = std.Random.DefaultPrng.init(5);
+    const r = random.random();
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISI";
+    for (0..3000) |_| {
+        var own = Arena.init(testing.allocator);
+        defer own.deinit();
+        var w: Writer = .{ .a = own.allocator() };
+        try w.bytes(magic);
+        try w.put(@as(u32, version));
+        // Una malla y un objeto válidos, y después cualquier cosa.
+        try w.begin("MALL");
+        try w.put([2]u32{ 1, 0 });
+        try w.put([3]f32{ 0, 0, 0 });
+        try w.close();
+        try w.begin("OBJS");
+        try w.put([5]u32{ 9, 1, 3, 0, 0 });
+        try w.put(@as(u32, 0));
+        try w.put(@as([15]f32, @splat(0)));
+        try w.close();
+        for (0..6) |_| {
+            try w.begin(tags[r.uintLessThan(usize, tags.len / 4) * 4 ..][0..4]);
+            for (0..r.uintLessThan(usize, 60)) |_| {
+                try w.put(switch (r.uintLessThan(u32, 6)) {
+                    0 => r.int(u32),
+                    1 => none,
+                    else => r.uintLessThan(u32, 4),
+                });
+            }
+            try w.close();
+        }
+        try w.begin("FIN ");
+        try w.close();
+        var out: Project = .{};
+        var report: Report = .{};
+        read(own.allocator(), w.out.items, &out, &report) catch continue;
+        _ = try write(own.allocator(), &out);
+    }
+}

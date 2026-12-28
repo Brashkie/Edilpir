@@ -1,0 +1,10 @@
+[package]
+name = "edilpir-geometry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+edilpir-math.workspace = true
+edilpir-kernels.workspace = true

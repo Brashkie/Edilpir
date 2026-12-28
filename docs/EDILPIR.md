@@ -1,0 +1,338 @@
+# Edilpir: documento maestro
+
+**Create without limits.**
+
+Revisión 16, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+
+## 1. Qué es
+
+Edilpir es una plataforma nativa de creación digital 3D, con arquitectura propia, diseñada para rendir bien en cualquier equipo.
+
+**Identidad inicial:** el programa 3D que abre al instante y va fluido en un PC sin tarjeta gráfica.
+
+**Visión a largo plazo:** reunir modelado, escultura, animación, render, simulación, geometría procedural, materiales, texturizado, composición, vídeo y CAD en un mismo entorno, y competir con Blender, Maya, Houdini y Fusion en aspectos concretos y medibles.
+
+La visión marca la dirección. Lo que se construye en cada momento lo marca la hoja de ruta (sección 9).
+
+![El editor](imagenes/editor.png)
+
+![Render por CPU, en vivo dentro del editor](imagenes/render.png)
+
+## 2. Principios
+
+1. **Rendimiento medido.** Ninguna afirmación ni optimización se acepta sin un benchmark reproducible.
+2. **CPU-first.** Todo funciona sin GPU. En el futuro la GPU podrá ser un acelerador opcional, nunca un requisito.
+3. **Equipos modestos primero.** Poca RAM, inicio rápido, carga bajo demanda y cero consumo de CPU en reposo.
+4. **Independencia tecnológica.** Los componentes esenciales son propios. Una dependencia externa se justifica por escrito.
+5. **Multilenguaje con criterio.** Cada parte usa el lenguaje que mejor encaja, y las reescrituras se justifican midiendo.
+6. **Modularidad.** Cada subsistema se compila, prueba y sustituye por separado.
+7. **Siempre hay algo que funciona.** Cada versión es un programa utilizable de principio a fin, aunque sea pequeño.
+
+## 3. Lenguajes
+
+Edilpir es multilenguaje. Cada lenguaje se usa donde encaja mejor, sin que ninguno sea obligatorio.
+
+| Lenguaje | Papel | Estado |
+|---|---|---|
+| Zig | **Núcleo.** Hoy: matemáticas, mallas, rasterizador, path tracing, animación, esqueletos, escultura, imágenes (PNG y JPEG), formato `.edil`, escena, historial, física, reparto entre hilos, árbol de cajas del render, controles de la interfaz, todos los paneles y parte del editor (cámara, herramientas y selección) | En uso y creciendo |
+| Rust | Los modos del editor, ventana, glTF, OBJ y luz del cielo | En uso; se irá sustituyendo |
+| C | Reducción de ruido y conversión de color | En uso |
+| Fortran | Álgebra lineal densa | Sin uso concreto. La física se ha hecho en Zig: su método no necesita resolver sistemas densos, y así no hay que instalar otro compilador |
+| Assembly | Suma de comprobación (CRC-32) de los PNG | En uso desde la revisión 12, en x86-64. Se añade donde gane en un benchmark |
+| Free Pascal | Herramientas auxiliares | Sin uso concreto todavía |
+
+**Excluidos:** Python y TypeScript.
+
+Zig compila también el código C para cualquier destino, así que basta con instalar Rust y Zig 0.14.
+
+Zig, Rust y C pasan por LLVM y rinden igual si el algoritmo es el mismo. Medido aquí, con un hilo y AVX2:
+
+| Rutina | Rust | Zig | C |
+|---|---|---|---|
+| Proyectar 16 384 vértices | 21,0 µs | 20,4 µs | 19,9 µs |
+| CRC-32 de 256 KB | 529 µs | 529 µs | 526 µs |
+
+Por eso, entre esos tres, el lenguaje se elige por comodidad, seguridad y herramientas, no por velocidad.
+
+El ensamblador sí gana cuando el procesador tiene una instrucción que los otros no aprovechan. Con la multiplicación sin acarreo (PCLMULQDQ), el CRC-32 pasa de 2,05 a 14,7 GB/s. Si el procesador no la tiene, se usa la versión en Zig, y una prueba comprueba que las dos dan lo mismo.
+
+**El núcleo pasa a ser Zig.** Desde la revisión 8, los cálculos nuevos nacen en Zig (`crates/kernels/native`). Lo que ya existe en Rust se traslada por módulos, en este orden:
+
+1. Matemáticas y geometría. **Hecho** en la revisión 9.
+2. Rasterizador. **Hecho** en la revisión 10.
+3. Escena, historial y formato. **Hecho** entre las revisiones 11 y 12.
+4. Interfaz, editor, tareas y ventana. **Empezado** en la revisión 12: el dibujo y los controles de la interfaz (texto, botones, deslizadores y campos) ya están en Zig. En la revisión 13 pasan la cámara, la proyección, las herramientas de mover, girar y escalar, y toda la selección del modo edición. En la revisión 14, el reparto entre hilos y el panel de animación entero: controles, regla, claves, curvas y reproducción. En la revisión 15, los demás paneles (barra superior, herramientas, panel derecho con sus páginas y barra de estado) y la construcción del BVH. En la revisión 16 nacen ya en Zig los menús, el buscador de acciones, los iconos y lo que se agarra en la vista. Los modos del editor siguen en Rust, igual que la ventana.
+
+Cada módulo se cambia cuando el nuevo pasa las mismas pruebas y no es más lento. Hasta entonces sigue el anterior, para que siempre haya un programa que funciona. No se espera más velocidad por el cambio. Lo que se pierde es la comprobación de memoria y concurrencia que hace el compilador de Rust. Se compensa de tres maneras: cada módulo comprueba sus datos de entrada, las compilaciones de prueba vigilan cada índice y hay pruebas de estrés.
+
+La geometría se comparó con la anterior con decenas de miles de operaciones al azar: mismas caras y vértices, y ninguna coordenada difiere más de 0,0000002. Además salió más rápida, pero por guardar las caras en listas seguidas en vez de una lista por cara, no por el lenguaje.
+
+El rasterizador se comparó dibujando 500 escenas al azar con el anterior: de 42,6 millones de píxeles difieren 100, y 99 de ellos en una sola unidad de color. Es entre un 7 % y un 50 % más rápido, según la escena y los hilos, porque ahora recorre ocho píxeles a la vez de forma explícita.
+
+El formato y las imágenes se compararon convirtiendo cuatro proyectos y 46 millones de píxeles de fotos JPEG: los archivos y los píxeles son idénticos. Leer PNG es 1,8 veces más rápido, por el algoritmo; escribirlos tarda lo mismo y leer JPEG, un 4 % más. Como leen archivos ajenos, estos módulos se compilan siempre con las comprobaciones de índices activadas.
+
+La escena y el historial se compararon convirtiendo cinco proyectos a `.edil` y a `.glb`: los archivos son idénticos. Con 50 000 objetos, dibujar la vista cuesta 1 ms más que antes y moverlos, unos 13 ms menos. Las mallas y las imágenes siguen siendo de Rust, que las presta al núcleo contando referencias. La interfaz se comparó píxel a píxel en 100 imágenes durante 700 acciones al azar, sin diferencias achacables al cambio.
+
+La selección del modo edición se comparó con la anterior en 7500 acciones al azar sobre cinco mallas: los mismos elementos elegidos y las mismas marcas. La física nació ya en Zig. Los paneles se compararon en 8800 acciones al azar: la misma imagen y el mismo documento, bit a bit, tras cada una.
+
+**Fronteras.** Entre lenguajes se usa la ABI de C, con datos contiguos. La entrada no se copia; las mallas nuevas se copian una vez al volver. Las llamadas se hacen por baldosas o grupos de filas, nunca por elemento. Los núcleos se compilan para x86-64 básico y para AVX2, y se elige al arrancar.
+
+## 4. Dependencias externas
+
+Una dependencia se evalúa por rendimiento, memoria, seguridad, licencia, mantenimiento, compatibilidad, necesidad y coste de integración. No se reinventan estándares, protocolos ni servicios del sistema operativo.
+
+Estado actual: **ninguna** aparte de la biblioteca estándar de Rust y las bibliotecas del sistema. Para compilar hace falta Zig.
+
+## 5. Arquitectura
+
+### Existente
+
+| Módulo | Lenguaje | Responsabilidad |
+|---|---|---|
+| `crates/math` | Rust | Tipos y sumas de vectores; el resto está en `math.zig` |
+| `crates/kernels/native/scene.zig`, `track.zig`, `memory.zig` | Zig | Núcleo: objetos, escena, historial, curvas de animación y memoria |
+| `crates/kernels/native/tasks.zig` | Zig | Núcleo: hilos persistentes y reparto dinámico |
+| `crates/kernels/native/ui.zig` | Zig | Núcleo: lienzo, texto y controles de la interfaz |
+| `crates/kernels/native/timeline.zig` | Zig | Núcleo: panel de animación, con la regla, las curvas y la reproducción |
+| `crates/kernels/native/menus.zig` | Zig | Núcleo: lista única de acciones, de la que salen los menús, el buscador y las explicaciones de los botones |
+| `crates/kernels/native/icons.zig` | Zig | Núcleo: iconos, descritos con trazos y dibujados a cualquier tamaño |
+| `crates/kernels/native/gizmo.zig` | Zig | Núcleo: flechas, aros y cubos para transformar, y bola de ejes |
+| `crates/kernels/native/bars.zig`, `side.zig` | Zig | Núcleo: barra superior, herramientas, barra de estado y panel derecho con sus páginas |
+| `crates/kernels/native/bvh.zig`, `nodes.zig` | Zig | Núcleo: construcción del árbol de cajas del render, entre todos los hilos |
+| `crates/kernels/native/physics.zig`, `collide.zig` | Zig | Núcleo: telas, cuerpos rígidos, obstáculos, viento y distancia a una malla |
+| `crates/kernels/native/view.zig`, `select.zig` | Zig | Núcleo: cámara, herramientas del ratón y selección del modo edición |
+| `crates/kernels/native/crc.S` | Assembly | Núcleo: CRC-32 |
+| `crates/kernels/native/skeleton.zig` | Zig | Núcleo: posturas, reparto de la malla entre huesos, pincel de pesos, deformación y cadenas que siguen a un punto |
+| `crates/kernels/native/project.zig` | Zig | Núcleo: lectura y escritura de `.edil` |
+| `crates/kernels/native/picture.zig`, `jpeg.zig`, `compress.zig` | Zig | Núcleo: PNG, JPEG, compresión, niveles de detalle y relieve |
+| `crates/kernels/native/sculpt.zig` | Zig | Núcleo: pinceles y detalle dinámico (partir, unir y girar aristas) |
+| `crates/kernels/native/raster.zig` | Zig | Núcleo: rasterizador por baldosas, dibujos e imágenes, contorno, cuadrícula, líneas y puntos |
+| `crates/kernels/native/math.zig` | Zig | Núcleo: vectores, giros e inversas |
+| `crates/kernels/native/geometry.zig` | Zig | Núcleo: edición de polígonos, coordenadas UV, modificadores, primitivas y subdivisión (Catmull-Clark y Loop) |
+| `crates/geometry` | Rust | Guarda las mallas y ofrece las operaciones del núcleo |
+| `crates/scene` | Rust | Entrada segura a la escena del núcleo, materiales, esqueletos y simulación en segundo plano |
+| `crates/exchange` | Rust | Importar y exportar glTF y OBJ, con lector de JSON propio |
+| `crates/raster` | Rust | Cámara, imagen y reparto del rasterizador entre los hilos |
+| `crates/kernels` | Zig y C | Trazado de caminos, reducción de ruido, tono y entrada segura al núcleo |
+| `crates/pathtrace` | Rust | Preparación de la escena, acumulación progresiva y modelo de atmósfera |
+| `crates/ui` | Rust | Entrada segura a los controles del núcleo |
+| `crates/platform` | Rust | Ventana, entrada, diálogos y tipografía; hoy, Windows |
+| `crates/app` | Rust | Editor y herramienta de consola |
+
+Un módulo nuevo se crea cuando hay código que ponerle, no antes.
+
+### Decisiones tempranas
+
+Son difíciles de añadir después porque afectan a todo.
+
+- **Deshacer y rehacer: resuelto.** Cada paso guarda la escena completa; lo que no cambia se comparte. Se conservan 200 pasos y hasta 512 MB.
+- **Identificadores estables: resuelto.** Los objetos se referencian por identificador.
+- **Formato versionado: resuelto.** `.edil` va por bloques con CRC-32, ignora los que no conoce, lee los archivos de la versión 1 y se guarda sin arriesgar el archivo anterior. Falta la carga parcial.
+- **Grafo de dependencias: pendiente.** Hará falta para los nodos y para animar propiedades que dependan de otras.
+- **Automatización.** Sin Python, los usuarios necesitan otra vía. Candidato principal: extensiones WebAssembly sobre una API estable, por aislamiento y por admitir varios lenguajes. Decisión pendiente.
+- **Licencia.** Decidida: GPL, versión 3 o posterior. Quien distribuya Edilpir, o algo hecho con su código, debe ofrecer también el código fuente con la misma licencia.
+
+### Interfaz
+
+Se busca la comodidad de los programas profesionales, con diseño propio. Todo se dibuja por CPU, incluidos los iconos: no hay ningún archivo de imagen.
+
+- **Una acción se escribe una vez.** Su nombre, su dibujo, su atajo y lo que hace están en una sola lista. De ella salen los menús, el del botón derecho y el buscador, así que no pueden contradecirse. Las barras repiten todavía unos pocos nombres.
+- **Con un menú abierto, lo de debajo no ve el ratón.** Pulsar fuera solo lo cierra.
+- **Las pruebas usan los controles por su nombre**, no por su posición: buscan dónde se ha dibujado «Cubo» y pulsan ahí. Se puede mover un botón sin romperlas.
+- **Todo arrastre es un solo paso de deshacer**, también el de una flecha de la vista. Agarrarla sin arrastrar cuenta como un clic normal.
+- **Falta** la vista sin perspectiva (ortográfica), que necesita cambios en el rasterizador y en el render, y repartir la ventana en varias vistas.
+
+### Física
+
+Sigue la dinámica basada en posiciones (XPBD) con 480 pasos por segundo. En cada paso todo avanza por su cuenta, se corrigen las posiciones para que los hilos no se estiren y los cuerpos no se atraviesen, y la velocidad sale de lo que se ha movido cada cosa.
+
+- Los hilos de una tela se recorren de ida y vuelta en cada paso. Con un solo sentido la corrección no es simétrica y la tela ganaba energía de la nada: se agitaba incluso en caída libre.
+- El mismo comienzo da siempre el mismo resultado, bit a bit, con uno o con muchos hilos. Lo que se corrige se reparte en grupos en los que nada mueve lo mismo que otra cosa, y esos grupos salen de los datos, no de los hilos que haya.
+- Los choques entre cuerpos se reparten por niveles que respetan el orden, y dan lo mismo que haciéndolos de uno en uno. Con los grupos que usan las telas, más cortos, una torre de cajas se caía: el peso tardaba demasiado en llegar abajo.
+- Mientras calcula, lo que mide menos de 1e-38 cuenta como cero. El procesador tarda cien veces más con esos números, y se iba en ellos casi un tercio del tiempo de una tela.
+- El documento no guarda lo simulado. Solo guarda los ajustes, en un bloque `FISI` que las versiones anteriores se saltan.
+
+### Convenciones
+
+Sistema de coordenadas diestro, eje Y hacia arriba. Caras frontales en sentido antihorario.
+
+## 6. Aprovechamiento del hardware
+
+- Las instrucciones disponibles se detectan al ejecutar; nunca se suponen.
+- Datos contiguos y organizados según cómo se recorren.
+- Trabajo dividido en bloques que caben en caché.
+- Búferes reutilizados entre fotogramas.
+- El resultado no depende del número de hilos.
+
+## 7. Metas medibles de la 0.1
+
+Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM, gráficos integrados UHD 630, Windows 11.
+
+| Medida | Meta | Antes de optimizar | Ahora (28-12-2026) |
+|---|---|---|---|
+| 1 M de triángulos a 1080p, ambas caras | ≥ 30 FPS | 38 FPS | 98 FPS |
+| 1 M de triángulos a 1080p, solo frontales | ≥ 30 FPS | 63 FPS | 146 FPS |
+| 4 M de triángulos a 1080p, ambas caras | Sin fijar | 16 FPS | 44 FPS |
+| Path tracing a 720p, escena de ejemplo | Sin fijar | 49 M muestras/s | 34 M muestras/s, con vidrio, texturas, muestreo de lámparas y atmósfera |
+| Ruido a igual tiempo con una lámpara pequeña (varianza) | Sin fijar | 1 | Unas 50 veces menor |
+| Ruido a igual tiempo en la escena de ejemplo (varianza) | Sin fijar | 1 | Un 20 % menor |
+| Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 31 a 35 M muestras/s |
+| Preparar el BVH de 1 M de triángulos | Sin fijar | 0,20 a 0,26 s | 0,10 a 0,11 s |
+| Preparar el BVH de 9 M de triángulos | Sin fijar | 1,9 a 2,2 s | 1,0 a 1,1 s |
+| Reducción de ruido a 720p | Sin fijar | 56 ms | 42 a 56 ms |
+| Recalcular el cielo al mover el sol | Sin fijar | 85 ms | 2 ms |
+| Recalcular el cielo al cambiar la bruma | Sin fijar | 85 ms | 51 ms |
+| Editor con 10 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 10 ms |
+| Editor con 50 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 29 a 31 ms |
+| Fotograma más largo mientras se prepara el render, 1 M de triángulos | Sin fijar | 42 a 57 ms | 24 ms |
+| Fotograma más largo mientras se prepara el render, 9 M de triángulos | Sin fijar | 129 a 321 ms | 32 ms |
+| Extruir todas las caras de una malla de 20 000, por fotograma | Sin fijar | No existía | 16 ms |
+| Extruir la malla de 245 000 caras, solo la operación | Sin fijar | 501 ms | 29 ms |
+| Biselar 5000 aristas de esa malla | Sin fijar | 411 ms | 40 ms |
+| Repartir la imagen por trozos en esa malla | Sin fijar | 1413 ms | 88 ms |
+| Exportar 101 imágenes de 1080p con una muestra | Sin fijar | 82 s | 24 s |
+| Esculpir una malla de 90 000 triángulos, por fotograma | < 33 ms | No existía | 4 a 5 ms |
+| Esculpir una malla de 1 M de triángulos, por fotograma | < 33 ms | No existía | 20 a 22 ms |
+| Lo mismo creando detalle, 90 000 triángulos | < 33 ms | 9 a 10 ms | 6 a 8 ms |
+| Lo mismo creando detalle, 1 M de triángulos | < 33 ms | 53 a 61 ms | 23 a 27 ms |
+| Posar 20 huesos, 90 000 triángulos, por fotograma | < 33 ms | No existía | 6 ms |
+| Posar 20 huesos, 1 M de triángulos, por fotograma | < 33 ms | No existía | 26 ms |
+| Repartir 1 M de triángulos entre 20 huesos, al crearlos | Sin fijar | No existía | 442 ms |
+| Pintar pesos en 1 M de triángulos, por fotograma | < 33 ms | 94 ms | 46 ms |
+| Simular una tela de 10 000 vértices, por fotograma | Sin fijar | 72 a 83 ms | 12 a 14 ms; 49 ms con un hilo |
+| Simular 200 cajas que caen y se amontonan, por fotograma | Sin fijar | 59 a 81 ms | 12 a 19 ms; 44 a 66 ms con un hilo |
+| 200 pasos de historial con 1000 objetos | Sin fijar | 23 MB | 1 MB |
+| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 28 MB |
+| CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 2,2 MB |
+
+Cómo leer estos datos:
+
+- Las filas de rasterizado, escultura, esqueletos, path tracing de la escena de ejemplo, cielo, RAM, reposo y tamaño se han medido en la fecha indicada. Las demás son de la víspera.
+- El inicio (meta: < 500 ms) se midió en el primer visor, 29 a 42 ms, y no se ha repetido con el editor.
+- Los FPS son medianas y miden solo el rasterizado de un toro con color plano, sin interfaz ni copia a la ventana.
+- Una muestra es un camino completo desde un píxel, con hasta 8 rebotes.
+- El muestreo directo de lámparas baja las muestras por segundo, porque cada rebote puede lanzar un rayo más, pero cada muestra trae menos ruido. Por eso se compara el ruido a igual tiempo.
+- Los mapas de relieve, rugosidad y metal no restan velocidad a los materiales que no los usan: se comparó el mismo programa con y sin ellos.
+- Entre ejecuciones hay variaciones de hasta un 15 %.
+- El programa hace aún mucho menos que Blender. Estas cifras **no son una comparación** con él.
+
+Límites conocidos:
+
+- Una malla de 9 M de triángulos ocupa 1,3 GB con el render preparado.
+- Modelar sobre cientos de miles de caras a la vez no es fluido. Con 245 000 seleccionadas, extruir tarda unos 85 ms por fotograma e insertar 0,45 s. Casi todo se va ya en la selección y el dibujo, no en la operación.
+- Los huesos deforman con mezcla lineal: los giros muy grandes estrechan la articulación. El reparto automático puede dejar pequeñas abolladuras en axilas e ingles, que se corrigen pintando.
+- Pintar pesos con un millón de triángulos no llega a la meta de 33 ms por fotograma.
+- La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
+- La reducción de ruido solo va 3,3 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
+
+## 8. Calidad
+
+- `edilpir-stress` prueba escenas enormes, uso aleatorio y archivos dañados. Cada fallo que encuentra se corrige y, si es posible, queda cubierto por una prueba automática.
+- Las pruebas cubren sobre todo lo que falla en silencio: cobertura exacta de píxeles, recorte, concurrencia y archivos dañados.
+- Los `.glb` exportados se comprueban con un verificador propio de la especificación de glTF 2.0, independiente del importador.
+- La importación de esqueletos se comprueba contra la fórmula de la norma con un esqueleto hecho a la manera de otros programas (ejes propios, escala de 0,01, huesos sin orden). Aún no se ha probado con archivos reales de otros programas.
+- La física se comprueba con casos de resultado conocido: caída libre, rebote, una caja en una cuesta, una torre que se tiene en pie, una tela que no se estira ni atraviesa y un globo que conserva su volumen. Otra prueba exige el mismo resultado, bit a bit, con 1, 3 y 12 hilos.
+- Una comparación con otro programa exige la misma escena, resolución, calidad y equipo, y publicar el método.
+
+## 9. Hoja de ruta
+
+### 0.1: ver y mover
+
+- [x] Planificador de tareas
+- [x] Ventana nativa en Windows
+- [x] Rasterizador por CPU
+- [x] Cámara orbital
+- [x] Importación OBJ
+- [x] Benchmarks
+- [x] Escena con varios objetos y transformaciones
+- [x] Selección y movimiento de objetos
+- [x] Deshacer y rehacer
+- [x] Guardar y abrir proyectos
+- [x] Path tracing por CPU con reducción de ruido
+- [x] Interfaz con paneles
+- [x] Primitivas y subdivisión
+
+Completa en su primera versión. Falta el uso real para pulirla.
+
+### 0.2: modelar
+
+- [x] Mallas de polígonos, no solo triángulos
+- [x] Edición de vértices, aristas y caras
+- [x] Extruir, insertar, biselar, corte en bucle, crear caras, fusionar y borrar
+- [x] Render en vivo preparado en segundo plano
+- [x] Selección por recuadro y de varios objetos
+- [x] Escribir valores en los campos y al transformar
+- [x] Bisel redondeado con varios segmentos
+- [x] Corte recto (cuchillo)
+- [x] Modificadores no destructivos: espejo, suavizado y repetición
+- [ ] Ventana en Linux
+
+### 0.3: dar aspecto
+
+- [x] Texturas sin UV: imágenes PNG y JPEG, cuadros y ruido
+- [x] Vidrio liso y esmerilado
+- [x] Coordenadas UV: reparto automático y ajuste a mano
+- [x] Texturas en la vista de trabajo
+- [x] Luces de área muestreadas directamente
+- [x] Modelo de cielo con dispersión de la luz en la atmósfera
+- [x] Importar y exportar glTF y OBJ con materiales
+- [x] Mapas de relieve, rugosidad y metal
+
+### 0.4: dar vida
+
+- [x] Línea de tiempo y claves de objetos y cámara
+- [x] Exportar la animación como secuencia de imágenes
+- [x] Animación de objetos en glTF
+- [x] Escultura: inflar, suavizar, arrastrar, aplanar y pellizcar, con simetría
+- [x] Escultura con detalle que se crea bajo el pincel
+- [x] Curvas de animación editables
+- [x] Matemáticas y geometría en el núcleo en Zig
+- [x] Rasterizador en el núcleo en Zig
+- [x] Esqueletos: huesos, posturas, claves y exportación a glTF
+- [x] Formato `.edil` e imágenes en el núcleo en Zig
+- [x] Escena e historial en el núcleo en Zig
+- [x] Retocar a mano el reparto de la malla entre huesos
+- [x] Importar esqueletos de glTF
+- [x] Física: telas, cuerpos rígidos, obstáculos animados y viento
+- [x] Cámara, herramientas y selección del editor en el núcleo en Zig
+- [x] Física en varios hilos
+- [x] Reparto entre hilos y panel de animación en el núcleo en Zig
+- [x] BVH y todos los paneles en el núcleo en Zig
+- [x] Menús, buscador, iconos, asas en la vista, bola de ejes y panel con secciones, ojos y nombres
+- [ ] Vista ortográfica y varias vistas a la vez
+- [ ] Modos del editor y ventana en el núcleo en Zig
+
+### Después
+
+El orden se decidirá según el uso real: nodos y más modificadores, pelo y partículas, macOS y ARM64 optimizado, extensiones, composición y vídeo.
+
+El **CAD** se tratará casi como otro producto. Necesita un núcleo de sólidos exactos (B-rep) y un solucionador de restricciones, muy distintos de las mallas.
+
+## 10. Fuera de alcance por ahora
+
+CAD, vídeo, composición, fluidos y aceleración por GPU. Son parte de la visión, pero no se empieza ninguno hasta que modelar y renderizar funcione bien.
+
+## 11. Riesgos
+
+| Riesgo | Respuesta |
+|---|---|
+| Alcance inabarcable | Versiones pequeñas y completas; lista explícita de exclusiones |
+| Errores de memoria al pasar el núcleo de Rust a Zig | Un módulo cada vez, con las mismas pruebas; estrés y archivos dañados en cada paso |
+| Coste de mantener varios lenguajes | Zig como único compilador nativo adicional; fronteras pequeñas |
+| Límites de la CPU frente a la GPU en escenas grandes | Medir pronto; nivel de detalle; GPU opcional |
+| Reinventar demasiado | Construir lo que diferencia; justificar el resto |
+
+## 12. Cambios respecto a la primera versión
+
+| Antes | Ahora | Motivo |
+|---|---|---|
+| Competir con cuatro programas a la vez | Una identidad inicial concreta | Permite acabar algo y demostrarlo |
+| Seis lenguajes posibles, sin papeles definidos | Zig, Rust, C y ensamblador con papeles concretos; el resto, cuando haya un uso | Multilenguaje sin complejidad innecesaria |
+| Rust en la base del programa | Zig como núcleo, por módulos (desde la revisión 8) | Decisión del autor; el rendimiento es equivalente |
+| Sin dependencia de GPU | Lo mismo, admitiendo GPU opcional futura | Coherente con aprovechar el hardware |
+| Interfaz en la fase 4 | Ventana y visor desde el primer día | No se puede probar el modelado a ciegas |
+| Fases por subsistema | Versiones completas de principio a fin | Cada etapa se puede usar |
+| Sin mención a deshacer, dependencias, licencia ni automatización | Decisiones tempranas explícitas | Son caras de añadir después |
+| CAD junto al resto | Aplazado y separado | Requiere otro núcleo geométrico |
+| Árbol de directorios completo | Módulos según se necesitan | Evita carpetas vacías |
