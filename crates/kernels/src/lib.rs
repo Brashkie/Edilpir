@@ -9,8 +9,10 @@ pub mod geometry;
 pub mod obj;
 pub mod physics;
 pub mod raster;
+pub mod render;
 pub mod sculpt;
 pub mod select;
+pub mod shader;
 pub mod skeleton;
 pub mod sky;
 pub mod tasks;
@@ -60,6 +62,10 @@ pub struct Blas {
     pub uvs: *const [[f32; 2]; 3],
 }
 
+// SAFETY: solo señala datos que nadie cambia; leerlos es cosa de `render`.
+unsafe impl Send for Blas {}
+unsafe impl Sync for Blas {}
+
 /// Color de una superficie, con su dibujo.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -74,6 +80,41 @@ pub struct Look {
     pub width: u32,
     pub height: u32,
     pub mapped: u32,
+    /// Todo lo de los nodos lo pone `shader::attach`.
+    pub nodes: *const shader::Node,
+    pub count: u32,
+    pub fine: f32,
+    pub masks: shader::Masks,
+}
+
+impl Look {
+    /// Solo vale mientras vivan la imagen y los nodos. Con imagen no hay otro dibujo.
+    pub fn new(
+        pattern: u32,
+        color: [f32; 3],
+        second: [f32; 3],
+        scale: f32,
+        mapped: bool,
+        image: Option<raster::Level>,
+        nodes: &[shader::Node],
+    ) -> Look {
+        let mut look = Look {
+            texels: image.map_or(std::ptr::null(), |i| i.texels),
+            color,
+            pattern: if image.is_some() { PATTERN_IMAGE } else { pattern },
+            second,
+            scale,
+            width: image.map_or(0, |i| i.width),
+            height: image.map_or(0, |i| i.height),
+            mapped: mapped as u32,
+            nodes: std::ptr::null(),
+            count: 0,
+            fine: 0.0,
+            masks: shader::Masks::default(),
+        };
+        shader::attach(&mut look, nodes);
+        look
+    }
 }
 
 /// Tramo horizontal de píxeles de un triángulo, en el espacio de su objeto.
@@ -92,19 +133,6 @@ pub struct Span {
     pub level: f32,
 }
 
-/// Triángulo que emite luz, en el mundo.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct Lamp {
-    pub v0: [f32; 3],
-    pub e1: [f32; 3],
-    pub e2: [f32; 3],
-    /// Probabilidad de elegir este o uno anterior.
-    pub until: u32,
-    pub instance: u32,
-    pub triangle: u32,
-}
-
 /// Imagen con datos en vez de colores, o `Map::NONE`.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -113,6 +141,9 @@ pub struct Map {
     pub width: u32,
     pub height: u32,
 }
+
+// SAFETY: solo señalan datos que nadie cambia; leerlos es cosa de `render`.
+unsafe impl Send for Instance {}
 
 impl Map {
     pub const NONE: Map = Map { texels: std::ptr::null(), width: 0, height: 0 };
@@ -133,33 +164,9 @@ pub struct Instance {
     pub emission: f32,
     pub glass: f32,
     pub ior: f32,
-    /// Probabilidad por unidad de área de elegir un punto suyo como lámpara.
+    /// Lo pone el núcleo, igual que `to_local`.
     pub light_density: f32,
     pub smooth: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct Scene {
-    pub tlas: *const Node,
-    pub instances: *const Instance,
-    pub lamps: *const Lamp,
-    /// `SKY_SIZE` filas de `SKY_SIZE` colores, o nulo.
-    pub sky: *const [f32; 3],
-    pub eye: [f32; 3],
-    pub forward: [f32; 3],
-    pub right: [f32; 3],
-    pub up: [f32; 3],
-    pub sun_direction: [f32; 3],
-    pub sun: [f32; 3],
-    pub zenith: [f32; 3],
-    pub horizon: [f32; 3],
-    pub ground: [f32; 3],
-    pub width: u32,
-    pub height: u32,
-    pub max_bounces: u32,
-    pub has_glass: u32,
-    pub lamp_count: u32,
 }
 
 /// Sumas acumuladas de un píxel.
@@ -174,38 +181,25 @@ pub struct Pixel {
     pub pad: f32,
 }
 
-type Trace = unsafe extern "C" fn(*const Scene, u32, u32, u32, u32, u32, *mut Pixel);
 type Paint = unsafe extern "C" fn(*const Span, *const f32, u32, *mut u32);
-type Prepare = unsafe extern "C" fn(*const Pixel, *mut f32, *mut f32, i32, i32, i32, i32);
-type Filter =
-    unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, i32, i32, i32, i32, f32);
-type Resolve = unsafe extern "C" fn(*const Pixel, *const f32, *mut u32, i32, i32, i32, i32, f32);
-
 /// Un juego de núcleos compilado para un nivel de CPU.
 pub struct Kernels {
     pub name: &'static str,
-    /// (escena, x0, y0, x1, y1, muestra, píxeles)
-    pub trace: Trace,
     /// (tramo, distancias, cantidad, colores)
     pub paint: Paint,
     pub raster: &'static raster::Table,
-    /// (píxeles, luz, guía, ancho, separación, y0, y1). Cada búfer son 4 planos
-    /// que empiezan cada `separación` valores.
-    pub prepare: Prepare,
-    /// (luz, guía, luz filtrada, ancho, alto, separación, y0, y1, paso, tolerancia)
-    pub filter: Filter,
-    /// (píxeles, luz o nulo, salida, ancho, separación, y0, y1, exposición)
-    pub resolve: Resolve,
+    pub render: render::Table,
 }
 
 macro_rules! level {
     ($constant:ident, $name:literal, $trace:ident, $paint:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident) => {
         unsafe extern "C" {
-            fn $trace(s: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, n: u32, p: *mut Pixel);
+            fn $trace(s: *const render::Scene, x0: u32, y0: u32, x1: u32, y1: u32, n: u32, p: *mut Pixel);
             static $raster: raster::Table;
             fn $paint(s: *const Span, d: *const f32, n: u32, o: *mut u32);
             fn $prepare(
                 p: *const Pixel, l: *mut f32, g: *mut f32, w: i32, p4: i32, y0: i32, y1: i32,
+                n: f32,
             );
             fn $filter(
                 i: *const f32, g: *const f32, o: *mut f32, w: i32, h: i32, p4: i32, y0: i32,
@@ -218,13 +212,10 @@ macro_rules! level {
         }
         static $constant: Kernels = Kernels {
             name: $name,
-            trace: $trace,
             paint: $paint,
             // SAFETY: tabla constante, con la misma forma que en `raster.zig`.
             raster: unsafe { &$raster },
-            prepare: $prepare,
-            filter: $filter,
-            resolve: $resolve,
+            render: render::Table { trace: $trace, prepare: $prepare, filter: $filter, resolve: $resolve },
         };
     };
 }
@@ -278,7 +269,7 @@ mod tests {
                 .spawn();
             (file, child.expect("Zig"))
         };
-        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "sculpt.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
+        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
         }

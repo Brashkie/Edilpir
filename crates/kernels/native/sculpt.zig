@@ -7,6 +7,7 @@
 const std = @import("std");
 const m = @import("math.zig");
 const Buffer = @import("buffer.zig").Buffer;
+const Stroke = @import("stroke.zig").Stroke;
 
 const V = m.V;
 const P = m.P;
@@ -19,29 +20,14 @@ const Error = error{OutOfMemory};
 
 const none = std.math.maxInt(u32);
 
-const Brush = extern struct {
-    center: P,
-    radius: f32,
-    /// Hacia dónde mira la superficie bajo el pincel, con longitud 1.
-    normal: P,
-    /// Con signo: negativa hunde en vez de inflar.
-    strength: f32,
-    kind: u32,
-};
-
-const brush_inflate = 0;
-const brush_smooth = 1;
-const brush_flatten = 2;
-const brush_pinch = 3;
-
 /// Zona en la que se ajusta el tamaño de los triángulos.
-const Detail = extern struct {
-    center: P,
+const Detail = struct {
+    center: V,
     radius: f32,
     /// Longitud que se busca para las aristas.
     length: f32,
     /// Si además se unen las que son mucho más cortas.
-    join: u32,
+    join: bool,
     /// Triángulos a partir de los que ya no se añaden más.
     limit: usize,
 };
@@ -56,12 +42,6 @@ const Shown = extern struct {
 
 inline fn after(corner: u32) u32 {
     return if (corner % 3 == 2) corner - 2 else corner + 1;
-}
-
-/// De 1 en el centro a 0 en el borde, sin escalón en ninguno de los dos.
-inline fn weight(square: f32, radius: f32) f32 {
-    const x = 1.0 - square / (radius * radius);
-    return if (x > 0) x * x else 0;
 }
 
 /// Vértices o triángulos seguidos que comparten caja.
@@ -107,7 +87,7 @@ const Boxes = struct {
     }
 };
 
-const Clay = struct {
+pub const Clay = struct {
     positions: Buffer(P) = .{},
     triangles: Buffer([3]u32) = .{},
     /// Vacío si la malla no tiene.
@@ -120,6 +100,8 @@ const Clay = struct {
     triangle_boxes: Boxes = .{},
     vertex_boxes: Boxes = .{},
 
+    stroke: Stroke = .{},
+
     // Memoria de trabajo.
     chosen: Buffer(u32) = .{},
     moved: Buffer(P) = .{},
@@ -129,6 +111,12 @@ const Clay = struct {
     dead_triangles: Buffer(u32) = .{},
     dead_vertices: Buffer(u32) = .{},
 
+    /// De 1 en el centro a 0 en el borde, sin escalón en ninguno de los dos.
+    pub inline fn weight(d2: f32, radius: f32) f32 {
+        const x = 1.0 - d2 / (radius * radius);
+        return if (x > 0) x * x else 0;
+    }
+
     fn free(s: *Clay) void {
         inline for (std.meta.fields(Clay)) |f| @field(s, f.name).free();
     }
@@ -136,7 +124,7 @@ const Clay = struct {
     inline fn vertex(s: *const Clay, corner: u32) u32 {
         return s.triangles.items[corner / 3][corner % 3];
     }
-    inline fn at(s: *const Clay, v: u32) V {
+    pub inline fn at(s: *const Clay, v: u32) V {
         return s.positions.items[v];
     }
     inline fn uv(s: *const Clay, corner: u32) Uv {
@@ -204,7 +192,7 @@ const Clay = struct {
         }
     }
 
-    inline fn move(s: *Clay, v: u32, to: V) void {
+    pub inline fn move(s: *Clay, v: u32, to: V) void {
         s.positions.items[v] = to;
         s.vertex_boxes.touch(v);
         var corners = s.fan(v);
@@ -258,7 +246,7 @@ const Clay = struct {
     }
 
     /// Primer triángulo que toca un rayo, o cuántos hay si no toca ninguno.
-    fn pick(s: *Clay, o: V, d: V, distance: *f32) usize {
+    pub fn pick(s: *Clay, o: V, d: V, distance: *f32) usize {
         s.refresh();
         const all = s.triangles.items;
         // Sin ceros: 0 por infinito no es un número.
@@ -353,7 +341,19 @@ const Clay = struct {
         return if (total > 0) sum * splat(1.0 / total) else s.at(v);
     }
 
-    fn apply(s: *Clay, brush: *const Brush) Error!usize {
+    /// Una pincelada.
+    pub const Dab = struct {
+        center: V,
+        radius: f32,
+        /// Hacia dónde mira la superficie bajo el pincel, con longitud 1.
+        normal: V,
+        /// Con signo: negativa hunde en vez de inflar.
+        strength: f32,
+        kind: enum { inflate, smooth, flatten, pinch, layer, crease },
+    };
+
+    /// Devuelve cuántos vértices ha movido.
+    pub fn apply(s: *Clay, brush: *const Dab) Error!usize {
         const center: V = brush.center;
         const normal: V = brush.normal;
         try s.gather(center, brush.radius);
@@ -361,10 +361,10 @@ const Clay = struct {
         const count = chosen.len;
         try s.moved.resize(count);
 
-        // Plano medio de la zona, para aplanar.
+        // Plano medio de la zona, para aplanar y para poner capas encima.
         var middle = splat(0);
         var total: f32 = 0;
-        if (brush.kind == brush_flatten) {
+        if (brush.kind == .flatten or brush.kind == .layer) {
             for (chosen) |v| {
                 const d = s.at(v) - center;
                 const w = weight(dot(d, d), brush.radius);
@@ -380,20 +380,54 @@ const Clay = struct {
             const d = p - center;
             const w = weight(dot(d, d), brush.radius) * brush.strength;
             out.* = switch (brush.kind) {
-                brush_inflate => blk: {
+                .inflate => blk: {
                     const own = s.vertexNormal(v);
                     // La otra cara de algo delgado no se toca.
                     const same: f32 = if (dot(own, normal) > 0) 1 else 0;
                     break :blk p + own * splat(w * brush.radius * same);
                 },
-                brush_smooth => p + (s.neighborMean(v) - p) * splat(w),
-                brush_flatten => p - normal * splat(dot(p - middle, normal) * w),
-                brush_pinch => p - (d - normal * splat(dot(d, normal))) * splat(w),
-                else => p,
+                .smooth => p + (s.neighborMean(v) - p) * splat(w),
+                .flatten => p - normal * splat(dot(p - middle, normal) * w),
+                .pinch => p - (d - normal * splat(dot(d, normal))) * splat(w),
+                // Rellena hasta una altura sobre el plano medio, y no más.
+                .layer => blk: {
+                    const own = s.vertexNormal(v);
+                    if (!(dot(own, normal) > 0)) break :blk p;
+                    const high = dot(p - middle, normal) - brush.strength * brush.radius * 0.5;
+                    const lack = if (brush.strength > 0) @min(high, 0) else @max(high, 0);
+                    break :blk p - normal * splat(lack * @min(@abs(w), 1));
+                },
+                // Junta y hunde a la vez.
+                .crease => blk: {
+                    const own = s.vertexNormal(v);
+                    const same: f32 = if (dot(own, normal) > 0) 1 else 0;
+                    const beside = d - normal * splat(dot(d, normal));
+                    break :blk p - (beside * splat(@abs(w)) + normal * splat(w * brush.radius * 0.6)) * splat(same);
+                },
             };
         }
-        for (chosen, s.moved.items) |v, p| s.move(v, p);
-        return count;
+        var changed: usize = 0;
+        for (chosen, s.moved.items) |v, p| {
+            changed += @intFromBool(!std.meta.eql(p, s.positions.items[v]));
+            s.move(v, p);
+        }
+        return changed;
+    }
+
+    /// Suma `delta` a lo que está cerca del centro.
+    pub fn grab(s: *Clay, center: V, radius: f32, delta: V) void {
+        s.gather(center, radius) catch return;
+        for (s.chosen.items) |v| {
+            const d = s.at(v) - center;
+            s.move(v, s.at(v) + delta * splat(weight(dot(d, d), radius)));
+        }
+    }
+
+    /// Ajusta el tamaño de los triángulos de una zona. Devuelve cuántos cambios ha hecho;
+    /// si falta memoria se queda a medias, pero con una malla correcta.
+    pub fn refine(s: *Clay, zone: *const Detail) usize {
+        const before = s.triangles.items.len;
+        return s.adjust(zone) catch @max(s.triangles.items.len -% before, 1);
     }
 
     // -------------------------------------------------------------- detalle
@@ -733,7 +767,7 @@ const Clay = struct {
         defer s.compact();
         var changes = try s.divide(zone, most);
         // Lo diminuto se une siempre: no aporta forma y estorba a los pinceles.
-        const least = length * @as(f32, if (zone.join != 0) 0.4 else 0.01);
+        const least = length * @as(f32, if (zone.join) 0.4 else 0.01);
         for (s.area.items) |t| for (0..3) |k| {
             const own = s.triangles.items[t];
             if (own[0] == none) break;
@@ -751,7 +785,7 @@ const Clay = struct {
 const page = std.heap.page_allocator;
 
 /// Los índices deben ser válidos. Nulo si no hay memoria.
-export fn edilpir_clay_create(
+pub export fn edilpir_clay_create(
     positions: [*]const P,
     vertex_count: usize,
     triangles: [*]const [3]u32,
@@ -767,7 +801,7 @@ export fn edilpir_clay_create(
     return s;
 }
 
-export fn edilpir_clay_destroy(s: *Clay) void {
+pub export fn edilpir_clay_destroy(s: *Clay) void {
     s.free();
     page.destroy(s);
 }
@@ -781,48 +815,6 @@ export fn edilpir_clay_show(s: *const Clay, out: *Shown) void {
         .triangle_count = s.triangles.items.len,
         .uvs = if (s.mapped()) s.uvs.items.ptr else null,
     };
-}
-
-/// Una pasada del pincel. Devuelve a cuántos vértices ha afectado.
-export fn edilpir_clay_brush(s: *Clay, brush: *const Brush) usize {
-    return s.apply(brush) catch 0;
-}
-
-/// Avisa de que se han cambiado las posiciones desde fuera.
-export fn edilpir_clay_moved(s: *Clay) void {
-    @memset(s.triangle_boxes.stale.items, true);
-    @memset(s.vertex_boxes.stale.items, true);
-}
-
-/// Primer triángulo que toca un rayo, o cuántos hay si no toca ninguno.
-export fn edilpir_clay_pick(s: *Clay, origin: *const P, direction: *const P, distance: *f32) usize {
-    return s.pick(origin.*, direction.*, distance);
-}
-
-/// Ajusta el tamaño de los triángulos de una zona. Devuelve cuántos cambios ha
-/// hecho; si falta memoria se queda a medias, pero con una malla correcta.
-export fn edilpir_clay_adjust(s: *Clay, zone: *const Detail) usize {
-    const before = s.triangles.items.len;
-    return s.adjust(zone) catch @max(s.triangles.items.len -% before, 1);
-}
-
-/// Suma a los vértices el desplazamiento `delta`, según lo cerca que estaban del
-/// centro en `from`, o que están ahora si es nulo.
-export fn edilpir_clay_grab(s: *Clay, from: ?[*]const P, center: *const P, radius: f32, delta: *const P) void {
-    const c: V = center.*;
-    const base = from orelse {
-        s.gather(c, radius) catch return;
-        for (s.chosen.items) |v| {
-            const d = s.at(v) - c;
-            s.move(v, s.at(v) + @as(V, delta.*) * splat(weight(dot(d, d), radius)));
-        }
-        return;
-    };
-    for (base[0..s.positions.items.len], 0..) |p, v| {
-        const d = @as(V, p) - c;
-        const w = weight(dot(d, d), radius);
-        if (w > 0) s.move(@intCast(v), s.at(@intCast(v)) + @as(V, delta.*) * splat(w));
-    }
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -891,8 +883,8 @@ test "ajustar el detalle no cambia la forma ni abre la malla" {
     };
     const s = edilpir_clay_create(&box_points, 8, &box_faces, 12, &uvs).?;
     defer edilpir_clay_destroy(s);
-    var zone: Detail = .{ .center = .{ 0.2, 0.1, 1 }, .radius = 0.4, .length = 0.05, .join = 0, .limit = 1 << 20 };
-    try testing.expect(edilpir_clay_adjust(s, &zone) > 100);
+    var zone: Detail = .{ .center = .{ 0.2, 0.1, 1 }, .radius = 0.4, .length = 0.05, .join = false, .limit = 1 << 20 };
+    try testing.expect(s.refine(&zone) > 100);
     try check(s, true);
     try testing.expectApproxEqAbs(@as(f32, 8), volume(s), 1e-3);
     for (s.triangles.items, 0..) |_, t| {
@@ -905,10 +897,10 @@ test "ajustar el detalle no cambia la forma ni abre la malla" {
     const fine = s.triangles.items.len;
     zone.radius = 1.5;
     zone.length = 0.6;
-    _ = edilpir_clay_adjust(s, &zone);
+    _ = s.refine(&zone);
     try testing.expect(s.triangles.items.len > fine * 9 / 10);
-    zone.join = 1;
-    for (0..8) |_| _ = edilpir_clay_adjust(s, &zone);
+    zone.join = true;
+    for (0..8) |_| _ = s.refine(&zone);
     try check(s, true);
     try testing.expect(s.triangles.items.len < fine / 4);
     try testing.expectApproxEqAbs(@as(f32, 8), volume(s), 0.4);
@@ -934,32 +926,30 @@ test "esculpir al azar deja siempre una malla cerrada y finita" {
                 .center = center,
                 .radius = radius,
                 .length = radius * (0.08 + rng.float(f32) * 0.5),
-                .join = @intFromBool(rng.boolean()),
+                .join = rng.boolean(),
                 .limit = 20000,
             };
-            _ = edilpir_clay_adjust(s, &zone);
+            _ = s.refine(&zone);
             // Lo que se señala se encuentra, salvo que haya algo delante.
             const aim = s.triangles.items[rng.uintLessThan(usize, s.triangles.items.len)];
             const to = (s.at(aim[0]) + s.at(aim[1]) + s.at(aim[2])) * splat(1.0 / 3.0);
             const eye: P = to + V{ rng.float(f32) - 0.5, 3, 0 };
             var distance: f32 = 0;
             const toward: P = to - @as(V, eye);
-            const hit = edilpir_clay_pick(s, &eye, &toward, &distance);
+            const hit = s.pick(eye, toward, &distance);
             const flat = @abs(dot(normalize(cross(s.at(aim[1]) - s.at(aim[0]), s.at(aim[2]) - s.at(aim[0]))), normalize(toward))) < 0.01;
             try testing.expect(flat or (hit < s.triangles.items.len and distance < 1.001));
-            const kind = rng.uintLessThan(u32, 5);
-            if (kind == 4) {
-                const pull: P = .{ rng.float(f32) - 0.5, rng.float(f32) - 0.5, rng.float(f32) - 0.5 };
-                edilpir_clay_grab(s, null, &center, radius, &pull);
+            const kind = rng.uintLessThan(u32, 7);
+            if (kind == 6) {
+                s.grab(center, radius, .{ rng.float(f32) - 0.5, rng.float(f32) - 0.5, rng.float(f32) - 0.5 });
             } else {
-                const brush: Brush = .{
+                _ = try s.apply(&.{
                     .center = center,
                     .radius = radius,
                     .normal = normal,
                     .strength = rng.float(f32) * 0.6 - 0.1,
-                    .kind = kind,
-                };
-                _ = edilpir_clay_brush(s, &brush);
+                    .kind = @enumFromInt(kind),
+                });
             }
         }
         try check(s, true);

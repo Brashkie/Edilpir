@@ -12,7 +12,7 @@ inline fn difference(kind: u8, x: u8, a: u8, b: u8, c: u8) u8 {
     };
 }
 
-inline fn paeth(a: u8, b: u8, c: u8) u8 {
+pub inline fn paeth(a: u8, b: u8, c: u8) u8 {
     const p = @as(i32, a) + b - c;
     const da = @abs(p - a);
     const db = @abs(p - b);

@@ -242,6 +242,7 @@ fn shape(i: &Instance, levels: &[native::Level]) -> native::Shape {
         scale: 1.0,
         mapped: false,
         average: i.color,
+        nodes: &[],
     });
     native::Shape {
         positions: positions.as_ptr(),
@@ -257,13 +258,10 @@ fn shape(i: &Instance, levels: &[native::Level]) -> native::Shape {
         low: low.to_array(),
         high: high.to_array(),
         color: i.color,
-        look_color: look.color,
-        second: look.second,
+        look: look.kernel(),
         average: look.average,
-        scale: look.scale,
-        paint: if i.look.is_some() { look.paint.code() } else { native::PAINT_NONE },
-        mapped: look.mapped as u32,
-        selected: i.selected as u32,
+        painted: i.look.is_some(),
+        selected: i.selected,
     }
 }
 

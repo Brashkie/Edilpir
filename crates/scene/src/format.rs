@@ -182,11 +182,17 @@ fn encode(scene: &Scene) -> Vec<u8> {
                 taper: own.taper,
                 ring: own.ring,
                 radius: own.radius,
+                bend: own.bend,
+                lean: own.lean,
+                bumps: own.bumps,
+                grain: own.grain,
                 mapped: m.mapped as u32,
                 maps: maps[i],
                 relief: m.relief,
                 physics: o.physics,
                 pins: Vec3::arrays(o.pins()).into(),
+                link: o.link.to_values(),
+                nodes: o.nodes().into(),
             }
         })
         .collect();
@@ -285,6 +291,8 @@ fn build(p: &Project) -> Result<Scene, String> {
             motion: track(&o.motion),
             physics: o.physics,
             pins: Vec3::list(&o.pins)[..].into(),
+            link: crate::Link::from_values(o.link),
+            nodes: o.nodes[..].into(),
             hidden: o.smooth & 2 != 0,
             ..Object::new(meshes[o.mesh as usize].clone(), o.smooth & 1 != 0)
         };
@@ -301,6 +309,10 @@ fn build(p: &Project) -> Result<Scene, String> {
             taper: o.taper,
             ring: o.ring,
             radius: o.radius,
+            bend: o.bend,
+            lean: o.lean,
+            bumps: o.bumps,
+            grain: o.grain,
         };
         let same = |t: &&Shared| *t.modifiers() == m && Arc::ptr_eq(t.base(), object.base());
         if let Some(twin) = done.iter().find(same) {
@@ -358,7 +370,7 @@ mod tests {
         let copy = torus.id;
         scene.duplicate(copy);
         let row = scene.objects[1].id;
-        let m = Modifiers { mirror: [true, false, true], smooth: 1, count: 3, thick: 0.1, ring: 4, ..Default::default() };
+        let m = Modifiers { mirror: [true, false, true], smooth: 1, count: 3, thick: 0.1, ring: 4, bend: 0.7, lean: 0.2, bumps: 0.05, ..Default::default() };
         scene.get_mut(row).unwrap().set_modifiers(m).unwrap();
         scene.duplicate(row);
         let mut mapped = edilpir_geometry::EditMesh::from(&cube(1.0));
@@ -372,6 +384,7 @@ mod tests {
         let base = cloth.base().clone();
         cloth.set_pins(&base.positions()[..2]);
         scene.objects.last_mut().map(|o| Shared::make_mut(o).hidden = true).unwrap();
+        scene.get_mut(copy).unwrap().set_link(Some((row, edilpir_geometry::Solid::Subtract)));
         scene.timeline.camera.set(7, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         scene.timeline.camera.set_slope(7, 5, Side::In, Some(0.25));
         (scene.timeline.end, scene.timeline.fps) = (50, 30);
@@ -396,6 +409,17 @@ mod tests {
         Shared::make_mut(&mut scene.objects[3]).set_bones(vec![root, arm]).unwrap();
         let hand = crate::WeightStroke { center: vec3(1.0, 0.0, 0.0), radius: 0.8, bone: 1, amount: 0.7, mode: crate::WeightMode::Add };
         assert!(Shared::make_mut(&mut scene.objects[3]).paint_weights(&[hand]));
+        let node = |op, links, values: [f32; 4]| {
+            let mut all = [0.0; 12];
+            all[..4].copy_from_slice(&values);
+            crate::Node { op, mode: 0, links, values: all, at: [1.0, 2.0] }
+        };
+        let end = [0, NONE, NONE, 0, NONE, NONE];
+        let nodes = [node(4, [NONE; 6], [3.0, 2.0, 0.5, 0.0]), node(0, end, [0.1, 0.0, 0.0, 0.0])];
+        Shared::make_mut(&mut scene.objects[1]).set_nodes(&nodes).unwrap();
+        // Hacia delante o sin resultado no se pueden calcular.
+        assert!(Shared::make_mut(&mut scene.objects[1]).set_nodes(&nodes[..1]).is_err());
+        assert!(Shared::make_mut(&mut scene.objects[1]).set_nodes(&[nodes[1], nodes[0]]).is_err());
         scene.pose(0.0);
         scene
     }
@@ -420,6 +444,15 @@ mod tests {
         let relief = |s: &Scene, i: usize| s.objects[i].maps.relief.clone().unwrap().levels[0].2.clone();
         assert!(relief(&loaded, 0) == relief(&scene, 0) && relief(&scene, 0)[0] != 0xFF101010);
         assert!(loaded.objects[0].physics == scene.objects[0].physics && loaded.objects[0].pins().len() == 2);
+        let nodes = |s: &Scene| s.objects.iter().map(|o| o.nodes().to_vec()).collect::<Vec<_>>();
+        assert!(nodes(&loaded) == nodes(&scene) && nodes(&scene)[1].len() == 2);
+        assert!(row.average_color() == scene.objects[1].average_color() && row.average_color() != row.material.color);
+        let flat = scene.flattened().unwrap();
+        let baked = flat.get(row.id).unwrap();
+        assert!(baked.nodes().is_empty() && baked.average_color() == row.average_color());
+        assert_eq!(baked.material.roughness, row.average().roughness);
+        let links = |s: &Scene| s.objects.iter().map(|o| o.link()).collect::<Vec<_>>();
+        assert!(links(&loaded) == links(&scene) && links(&scene).iter().flatten().count() == 1);
         assert_eq!(loaded.objects[3].bones(), scene.objects[3].bones());
         assert!(loaded.objects[3].mesh.positions() == scene.objects[3].mesh.positions());
         assert!(loaded.objects[3].painted_weights() == scene.objects[3].painted_weights());

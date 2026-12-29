@@ -80,6 +80,13 @@ pub const Order = enum(u32) {
     split,
     /// Sumar, restar o lo común con los demás elegidos.
     solid,
+    /// Lo mismo sin aplicarlo; cambiar cómo corta una pieza, soltarla y aplicarlas.
+    link,
+    relink,
+    unlink,
+    apply_links,
+    /// Los del material, en el sitio de la animación.
+    nodes,
 };
 
 /// Lo que hay que hacer.
@@ -123,6 +130,7 @@ pub const Given = extern struct {
     live: bool,
     denoise: bool,
     timeline: bool,
+    nodes: bool,
     /// El próximo arrastre será un recuadro.
     boxing: bool,
     /// Sin perspectiva.
@@ -245,7 +253,7 @@ export fn edilpir_top_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menus
     // Lo de la derecha se coloca primero: lo que sobra decide si los modos llevan nombre.
     const w = h + 4;
     var right = r.x + r.w - g.gap;
-    for ([_]menus.Command{ menus.live, menus.denoise, menus.timeline, menus.split, .{}, menus.change[1], menus.change[0] }) |c| {
+    for ([_]menus.Command{ menus.live, menus.denoise, menus.timeline, menus.nodes, menus.split, .{}, menus.change[1], menus.change[0] }) |c| {
         if (c.name.len == 0) {
             right -= text;
             continue;
@@ -287,16 +295,11 @@ const Tools = struct {
 
     /// Qué se agarra en la vista para transformar.
     fn handles(t: *Tools) void {
-        const list = [_]menus.Command{
-            .{ .name = "Seleccionar", .icon = .select },
-            .{ .name = "Mover", .icon = .move, .keys = "G" },
-            .{ .name = "Rotar", .icon = .rotate, .keys = "R" },
-            .{ .name = "Escalar", .icon = .scale, .keys = "S" },
-        };
+        const list = [_]menus.Command{.{ .name = "Seleccionar", .icon = .select }} ++ menus.transforms;
         for (list, 0..) |c, i| if (t.button(c, @intFromEnum(t.shell.handle) == i)) {
             t.shell.handle = @enumFromInt(i);
         };
-        t.all(&.{.{ .name = "Recuadro", .icon = .box, .order = .box, .keys = "C" }});
+        t.all(&.{menus.box});
         t.gap();
     }
 };
@@ -313,11 +316,7 @@ export fn edilpir_tool_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menu
             t.handles();
             t.all(&menus.add);
             t.gap();
-            t.all(&.{
-                .{ .name = "Duplicar", .icon = .copy, .order = .duplicate, .keys = "Mayús D" },
-                .{ .name = "Subdividir", .icon = .grid, .order = .subdivide },
-                .{ .name = "Borrar", .icon = .trash, .order = .delete, .keys = "X" },
-            });
+            t.all(&menus.on_whole);
         },
         .edit => {
             t.handles();
@@ -366,6 +365,7 @@ const Status = extern struct {
     /// Ratón sobre la imagen de las UV, sobre la animación, y si tiene curvas.
     over_map: bool,
     over_strip: bool,
+    over_nodes: bool,
     curves: bool,
     /// De qué se informa a la derecha.
     what: enum(u32) { sequence, physics, preparing, edit, sculpt, skeleton, live, scene },
@@ -407,6 +407,7 @@ const Status = extern struct {
         if (s.over_map) return "Arrastrar: mover sobre la imagen · Rueda: cambiar el tamaño · Mayús: más despacio";
         if (g.boxing) return "Arrastra un recuadro sobre lo que quieras seleccionar · Esc: cancelar";
         if (g.mode == .sculpt) return "1-5: pincel · D: detalle dinámico · Ctrl: al revés · Mayús: suavizar · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · Rueda: acercar · Tab: salir";
+        if (s.over_nodes) return "Arrastrar de una salida a una entrada: conectarlas · De una entrada: soltar el cable · El fondo, o rueda: mover la vista · N: cerrar";
         if (s.over_strip) return if (s.curves)
             "Arrastrar una clave o sus pendientes · Mayús: solo el valor, o solo un lado · Rueda: acercar el tiempo · Mayús + rueda: desplazarlo"
         else

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const m = @import("math.zig");
+const shader = @import("shader.zig");
 
 /// Solo actúa en las compilaciones de prueba: dice qué ha pasado y para.
 pub const panic = std.debug.simple_panic;
@@ -12,12 +13,20 @@ comptime {
     @export(&m.euler, .{ .name = "edilpir_euler" });
     @export(&m.inverse, .{ .name = "edilpir_inverse" });
     @export(&m.nearestTurn, .{ .name = "edilpir_nearest_turn" });
+    @export(&shader.attach, .{ .name = "edilpir_shader_attach" });
+    @export(&shader.check, .{ .name = "edilpir_shader_check" });
+    @export(&shader.average, .{ .name = "edilpir_shader_average" });
+    _ = @import("graph.zig");
     _ = @import("geometry.zig");
     _ = @import("gizmo.zig");
     _ = @import("menus.zig");
     _ = @import("bars.zig");
     _ = @import("bvh.zig");
+    _ = @import("render.zig");
     _ = @import("sculpt.zig");
+    _ = @import("stroke.zig");
+    _ = @import("rig.zig");
+    _ = @import("outline.zig");
     _ = @import("solid.zig");
     _ = @import("sky.zig");
     _ = @import("skeleton.zig");

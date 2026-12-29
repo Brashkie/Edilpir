@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const picture = @import("picture.zig");
+const shader = @import("shader.zig");
 const Allocator = std.mem.Allocator;
 const Arena = picture.Arena;
 const Failure = picture.Failure;
@@ -70,6 +71,7 @@ const Modifiers = extern struct {
     count: u32 = 1,
     offset: [3]f32 = .{ 1.5, 0, 0 },
     more: More = .{},
+    extra: Extra = .{},
 
     fn active(m: Modifiers) bool {
         return m.mirror != 0 or m.smooth > 0 or m.count > 1;
@@ -88,6 +90,8 @@ const Modifiers = extern struct {
         radius: f32 = 2,
     };
 
+    /// Doblado y relieve, que llegaron después.
+    const Extra = extern struct { bend: f32 = 0, lean: f32 = 0, bumps: f32 = 0, grain: f32 = 0.5 };
 };
 
 const Bone = extern struct {
@@ -135,6 +139,10 @@ const Object = extern struct {
     physics: Physics = .{},
     /// Por dónde está sujeta una tela.
     pins: List([3]f32) = .{},
+    /// A qué objeto corta, o `none`, y cómo.
+    link: [2]u32 = .{ none, 0 },
+    /// Los del material.
+    nodes: List(shader.Node) = .{},
 };
 
 const calm = [3]f32{ 9.81, 0, 0 };
@@ -292,6 +300,13 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         for (objects) |o| try w.put(o.modifiers.more);
         try w.close();
     }
+    if (for (objects) |o| {
+        if (!std.meta.eql(o.modifiers.extra, Modifiers.Extra{})) break true;
+    } else false) {
+        try w.begin("MOD3");
+        for (objects) |o| try w.put(o.modifiers.extra);
+        try w.close();
+    }
     if (mapped) {
         try w.begin("MAPA");
         for (objects) |o| try w.put(o.mapped);
@@ -363,6 +378,23 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
             try w.put(o.physics);
             try w.put(@as(u32, @intCast(o.pins.count)));
             try w.many(o.pins.slice());
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
+        if (o.link[0] != none) break true;
+    } else false) {
+        try w.begin("SOLI");
+        for (objects) |o| try w.put(o.link);
+        try w.close();
+    }
+    if (for (objects) |o| {
+        if (o.nodes.count > 0) break true;
+    } else false) {
+        try w.begin("NODO");
+        for (objects) |o| {
+            try w.put(@as(u32, @intCast(o.nodes.count)));
+            try w.many(o.nodes.slice());
         }
         try w.close();
     }
@@ -528,6 +560,9 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                     .radius = try r.f(),
                 };
             },
+            name("MOD3") => for (objects.items) |*o| {
+                o.modifiers.extra = .{ .bend = try r.f(), .lean = try r.f(), .bumps = try r.f(), .grain = try r.f() };
+            },
             name("MAPA") => for (objects.items) |*o| {
                 o.mapped = @intFromBool(try r.u() != 0);
             },
@@ -617,6 +652,14 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                     try r.finite(@as([*]const f32, @ptrCast(o.pins.items))[0 .. o.pins.count * 3]);
                 }
             },
+            name("SOLI") => for (objects.items) |*o| {
+                o.link = .{ try r.u(), try r.u() };
+                if (o.link[1] > 2) return report.say("sólido desconocido");
+            },
+            name("NODO") => for (objects.items) |*o| {
+                o.nodes = try r.copy(shader.Node, try r.u());
+                if (!shader.check(o.nodes.items, o.nodes.count)) return report.say("nodos de material no válidos");
+            },
             name("FIN ") => break,
             else => {},
         }
@@ -700,6 +743,8 @@ test "ida y vuelta, cortes y daños" {
     bone.track.values.count = 6;
     var child = bone;
     child.parent = 0;
+    var nodes = [_]shader.Node{ .init(.noise, 0, .{ 1, 2 }), .init(.output, 0, .{ 9, 2 }) };
+    nodes[1].links[1] = 0;
     const base: Object = .{
         .name = List(u8).from("Uno"),
         .id = 4,
@@ -712,8 +757,10 @@ test "ida y vuelta, cortes y daños" {
         .image = 0,
         .pattern = 3,
         .maps = .{ 1, 0, none },
-        .modifiers = .{ .mirror = 5, .count = 3, .more = .{ .thick = 0.5, .ring = 6 } },
+        .modifiers = .{ .mirror = 5, .count = 3, .more = .{ .thick = 0.5, .ring = 6 }, .extra = .{ .bend = 0.7, .bumps = 0.1 } },
         .physics = .{ .kind = 1 },
+        .link = .{ 0, 1 },
+        .nodes = List(shader.Node).from(&nodes),
         .pins = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }),
     };
     var other = base;
@@ -737,6 +784,7 @@ test "ida y vuelta, cortes y daños" {
     try read(a, good, &back, &report);
     try testing.expectEqualSlices(u8, good, try write(a, &back));
     try testing.expectEqual(2, back.objects.slice()[1].pins.count);
+    try testing.expectEqual(0, back.objects.slice()[1].nodes.slice()[1].links[1]);
     try testing.expectEqual(2, back.objects.slice()[1].bones.slice()[1].track.slopes.count);
     var bad = try a.dupe(u8, good);
     for (0..good.len) |i| {
@@ -751,7 +799,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISI";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODO";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

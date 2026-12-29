@@ -182,7 +182,7 @@ fn Table(comptime width: usize, comptime rows: usize) type {
     };
 }
 
-const Model = extern struct {
+pub const Model = extern struct {
     haze: f32,
     /// Lo que se pierde desde cada punto hasta salir de la atmósfera hacia el sol. En
     /// horizontal, la distancia hasta el final, entre la menor y la mayor posible; en
@@ -350,7 +350,13 @@ export fn edilpir_sky_model() usize {
 /// Filas de abajo arriba, con el sol a la izquierda; `trace.zig` describe el reparto.
 /// Con `known`, `model` ya sirve para esa bruma y se ahorra casi todo el trabajo. En `sun`
 /// queda la parte de la luz del sol que llega al suelo.
-export fn edilpir_sky(model: *Model, known: bool, elevation: f32, haze: f32, pool: *tasks.Pool, colors: *[size * size]Rgb, sun: *Rgb) void {
+export fn edilpir_sky(model: *Model, known: bool, elevation: f32, haze: f32, pool: *tasks.Pool, colors: *Colors, sun: *Rgb) void {
+    compute(model, known, elevation, haze, pool, colors, sun);
+}
+
+pub const Colors = [size * size]Rgb;
+
+pub fn compute(model: *Model, known: bool, elevation: f32, haze: f32, pool: *tasks.Pool, colors: *Colors, sun: *Rgb) void {
     if (!known) {
         model.haze = std.math.clamp(haze, 0, 20);
         tasks.split(pool, Model.heights, 1, model, Model.depthRow);

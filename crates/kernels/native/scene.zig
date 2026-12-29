@@ -10,6 +10,7 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 const m = @import("math.zig");
+const Node = @import("shader.zig").Node;
 const Track = @import("track.zig").Track;
 const Joint = @import("skeleton.zig").Joint;
 const P = m.P;
@@ -152,18 +153,37 @@ pub const Material = extern struct {
     relief: f32,
 };
 
-pub const Modifiers = extern struct { mirror: [3]bool, smooth: u32, count: u32, offset: P, round: f32, steps: u32, thick: f32, axis: u32, twist: f32, taper: f32, ring: u32, radius: f32,
+pub const Modifiers = extern struct {
+    mirror: [3]bool,
+    smooth: u32,
+    count: u32,
+    offset: P,
+    round: f32,
+    steps: u32,
+    thick: f32,
+    axis: u32,
+    twist: f32,
+    taper: f32,
+    ring: u32,
+    radius: f32,
+    bend: f32,
+    lean: f32,
+    bumps: f32,
+    grain: f32,
 
     pub fn active(o: Modifiers) bool {
         return o.mirror[0] or o.mirror[1] or o.mirror[2] or o.smooth > 0 or o.count > 1 or
-            o.round > 0 or o.thick != 0 or o.twist != 0 or o.taper != 0 or o.ring > 1;
+            o.round > 0 or o.thick != 0 or o.twist != 0 or o.taper != 0 or o.ring > 1 or
+            o.bend != 0 or o.bumps != 0;
     }
 };
 
-
-
 /// Qué es en la simulación y cómo se comporta: `Body` de `physics.zig`.
 pub const Physics = extern struct { kind: u32, values: [8]f32 };
+
+/// A qué objeto corta este, si es una pieza que corta a otro, y si se suma, se resta o
+/// deja lo común.
+pub const Link = extern struct { with: u32 = none, how: u32 = 0 };
 
 var pool: memory.Pool(Object) = .{};
 
@@ -197,6 +217,9 @@ pub const Object = extern struct {
     physics: Physics,
     /// Puntos por los que está sujeta una tela, en reposo y en sus ejes.
     pins: Shared(P),
+    /// Los del material.
+    nodes: Shared(Node),
+    link: Link,
 
     const tokens = .{
         .{ "mesh", Kind.mesh }, .{ "base", Kind.mesh },       .{ "texture", Kind.texture },
@@ -212,7 +235,7 @@ pub const Object = extern struct {
         if (!memory.release(&o.refs)) return;
         inline for (tokens) |t| hooks.drop(t[1], &@field(o, t[0]));
         for (&o.maps) |*map| hooks.drop(.texture, map);
-        inline for (.{ "name", "motion", "bones", "shown", "pins" }) |f| @field(o, f).release();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes" }) |f| @field(o, f).release();
         pool.destroy(o);
     }
 
@@ -222,18 +245,20 @@ pub const Object = extern struct {
         new.refs = .init(1);
         inline for (tokens) |t| @field(new, t[0]) = hooks.share(t[1], &@field(o, t[0]));
         for (&new.maps, &o.maps) |*map, *old| map.* = hooks.share(.texture, old);
-        inline for (.{ "name", "motion", "bones", "shown", "pins" }) |f| _ = @field(o, f).retain();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes" }) |f| _ = @field(o, f).retain();
         return new;
     }
 
     /// Si al guardarlos darían lo mismo, aunque estén en otra postura.
     fn savesLike(x: *const Object, y: *const Object) bool {
         if (x == y) return true;
-        inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics" }) |f| {
+        inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics", "link" }) |f| {
             if (!alike(@field(x, f), @field(y, f))) return false;
         }
         if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion)) return false;
-        if (!std.mem.eql(u8, std.mem.sliceAsBytes(x.pins.slice()), std.mem.sliceAsBytes(y.pins.slice()))) return false;
+        inline for (.{ "pins", "nodes" }) |f| {
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(x, f).slice()), std.mem.sliceAsBytes(@field(y, f).slice()))) return false;
+        }
         if (x.bones.items == y.bones.items) return true;
         if (x.bones.len != y.bones.len) return false;
         for (x.bones.slice(), y.bones.slice()) |b, c| if (!b.equal(c)) return false;
@@ -299,6 +324,7 @@ pub const Object = extern struct {
     }
 };
 
+/// Bytes: un nombre, o una lista de lo que sea que no tenga dueños.
 export fn edilpir_text(bytes: [*]const u8, len: usize) Text {
     return text(bytes[0..len]);
 }
@@ -328,20 +354,6 @@ export fn edilpir_bones_release(b: *Bones) void {
 
 export fn edilpir_bones_own(b: *Bones) void {
     _ = b.own();
-}
-
-export fn edilpir_points(from: [*]const P, count: usize) Shared(P) {
-    const s = Shared(P).alloc(count);
-    @memcpy(s.slice(), from[0..count]);
-    return s;
-}
-
-export fn edilpir_points_retain(s: *const Shared(P)) Shared(P) {
-    return s.retain();
-}
-
-export fn edilpir_points_release(s: *Shared(P)) void {
-    s.release();
 }
 
 /// Tamaños para comprobar que coinciden con los de quien llama.
@@ -641,6 +653,35 @@ export fn edilpir_objects_keep(s: *Objects, keep: [*]const bool) void {
         } else o.release();
     }
     s.len = n;
+}
+
+const Chain = extern struct { target: u32, depth: u32 };
+
+/// Piezas seguidas, una cortando a otra, que se admiten.
+const longest_chain = 64;
+
+/// Para cada objeto, en qué sitio de la lista está aquel al que corta y cuántos hay hasta
+/// el último. Los que cortan a uno que no existe o se muerden la cola no cuentan. Devuelve
+/// cuántas piezas hay; si no hay ninguna, no escribe nada.
+export fn edilpir_scene_links(s: *const Scene, out: [*]Chain) usize {
+    const all = s.objects.slice();
+    for (all) |o| {
+        if (o.link.with != none) break;
+    } else return 0;
+    for (all, out) |o, *c| {
+        const target = if (o.link.with == none or o.link.with == o.id) null else s.find(o.link.with);
+        c.* = .{ .target = if (target) |t| @intCast(t) else none, .depth = 0 };
+    }
+    var count: usize = 0;
+    for (0..all.len) |i| {
+        var at = out[i].target;
+        while (at != none and out[i].depth <= longest_chain) : (at = out[at].target) out[i].depth += 1;
+        count += @intFromBool(out[i].depth > 0 and out[i].depth <= longest_chain);
+    }
+    for (out[0..all.len]) |*c| if (c.depth > longest_chain) {
+        c.* = .{ .target = none, .depth = 0 };
+    };
+    return count;
 }
 
 /// Dónde está un objeto, o el máximo si no está.

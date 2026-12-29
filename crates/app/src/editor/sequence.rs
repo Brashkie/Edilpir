@@ -4,7 +4,7 @@ use super::{BUDGET, Editor};
 use crate::{Orbit, save_png};
 use edilpir_pathtrace::PathTracer;
 use edilpir_raster::Image;
-use edilpir_scene::{Scene, Simulation};
+use edilpir_scene::{Linked, Scene, Simulation};
 use edilpir_kernels::tasks::Pool;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,9 @@ use std::time::Duration;
 pub struct Sequence {
     scene: Scene,
     physics: Option<Simulation>,
+    linked: Linked,
+    /// Como se ve el fotograma actual.
+    seen: Scene,
     /// La escena ya está en el fotograma actual.
     posed: bool,
     orbit: Orbit,
@@ -53,6 +56,8 @@ impl Sequence {
         Ok(Sequence {
             scene: scene.clone(),
             physics: scene.is_physical().then(|| Simulation::new(scene, pool.clone())).transpose()?,
+            linked: Linked::default(),
+            seen: Scene::default(),
             posed: false,
             orbit,
             tracer: PathTracer::new(pool),
@@ -103,13 +108,18 @@ impl Sequence {
                 if let Some(values) = self.scene.timeline.camera.at(frame) {
                     self.orbit.follow(values);
                 }
+                self.seen = self.scene.clone();
+                self.linked.resolve(&mut self.seen, None);
+                if let Some(error) = self.linked.problem() {
+                    return Err(error.to_owned());
+                }
                 self.posed = true;
             }
-            if !self.tracer.prepare(&self.scene) {
+            if !self.tracer.prepare(&self.seen) {
                 std::thread::sleep(budget.min(Duration::from_millis(10)));
                 return Ok(false);
             }
-            self.tracer.set_scene(&self.scene);
+            self.tracer.set_scene(&self.seen);
             self.tracer.set_view(self.orbit.camera(), self.size.0, self.size.1);
             self.ready = true;
         }

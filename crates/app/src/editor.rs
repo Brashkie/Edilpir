@@ -9,16 +9,19 @@ mod physics;
 mod sculpt;
 mod sequence;
 mod skeleton;
+mod nodes;
 mod timeline;
 mod uv;
 mod weights;
 
 pub use sequence::Sequence;
 
+mod links;
 use crate::orbit::native;
 use crate::modeling::{EditState, Mode, Selection, Viewpoint};
 use crate::{Orbit, file_name, instances, is_image, is_project, load_texture, project};
 use edilpir_geometry::{Crossing, Edge, EditMesh, Mesh, Solid, edge};
+use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{Drag, Motion, MotionKind, Tool};
 use edilpir_math::{Affine, Vec3, vec3};
 use edilpir_pathtrace::{PathTracer, Waker};
@@ -191,12 +194,14 @@ pub struct Editor {
     edit: Option<EditState>,
     /// Presente en modo escultura, que excluye el de edición.
     sculpt: Option<sculpt::Sculpt>,
-    brush: sculpt::Settings,
+    brush: Brush,
     /// Presente en modo esqueleto, que excluye los otros dos.
     skeleton: Option<skeleton::Skeleton>,
     joints: skeleton::Settings,
     strip: timeline::Strip,
+    graph: nodes::Graph,
     physics: physics::State,
+    links: links::State,
     sequence: Option<Sequence>,
     pool: Arc<Pool>,
     press: Option<Press>,
@@ -231,6 +236,8 @@ struct Shown {
     edit: Option<(ObjectId, Mode, Selection)>,
     /// Hueso cuyos pesos se ven.
     bone: Option<usize>,
+    /// El que se ve entero aunque otros lo corten.
+    shaped: Option<ObjectId>,
 }
 
 impl Editor {
@@ -262,11 +269,13 @@ impl Editor {
             modal: None,
             edit: None,
             sculpt: None,
-            brush: sculpt::Settings::default(),
+            brush: Brush::default(),
             skeleton: None,
             joints: skeleton::Settings::default(),
             strip: timeline::Strip::default(),
+            graph: nodes::Graph::default(),
             physics: physics::State::default(),
+            links: links::State::default(),
             sequence: None,
             pool,
             press: None,
@@ -382,6 +391,8 @@ impl Editor {
                 } else if self.strip.contains(self.input.mouse()) {
                     let wheel = &mut self.strip.panel.wheel;
                     *(if modifiers.shift { &mut wheel[1] } else { &mut wheel[0] }) += steps;
+                } else if self.graph.contains(self.input.mouse()) {
+                    self.graph.wheel(steps, modifiers.shift);
                 } else if self.area.contains(self.input.mouse()) {
                     self.flight = None;
                     self.orbit.zoom(steps);
@@ -631,6 +642,7 @@ impl Editor {
             (Key::Char('H'), true) => self.show_all(),
             (Key::Char('+'), true) if self.edit.is_none() && !self.is_shaping() => self.combine(Solid::Join),
             (Key::Char('-'), true) if self.edit.is_none() && !self.is_shaping() => self.combine(Solid::Subtract),
+            (Key::Char('-'), _) if shift && self.edit.is_none() && !self.is_shaping() => self.link(Solid::Subtract),
             (Key::Char('A'), true) if self.edit.is_none() && !self.is_shaping() => self.apply_scale(),
             (_, true) => {}
             (Key::Char('A'), _) if shift => {
@@ -650,6 +662,7 @@ impl Editor {
             (Key::Char('X') | Key::Delete, _) => self.delete(),
             (Key::Char('A'), _) => self.select_all(),
             (Key::Char('Q'), _) => self.toggle_split(),
+            (Key::Char('N'), _) => self.toggle_nodes(),
             (Key::Char('V'), _) => self.is_live = !self.is_live,
             (Key::Char('F') | Key::Home, _) => self.focus(),
             (Key::F12, _) => return Some(Request::ExportImage),
@@ -680,13 +693,25 @@ impl Editor {
         self.document.select_all(ids);
     }
 
-    /// Pasa la escala de lo elegido a sus mallas, que quedan igual a la vista.
-    fn apply_scale(&mut self) {
+    /// Los objetos elegidos. Si no hay ninguno, lo dice.
+    fn some_selected(&mut self) -> Option<HashSet<ObjectId>> {
         let ids = self.document.selected();
         if ids.is_empty() {
             self.message = "Selecciona antes un objeto".into();
-            return;
+            return None;
         }
+        Some(ids)
+    }
+
+    /// El objeto activo y su malla de partida. Si no hay ninguno, lo dice.
+    fn chosen_mesh(&mut self) -> Option<(ObjectId, Arc<Mesh>)> {
+        let id = self.some_selected().and_then(|_| self.document.selection())?;
+        Some((id, self.document.scene.get(id)?.base().clone()))
+    }
+
+    /// Pasa la escala de lo elegido a sus mallas, que quedan igual a la vista.
+    fn apply_scale(&mut self) {
+        let Some(ids) = self.some_selected() else { return };
         self.document.checkpoint();
         let (mut changed, mut problem) = (false, None);
         for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id)) {
@@ -729,16 +754,26 @@ impl Editor {
         }
         let start = Instant::now();
         let to_local = own.transform.matrix().inverse().unwrap();
-        let (mut mesh, mut open) = (own.mesh.clone(), 0);
-        for other in scene.objects.iter().filter(|o| ids.contains(&o.id) && o.id != active) {
-            match mesh.combined(&other.mesh, &(to_local * other.transform.matrix()), how) {
-                Ok((new, left)) => (mesh, open) = (Arc::new(new), open + left),
-                Err(error) => {
-                    self.message = error;
-                    return;
-                }
+        // Cada uno, con las piezas que lo cortan sin aplicar, que se van con él.
+        let mut spent: HashSet<ObjectId> = ids.iter().flat_map(|&id| scene.cutters(id)).chain(ids.iter().copied()).collect();
+        spent.remove(&active);
+        let combine = || {
+            let (mut mesh, mut open) = (scene.solved(active)?, 0);
+            for other in scene.objects.iter().filter(|o| ids.contains(&o.id) && o.id != active) {
+                let place = to_local * other.transform.matrix();
+                let (new, left) = mesh.combined(&*scene.solved(other.id)?, &place, how)?;
+                (mesh, open) = (Arc::new(new), open + left);
             }
-        }
+            Ok((mesh, open))
+        };
+        let (mesh, open) = match combine() {
+            Ok(done) => done,
+            Err(error) => {
+                let error: String = error;
+                self.message = error;
+                return;
+            }
+        };
         if mesh.face_count() == 0 {
             self.message = "No queda nada: los objetos no coinciden o se anulan".into();
             return;
@@ -750,7 +785,7 @@ impl Editor {
             self.message = error;
             return;
         }
-        self.document.scene.objects.retain(|o| o.id == active || !ids.contains(&o.id));
+        self.document.scene.objects.retain(|o| !spent.contains(&o.id));
         self.document.select(Some(active));
         let what = match how {
             Solid::Join => "Unidos",
@@ -784,11 +819,7 @@ impl Editor {
     }
 
     fn hide(&mut self) {
-        let ids = self.document.selected();
-        if ids.is_empty() {
-            self.message = "Selecciona antes un objeto".into();
-            return;
-        }
+        let Some(ids) = self.some_selected() else { return };
         self.document.checkpoint();
         for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id)) {
             Shared::make_mut(object).hidden = true;
@@ -1003,6 +1034,15 @@ impl Editor {
         self.document.checkpoint();
         let copies: Vec<_> =
             ids.iter().filter_map(|&id| self.document.scene.duplicate(id)).collect();
+        // Una pieza copiada junto con el que corta, corta a la copia.
+        for &copy in &copies {
+            let Some(object) = self.document.scene.get_mut(copy) else { continue };
+            if let Some((with, how)) = object.link()
+                && let Ok(i) = ids.binary_search(&with)
+            {
+                object.set_link(Some((copies[i], how)));
+            }
+        }
         self.document.select_all(copies);
         self.start_modal(Tool::Move);
     }
@@ -1076,11 +1116,14 @@ impl Editor {
                 }
             }
             let objects = scene.objects.iter().zip(&found[1..]);
-            let found = objects.filter(|(_, f)| **f).map(|(o, _)| o.id);
+            let mut found: Vec<ObjectId> = objects.filter(|(_, f)| **f).map(|(o, _)| o.id).collect();
+            found.extend(self.cutters_in(&scene, |x, y| {
+                x >= 0.0 && y >= 0.0 && columns.contains(&(x as usize)) && rows.contains(&(y as usize))
+            }));
             let before = if add { self.document.selected() } else { HashSet::new() };
             let mut ids: Vec<ObjectId> = before.iter().copied().collect();
             ids.sort_unstable();
-            ids.extend(found.filter(|id| !before.contains(id)));
+            ids.extend(found.into_iter().filter(|id| !before.contains(id)));
             return self.document.select_all(ids);
         };
         let Some(edit) = &mut self.edit else { return };
@@ -1094,6 +1137,10 @@ impl Editor {
     fn pick(&mut self, (x, y): (i32, i32)) -> Option<ObjectId> {
         let mut ids = Image::new(self.area.w.max(0) as usize, self.area.h.max(0) as usize);
         let scene = self.display();
+        // Las líneas se ven por encima de todo.
+        if let Some(id) = self.cutter_at(&scene, (x, y)) {
+            return Some(id);
+        }
         let options = Options { ids: true, ..Default::default() };
         let pool = &self.pool;
         self.renderer.render(&instances(&scene, &HashSet::new(), pool), &self.orbit.camera(), options, &mut ids);
@@ -1282,12 +1329,8 @@ impl Editor {
         if self.edit.take().is_some() || self.is_unseen() {
             return;
         }
-        let object = self.document.selection().and_then(|id| self.document.scene.get(id));
-        let Some(object) = object else {
-            self.message = "Selecciona antes un objeto".into();
-            return;
-        };
-        match EditState::new(object.id, object.base()) {
+        let Some((id, base)) = self.chosen_mesh() else { return };
+        match EditState::new(id, &base) {
             Ok(edit) => self.edit = Some(edit),
             Err(error) => self.message = error,
         }
@@ -1641,7 +1684,13 @@ impl Editor {
         let (w, h) = (width as i32, height as i32);
         let (top, left, bottom) = (px(32.0), px(42.0), px(24.0));
         let right = ((self.side.width * px(17.0) as f32).round() as i32).clamp(0, (w - left).max(0));
-        let strip = if self.strip.open { timeline::height(&self.font, px(4.0), self.strip.panel.graph.open) } else { 0 };
+        let strip = if self.strip.open {
+            timeline::height(&self.font, px(4.0), self.strip.panel.graph.open)
+        } else if self.graph.open {
+            nodes::height(&self.font, px(4.0)).min((h - top - bottom) * 2 / 3).max(0)
+        } else {
+            0
+        };
         self.lay_out(Rect::new(left, top, (w - left - right).max(0), (h - top - bottom - strip).max(0)));
         self.sync_modes();
         let exporting = self.advance_sequence();
@@ -1694,7 +1743,11 @@ impl Editor {
         self.tool_bar(&mut ui, Rect::new(0, top, left, h - top - bottom), px(4.0));
         if strip > 0 {
             let r = Rect::new(left, h - bottom - strip, (w - left - right).max(0), strip);
-            request = request.or(self.timeline(&mut ui, r, px(4.0)));
+            if self.strip.open {
+                request = request.or(self.timeline(&mut ui, r, px(4.0)));
+            } else {
+                self.draw_nodes(&mut ui, r, px(4.0));
+            }
         }
         request = request.or(self.side_panel(&mut ui, Rect::new(w - right, top, right, h - top - bottom), px(4.0)));
         self.status_bar(&mut ui, Rect::new(0, h - bottom, w, bottom), px(4.0), elapsed);
@@ -1722,7 +1775,8 @@ impl Editor {
             let color = if let Axis::World(i) = axis { AXIS_COLORS[i] } else { TEXT };
             self.draw_axis(ui, &camera, pivot, direction, color);
         }
-        self.draw_skeleton(ui, &camera);
+        self.draw_cutters(ui, scene);
+        self.draw_skeleton(ui);
         self.draw_pins(ui, &camera, scene);
         self.view_overlay(ui, active);
         if !active {
@@ -1781,6 +1835,7 @@ impl Editor {
             size: (vw, vh),
             edit: self.edit.as_ref().map(|e| (e.id, e.mode, e.selection.clone())),
             bone: self.painted_bone(),
+            shaped: self.shaped(),
         };
         let mut elapsed = None;
         if live && !self.live.preparing {
@@ -1891,10 +1946,7 @@ impl Live {
             self.tracer.advance(Duration::MAX);
             self.tracer.resolve(true, 1.0, &mut self.preview);
             image.resize(w, h);
-            for (y, row) in image.pixels_mut().chunks_mut(w).enumerate() {
-                let source = &self.preview.pixels()[y / 2 * half_w..];
-                row.iter_mut().enumerate().for_each(|(x, p)| *p = source[x / 2]);
-            }
+            edilpir_kernels::render::enlarge(self.preview.pixels(), image.pixels_mut(), (w, h));
             return true;
         }
         if self.stage == Stage::Preview {
@@ -2770,6 +2822,62 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_cuts_without_being_applied() {
+        let mut e = editor();
+        let body = e.document.scene.objects[0].id;
+        let other = e.document.scene.add("Pieza", Arc::new(cube(0.5)), false);
+        other.transform.position = vec3(0.0, 0.0, 0.5);
+        let piece = other.id;
+        let faces = |e: &mut Editor| e.display().get(body).unwrap().mesh.face_count();
+        let before = faces(&mut e);
+        e.document.select_all([piece, body]);
+        let at = center(&e);
+        e.shell.open(Menu::Context, at);
+        tap(&mut e, "Restar sin aplicar", 0);
+        assert!(faces(&mut e) > before && e.document.scene.get(body).unwrap().mesh.face_count() == before);
+        assert_eq!(e.document.selection(), Some(piece));
+        frame(&mut e);
+        // Se pulsa en su contorno: una esquina suya, proyectada.
+        e.document.select(None);
+        let corner = project(&e.orbit.camera(), vec3(0.25, 0.25, 0.75), e.area.w as f32, e.area.h as f32).unwrap();
+        let corner = (corner.0 as i32 + e.area.x, corner.1 as i32 + e.area.y);
+        click(&mut e, corner);
+        assert_eq!(e.document.selection(), Some(piece));
+        // Al modelar el cuerpo se ve entero.
+        e.document.select(Some(body));
+        press(&mut e, Key::Tab);
+        assert_eq!(faces(&mut e), before);
+        press(&mut e, Key::Tab);
+        assert!(faces(&mut e) > before);
+        // Copiados juntos, cada pieza con su cuerpo.
+        e.document.select_all([piece, body]);
+        press(&mut e, Key::Escape);
+        e.document.select_all([piece, body]);
+        e.duplicate();
+        press(&mut e, Key::Enter);
+        let links: Vec<_> = e.document.scene.objects.iter().map(|o| o.link().map(|l| l.0)).collect();
+        assert_eq!(links, [None, Some(body), None, Some(e.document.scene.objects[2].id)]);
+        assert!(e.document.undo());
+        // Soltarla, deshacer, y aplicarla.
+        e.document.select(Some(piece));
+        e.relink(None);
+        assert_eq!(faces(&mut e), before);
+        assert!(e.document.undo());
+        e.document.select(Some(piece));
+        e.relink(Some(Solid::Join));
+        let joined = faces(&mut e);
+        e.document.select(Some(body));
+        e.apply_links();
+        assert!(e.document.scene.objects.len() == 1 && joined != before);
+        assert_eq!(e.document.scene.objects[0].mesh.face_count(), joined);
+        assert!(e.document.undo() && e.document.scene.objects.len() == 2);
+        // Sin el cuerpo, la pieza es un objeto como los demás.
+        e.document.select(Some(body));
+        press(&mut e, Key::Delete);
+        assert!(!e.display().get(piece).unwrap().hidden);
+    }
+
+    #[test]
     fn four_views_share_the_scene_and_keep_their_cameras() {
         let mut e = editor();
         let before = e.orbit.camera();
@@ -2982,9 +3090,9 @@ mod tests {
         edilpir_ui::watch();
         frame(&mut e);
         let edge = edilpir_ui::spot("borde", 0).unwrap();
-        drag_panel(&mut e, (edge.x + 2, 400), (edge.x - 98, 400));
+        drag_from(&mut e, (edge.x + 2, 400), (edge.x - 98, 400));
         assert_eq!(e.area.w, wide - 100);
-        drag_panel(&mut e, (edge.x - 98, 400), (edge.x + 900, 400));
+        drag_from(&mut e, (edge.x - 98, 400), (edge.x + 900, 400));
         assert_eq!(e.area.w, 1280 - 42 - 12 * 17);
 
         let shown = |e: &mut Editor, name: &str| {
@@ -3021,9 +3129,10 @@ mod tests {
 
     // ---- UV e intercambio
 
-    /// Arrastra por el panel desde un punto hasta otro.
-    fn drag_panel(e: &mut Editor, (x, y): (i32, i32), to: (i32, i32)) {
-        e.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
+    /// Arrastra con el botón izquierdo desde un punto hasta otro.
+    fn drag_with(e: &mut Editor, (x, y): (i32, i32), to: (i32, i32), modifiers: Modifiers) {
+        move_to(e, (x, y));
+        e.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
         frame(e);
         for i in 1..=4 {
             move_to(e, (x + (to.0 - x) * i / 4, y + (to.1 - y) * i / 4));
@@ -3031,6 +3140,76 @@ mod tests {
         }
         e.event(Event::MouseUp { button: Button::Left, x: to.0, y: to.1 });
         frame(e);
+    }
+
+    #[test]
+    fn material_nodes_are_added_linked_moved_and_undone() {
+        let mut e = editor();
+        let id = e.document.scene.objects[0].id;
+        e.side.width = 14.0;
+        let tall = e.area.h;
+        press(&mut e, Key::Char('N'));
+        frame(&mut e);
+        assert!(e.area.h < tall);
+        // Sin nada elegido no hay material.
+        edilpir_ui::watch();
+        frame(&mut e);
+        assert!(edilpir_ui::spot("Ruido", 0).is_none());
+        e.document.select(Some(id));
+        let ops = |e: &Editor| e.document.scene.objects[0].nodes().iter().map(|n| n.op).collect::<Vec<_>>();
+        let nodes = |e: &Editor| e.document.scene.objects[0].nodes().to_vec();
+        tap(&mut e, "Ruido", 0);
+        // El primero trae el resultado, y ya va conectado al color.
+        assert_eq!(ops(&e), [4, 0]);
+        assert_eq!(nodes(&e)[1].links[0], 0);
+        // De su salida a la rugosidad.
+        let wire = |e: &mut Editor, from: (&str, usize), to: (&str, usize)| {
+            let (a, b) = (find(e, from.0, from.1), find(e, to.0, to.1));
+            drag_from(e, a, b);
+        };
+        wire(&mut e, ("Sale Ruido", 0), ("Entra Rugosidad", 0));
+        assert_eq!(nodes(&e)[1].links[..3], [0, 0, u32::MAX]);
+        e.step_history(true);
+        assert_eq!(nodes(&e)[1].links[..3], [0, u32::MAX, u32::MAX]);
+        e.step_history(false);
+        // Uno nuevo delante del que ya había: la lista se reordena sola.
+        let head = find(&mut e, "Nodo Resultado", 0);
+        drag_from(&mut e, head, (head.0 + 140, head.1));
+        let head = find(&mut e, "Nodo Ruido", 0);
+        drag_from(&mut e, head, (head.0 + 170, head.1));
+        assert_eq!(e.side.width, 14.0);
+        assert!((nodes(&e)[0].at[0] - (2.0 + 170.0 / 17.0)).abs() < 1.6);
+        tap(&mut e, "Colocar", 0);
+        // Nace encima del otro: se aparta.
+        let head = find(&mut e, "Nodo Colocar", 0);
+        drag_from(&mut e, head, (head.0 - 100, head.1));
+        wire(&mut e, ("Sale Colocar", 0), ("Entra Lugar", 0));
+        assert_eq!(ops(&e), [3, 4, 0]);
+        assert_eq!((nodes(&e)[1].links[0], nodes(&e)[2].links[0]), (0, 1));
+        // Un círculo no se puede hacer.
+        let before = nodes(&e);
+        wire(&mut e, ("Sale Ruido", 0), ("Entra Lugar", 0));
+        assert_eq!(nodes(&e), before);
+        // Tirando de la entrada se suelta el cable.
+        let (from, away) = (find(&mut e, "Entra Rugosidad", 0), find(&mut e, "Quitar todos los nodos", 0));
+        drag_from(&mut e, from, (away.0 + 200, away.1 + 10));
+        assert_eq!(nodes(&e)[2].links[..2], [1, u32::MAX]);
+        // Se guarda, y los controles cambian los valores en un solo paso.
+        let scale = nodes(&e)[1].values[0];
+        let at = find(&mut e, "Detalle", 0);
+        drag_from(&mut e, at, (at.0 - 40, at.1));
+        assert!(nodes(&e)[1].values[1] < 5.0 && nodes(&e)[1].values[0] == scale);
+        e.step_history(true);
+        assert_eq!(nodes(&e)[1].values[1], 5.0);
+        tap(&mut e, "Quitar nodo", 0);
+        assert_eq!(e.document.scene.objects[0].nodes().len(), 2);
+        tap(&mut e, "Óxido", 0);
+        assert_eq!(nodes(&e).len(), 9);
+        tap(&mut e, "Quitar todos los nodos", 0);
+        assert!(nodes(&e).is_empty());
+        // La animación ocupa el mismo sitio.
+        tap(&mut e, "Animación", 0);
+        assert!(e.strip.open && !e.graph.open);
     }
 
     #[test]
@@ -3055,7 +3234,7 @@ mod tests {
         // Un arrastre de un cuarto del cuadro mueve la cara y solo esa cara.
         let r = e.side.map.rect;
         let at = (r.x + r.w / 2, r.y + r.h / 2);
-        drag_panel(&mut e, at, (at.0 + r.w / 4, at.1 - r.h / 4));
+        drag_from(&mut e, at, (at.0 + r.w / 4, at.1 - r.h / 4));
         let moved = uvs(&e);
         let now = middle(&moved[face]);
         assert!((now[0] - 0.765).abs() < 0.01 && now[1] > 0.7, "{now:?}");
@@ -3209,12 +3388,12 @@ mod tests {
         let ruler = bottom - height + 4 + (17 + 8 + 4) * 2 + 8;
         click_at(&mut e, at(40), ruler);
         assert_eq!(e.now(), 40);
-        drag_panel(&mut e, (at(40), ruler), (at(70), ruler));
+        drag_from(&mut e, (at(40), ruler), (at(70), ruler));
         assert_eq!(e.now(), 70);
         assert_eq!(values(&e, "Cubo"), [0], "la regla no cambia claves");
         // La fila de claves de los objetos está bajo la regla.
         let keys = ruler - 8 + 17 + 4 + 4 + 6;
-        drag_panel(&mut e, (at(0), keys), (at(30), keys));
+        drag_from(&mut e, (at(0), keys), (at(30), keys));
         assert_eq!((values(&e, "Cubo"), e.now()), (vec![30], 70));
         assert!(e.document.undo());
         assert_eq!(values(&e, "Cubo"), [0]);
@@ -3252,7 +3431,7 @@ mod tests {
         e.document.mark_saved();
         click_at(&mut e, at(50.0, 4.0).0, at(50.0, 4.0).1);
         assert!(!e.document.has_unsaved_changes() && e.now() == 0);
-        drag_panel(&mut e, at(50.0, 4.0), at(40.0, 3.0));
+        drag_from(&mut e, at(50.0, 4.0), at(40.0, 3.0));
         assert_eq!(values(&e, "Cubo"), [0, 40, 100]);
         assert!((x(&e, 40.0) - 3.0).abs() < 0.05, "{}", x(&e, 40.0));
         assert!(e.document.undo());
@@ -3261,7 +3440,7 @@ mod tests {
         // deja de ser plana a los dos lados.
         click_at(&mut e, at(50.0, 4.0).0, at(50.0, 4.0).1);
         let handle = at(50.0 + 50.0 / 3.0, 4.0);
-        drag_panel(&mut e, handle, (handle.0, at(0.0, 2.0).1));
+        drag_from(&mut e, handle, (handle.0, at(0.0, 2.0).1));
         assert!(x(&e, 55.0) < 3.8 && x(&e, 45.0) > 4.1, "{} {}", x(&e, 55.0), x(&e, 45.0));
         assert_eq!(x(&e, 50.0), 4.0);
         // El botón la devuelve a como estaba.
@@ -3468,9 +3647,10 @@ mod tests {
         assert!(e.document.scene.objects[0].pins().is_empty());
     }
 
-    fn sculpting() -> Editor {
+    /// Una malla en modo escultura.
+    fn sculpting(mesh: Mesh) -> Editor {
         let mut scene = Scene::default();
-        scene.add("Bola", Arc::new(sphere(1.0, 64, 32)), true);
+        scene.add("Malla", Arc::new(mesh), true);
         let mut e = Editor::new(scene);
         frame(&mut e);
         let c = center(&e);
@@ -3481,17 +3661,6 @@ mod tests {
         e
     }
 
-    fn stroke(e: &mut Editor, (x, y): (i32, i32), to: (i32, i32), modifiers: Modifiers) {
-        e.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
-        frame(e);
-        for i in 1..=4 {
-            move_to(e, (x + (to.0 - x) * i / 4, y + (to.1 - y) * i / 4));
-            frame(e);
-        }
-        e.event(Event::MouseUp { button: Button::Left, x: to.0, y: to.1 });
-        frame(e);
-    }
-
     fn reach(e: &Editor) -> (f32, f32) {
         let lengths = mesh(e).positions().iter().map(|p| p.length());
         lengths.fold((f32::MAX, 0.0), |(lo, hi), l| (lo.min(l), hi.max(l)))
@@ -3500,9 +3669,9 @@ mod tests {
     #[test]
     fn brushes_shape_the_mesh_in_one_undo_step() {
         let ctrl = Modifiers { ctrl: true, ..Default::default() };
-        let mut e = sculpting();
+        let mut e = sculpting(sphere(1.0, 64, 32));
         let (original, view, c) = (mesh(&e).clone(), e.orbit.camera(), center(&e));
-        stroke(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
+        drag_with(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
         assert!(reach(&e).1 > 1.02 && reach(&e).0 > 0.99, "{:?}", reach(&e));
         assert_eq!(e.orbit.camera(), view, "esculpir no gira la vista");
         assert_eq!(mesh(&e).triangles(), original.triangles());
@@ -3512,14 +3681,14 @@ mod tests {
         // Suavizar lo rebaja.
         let high = reach(&e).1;
         press(&mut e, Key::Char('2'));
-        (0..6).for_each(|_| stroke(&mut e, c, (c.0 + 60, c.1), Modifiers::default()));
+        (0..6).for_each(|_| drag_with(&mut e, c, (c.0 + 60, c.1), Modifiers::default()));
         assert!(reach(&e).1 < high);
         (0..7).for_each(|_| assert!(e.document.undo()));
         assert!(!e.document.undo() && Arc::ptr_eq(mesh(&e), &original));
         frame(&mut e);
 
         press(&mut e, Key::Char('1'));
-        stroke(&mut e, c, (c.0 + 60, c.1), ctrl);
+        drag_with(&mut e, c, (c.0 + 60, c.1), ctrl);
         assert!(reach(&e).0 < 0.98 && reach(&e).1 < 1.001);
         assert!(e.document.undo());
         frame(&mut e);
@@ -3527,17 +3696,17 @@ mod tests {
 
         // Fuera de la malla, el arrastre gira; el pincel no toca nada.
         let corner = everything(&e)[0];
-        stroke(&mut e, corner, (corner.0 + 50, corner.1), ctrl);
+        drag_with(&mut e, corner, (corner.0 + 50, corner.1), ctrl);
         assert!(e.orbit.camera() != view && !e.document.undo());
     }
 
     #[test]
     fn grab_follows_the_cursor_and_escape_cancels() {
-        let mut e = sculpting();
+        let mut e = sculpting(sphere(1.0, 64, 32));
         let (original, c) = (mesh(&e).clone(), center(&e));
         press(&mut e, Key::Char('3'));
         let to = (c.0 + 90, c.1 - 40);
-        stroke(&mut e, c, to, Modifiers::default());
+        drag_with(&mut e, c, to, Modifiers::default());
         // El punto del que se tiró queda bajo el cursor.
         let near = |e: &Editor, at: (i32, i32)| {
             let points = mesh(e).positions().iter().zip(original.positions()).filter(|(p, q)| p != q);
@@ -3571,22 +3740,17 @@ mod tests {
     /// Sobre un cubo de 8 vértices, el pincel crea lo que necesita.
     #[test]
     fn dynamic_detail_grows_under_the_brush() {
-        let mut scene = Scene::default();
-        scene.add("Cubo", Arc::new(edilpir_geometry::cube(2.0)), true);
-        let mut e = Editor::new(scene);
-        frame(&mut e);
+        let mut e = sculpting(cube(2.0));
         let c = center(&e);
-        click(&mut e, c);
-        press(&mut e, Key::Char('E'));
         let original = mesh(&e).clone();
         press(&mut e, Key::Char('D'));
-        stroke(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
+        drag_with(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
         let bump = mesh(&e).clone();
         assert!(bump.positions().len() > 100 && bump.polygons().is_none(), "{}", bump.positions().len());
         assert!(reach(&e).1 > 1.0);
         // Tirar saca un cuerno, con triángulos del mismo tamaño en toda su altura.
         press(&mut e, Key::Char('3'));
-        stroke(&mut e, c, (c.0, c.1 - 260), Modifiers::default());
+        drag_with(&mut e, c, (c.0, c.1 - 260), Modifiers::default());
         assert!(mesh(&e).positions().len() > bump.positions().len() + 100);
         let edit = edilpir_geometry::EditMesh::from(&**mesh(&e));
         let (v, f) = (edit.positions.len(), edit.faces.len());
@@ -3595,20 +3759,20 @@ mod tests {
         // Unir lo pequeño con un detalle más basto la aligera.
         (e.brush.detail, e.brush.size, e.brush.simplify) = (50.0, 200.0, true);
         press(&mut e, Key::Char('2'));
-        stroke(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
+        drag_with(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
         assert!(mesh(&e).positions().len() < count * 2 / 3, "{} {count}", mesh(&e).positions().len());
         (0..3).for_each(|_| assert!(e.document.undo()));
         assert!(!e.document.undo() && Arc::ptr_eq(mesh(&e), &original));
         frame(&mut e);
         // Sin él, los polígonos se conservan.
         press(&mut e, Key::Char('D'));
-        stroke(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
+        drag_with(&mut e, c, (c.0 + 60, c.1), Modifiers::default());
         assert!(mesh(&e).positions().len() == 8);
     }
 
     #[test]
     fn sculpting_keeps_uvs_and_modifiers() {
-        let mut e = sculpting();
+        let mut e = sculpting(sphere(1.0, 64, 32));
         let c = center(&e);
         let object = e.document.scene.get_mut(ObjectId(0)).unwrap();
         uv::map_object(object, None).unwrap();
@@ -3616,7 +3780,7 @@ mod tests {
         object.set_modifiers(modifiers).unwrap();
         frame(&mut e);
         let before = e.document.scene.objects[0].clone();
-        stroke(&mut e, c, (c.0 + 30, c.1), Modifiers::default());
+        drag_with(&mut e, c, (c.0 + 30, c.1), Modifiers::default());
         let after = &e.document.scene.objects[0];
         assert_eq!(after.base().uvs(), before.base().uvs());
         assert!(after.base().positions() != before.base().positions());
@@ -3755,14 +3919,6 @@ mod tests {
     }
 
     fn drag_from(e: &mut Editor, from: (i32, i32), to: (i32, i32)) {
-        let (x, y) = from;
-        move_to(e, from);
-        e.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
-        for i in 1..=4 {
-            move_to(e, (x + (to.0 - x) * i / 4, y + (to.1 - y) * i / 4));
-            frame(e);
-        }
-        e.event(Event::MouseUp { button: Button::Left, x: to.0, y: to.1 });
-        frame(e);
+        drag_with(e, from, to, Modifiers::default());
     }
 }

@@ -18,30 +18,33 @@ typedef struct {
  *         emborronar texturas ni bordes.
  *   guía: normal X, Y, Z, profundidad. */
 typedef long long Index;
+
+/* Con AVX2 los planos van en 16 bits: el límite es la memoria, y así pasa la mitad. Bastan
+ * sus once cifras binarias, porque las sumas se hacen siempre en 32 bits. */
+#ifdef VECTOR_TAPS
+typedef _Float16 Cell;
+#else
+typedef float Cell;
+#endif
+/* Lo más que cabe, con margen. */
+static const float brightest = 60000.0f;
+
 #define VECTORIZE _Pragma("clang loop vectorize(enable)")
 
 static inline float max_f(float a, float b) { return a > b ? a : b; }
 static inline float min_f(float a, float b) { return a < b ? a : b; }
-static inline float abs_f(float a) { return a < 0 ? -a : a; }
 
 static inline float luma(const float *c) {
     return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
-}
-
-/* Aproxima exp(-x) para x >= 0 y vale 0 desde x = 8. */
-static inline float falloff(float x) {
-    float m = max_f(0.0f, 1.0f - x * 0.125f);
-    m *= m;
-    m *= m;
-    return m * m;
 }
 
 static inline float albedo_of(const Pixel *p, int c) {
     return max_f(p->albedo[c] / max_f(p->count, 1.0f), 0.02f);
 }
 
-void EXPORT(edilpir_prepare)(const Pixel *in, float *restrict light, float *restrict guide,
-                             int width, int plane_size, int y0, int y1) {
+/* `near` lleva las profundidades a menos de 1. */
+void EXPORT(edilpir_prepare)(const Pixel *in, Cell *restrict light, Cell *restrict guide,
+                             int width, int plane_size, int y0, int y1, float near) {
     Index plane = plane_size;
     for (Index i = (Index)y0 * width; i < (Index)y1 * width; i++) {
         const Pixel *p = &in[i];
@@ -50,91 +53,150 @@ void EXPORT(edilpir_prepare)(const Pixel *in, float *restrict light, float *rest
                     p->normal[2] * p->normal[2];
         float n = len > 0 ? 1.0f / __builtin_sqrtf(len) : 0.0f;
         for (int c = 0; c < 3; c++) {
-            rgb[c] = p->color[c] * inv / albedo_of(p, c);
-            light[c * plane + i] = rgb[c];
-            guide[c * plane + i] = p->normal[c] * n;
+            rgb[c] = min_f(p->color[c] * inv / albedo_of(p, c), brightest);
+            light[c * plane + i] = (Cell)rgb[c];
+            guide[c * plane + i] = (Cell)(p->normal[c] * n);
         }
-        light[3 * plane + i] = luma(rgb);
-        guide[3 * plane + i] = p->depth * inv;
+        light[3 * plane + i] = (Cell)luma(rgb);
+        guide[3 * plane + i] = (Cell)min_f(p->depth * inv * near, brightest);
     }
 }
 
-enum { BLOCK = 256 };
+enum {
+    BLOCK = 256,
+    REACH = 32, /* lo más lejos que llega un vecino: dos pasos de 16 */
+    STRIDE = BLOCK + 2 * REACH + 16,
+    ROW = STRIDE * 8, /* cuatro planos de luz y cuatro de guía */
+    TAPS_PER_PIXEL = 25
+};
 
-/* Recorta el tramo [x0, x1) para que x + shift caiga dentro de la fila. */
-static inline void clip(int x0, int x1, int shift, int width, int *from, int *to) {
-    int low = shift < 0 ? -shift : 0, high = shift > 0 ? width - shift : width;
-    *from = (x0 > low ? x0 : low) - x0;
-    *to = (x1 < high ? x1 : high) - x0;
+/* Vecino: a cuántos valores está y cuánto pesa si todo coincide. */
+typedef struct {
+    Index offset;
+    float base, pad;
+} Tap;
+
+/* Trabajo para `taps.S`, que lee estos campos en este orden. */
+typedef struct {
+    const float *light;  /* primer píxel; cada plano, STRIDE valores más allá */
+    const float *center; /* luminosidad media y lo que resta cada diferencia */
+    float *sums;         /* rojo, verde, azul y peso, de BLOCK en BLOCK */
+    const Tap *taps;
+    Index size; /* en píxeles, múltiplo de 8 */
+} Taps;
+
+#ifdef VECTOR_TAPS
+void edilpir_taps(const Taps *t);
+#else
+static inline float abs_f(float a) { return a < 0 ? -a : a; }
+
+static void edilpir_taps(const Taps *t) {
+    const float *mean = t->center, *per_luma = mean + BLOCK, *per_depth = per_luma + BLOCK;
+    const float *nx = t->light + 4 * STRIDE, *ny = nx + STRIDE, *nz = ny + STRIDE,
+                *depth = nz + STRIDE;
+    float *restrict r = t->sums, *restrict g = r + BLOCK, *restrict b = g + BLOCK,
+                    *restrict total = b + BLOCK;
+    VECTORIZE for (int i = 0; i < 4 * BLOCK; i++) t->sums[i] = 0;
+    for (int k = 0; k < TAPS_PER_PIXEL; k++) {
+        const float *q = t->light + t->taps[k].offset, base = t->taps[k].base;
+        VECTORIZE for (int i = 0; i < t->size; i++) {
+            float n = max_f(0.0f, nx[i] * q[i + 4 * STRIDE] + ny[i] * q[i + 5 * STRIDE] +
+                                      nz[i] * q[i + 6 * STRIDE]);
+            float fade = max_f(0.0f, 1.0f - abs_f(depth[i] - q[i + 7 * STRIDE]) * per_depth[i] -
+                                         abs_f(mean[i] - q[i + 3 * STRIDE]) * per_luma[i]);
+            /* La normal pesa elevada a 32, y lo demás, como exp(-8x) con x = 1 - fade. */
+            n *= n; n *= n; n *= fade;
+            n *= n; n *= n; n *= n;
+            float w = base * n;
+            r[i] += w * q[i];
+            g[i] += w * q[i + STRIDE];
+            b[i] += w * q[i + 2 * STRIDE];
+            total[i] += w;
+        }
+    }
+}
+#endif
+
+/* Trae [from, to) de los cuatro planos de una fila, con ceros donde no hay imagen: sin
+ * normal, esos vecinos no pesan nada. */
+static inline void fetch(const Cell *restrict in, float *restrict out, Index plane, Index at,
+                         int from, int to, int last) {
+    for (int p = 0; p < 4; p++, out += STRIDE) {
+        const Cell *q = in + p * plane + at;
+        for (int i = 0; i < from; i++) out[i] = 0;
+        VECTORIZE for (int i = from; i < to; i++) out[i] = (float)q[i];
+        for (int i = to; i < last; i++) out[i] = 0;
+    }
 }
 
-/* Una pasada de filtro à-trous guiado por normal, profundidad y luminosidad.
- * Va vecino a vecino: cada uno se suma de golpe a un bloque de píxeles. */
-void EXPORT(edilpir_filter)(const float *restrict in, const float *restrict guide,
-                            float *restrict out, int width, int height, int plane_size,
+/* Una pasada de filtro à-trous guiado por normal, profundidad y luminosidad. */
+void EXPORT(edilpir_filter)(const Cell *restrict in, const Cell *restrict guide,
+                            Cell *restrict out, int width, int height, int plane_size,
                             int y0, int y1, int step, float tolerance) {
-    static const float kernel[3] = {0.375f, 0.25f, 0.0625f};
+    static const float kernel[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
     Index plane = plane_size;
+    int reach = 2 * step;
+    Tap taps[TAPS_PER_PIXEL];
+    for (int k = 0; k < TAPS_PER_PIXEL; k++) {
+        int row = k / 5, dx = k % 5 - 2;
+        taps[k] = (Tap){(Index)(row - 2) * ROW + dx * step, kernel[row] * kernel[dx + 2], 0};
+    }
+    /* Las cinco filas de vecinos de un bloque, ya en 32 bits y juntas en la caché. */
+    _Alignas(64) float rows[5][ROW], center[3][BLOCK], sums[4][BLOCK];
     for (int y = y0; y < y1; y++) {
         for (int x0 = 0; x0 < width; x0 += BLOCK) {
-            int x1 = x0 + BLOCK < width ? x0 + BLOCK : width, size = x1 - x0, from, to;
+            int x1 = x0 + BLOCK < width ? x0 + BLOCK : width, size = x1 - x0;
+            int last = (size + 7) / 8 * 8;
             Index at = (Index)y * width + x0;
-            const float *nx = guide + at, *ny = nx + plane, *nz = ny + plane, *depth = nz + plane;
-
-            /* Media de los vecinos: la referencia no depende de un píxel ruidoso. */
-            float mean[BLOCK] = {0}, count[BLOCK] = {0};
-            for (int dy = -1; dy <= 1; dy++) {
-                if (y + dy < 0 || y + dy >= height) continue;
-                for (int dx = -1; dx <= 1; dx++) {
-                    const float *q = in + 3 * plane + at + (Index)dy * width + dx;
-                    clip(x0, x1, dx, width, &from, &to);
-                    VECTORIZE for (int i = from; i < to; i++) {
-                        mean[i] += q[i];
-                        count[i] += 1.0f;
-                    }
-                }
+            /* Columnas de `rows` que caen dentro de la imagen. */
+            int from = x0 < reach ? REACH - x0 : REACH - reach;
+            int to = width - x1 < reach ? REACH + width - x0 : REACH + size + reach;
+            for (int row = 0; row < 5; row++) {
+                int qy = y + (row - 2) * step, inside = qy >= 0 && qy < height;
+                Index q = (Index)(inside ? qy : 0) * width + x0 - REACH;
+                fetch(in, rows[row], plane, q, inside ? from : 0, inside ? to : 0, REACH + last + reach);
+                fetch(guide, rows[row] + 4 * STRIDE, plane, q, inside ? from : 0, inside ? to : 0,
+                      REACH + last + reach);
             }
-            float inv_luma[BLOCK], inv_depth[BLOCK];
+
+            /* Media de los vecinos: la referencia no depende de un píxel ruidoso. Se suman
+             * primero las columnas, con una de más a cada lado. */
+            float column[BLOCK + 2] = {0};
+            int top = y > 0 ? -1 : 0, bottom = y + 1 < height ? 1 : 0;
+            int left = x0 > 0 ? -1 : 0, right = x1 < width ? size + 1 : size;
+            for (int dy = top; dy <= bottom; dy++) {
+                const Cell *q = in + 3 * plane + at + (Index)dy * width;
+                VECTORIZE for (int i = left; i < right; i++) column[i + 1] += (float)q[i];
+            }
+            float share = 1.0f / ((float)(bottom - top + 1) * 3.0f);
+            VECTORIZE for (int i = 0; i < size; i++)
+                center[0][i] = (column[i] + column[i + 1] + column[i + 2]) * share;
+            /* En los bordes de la imagen falta una columna, o las dos. */
+            if (left == 0) center[0][0] *= width > 1 ? 1.5f : 3.0f;
+            if (right == size && width > 1) center[0][size - 1] *= size > 1 || x0 > 0 ? 1.5f : 1.0f;
+            const float *here = rows[2] + REACH, *depth = here + 7 * STRIDE;
             VECTORIZE for (int i = 0; i < size; i++) {
-                mean[i] /= count[i];
-                inv_luma[i] = 1.0f / (tolerance * mean[i] + 1e-3f);
-                inv_depth[i] = 1.0f / max_f(depth[i] * 0.01f * (float)step, 1e-20f);
+                center[1][i] = 0.125f / (tolerance * center[0][i] + 1e-3f);
+                center[2][i] = 0.125f / max_f(depth[i] * 0.01f * (float)step, 1e-20f);
             }
+            for (int c = 0; c < 3; c++)
+                for (int i = size; i < last; i++) center[c][i] = 0;
 
-            float r[BLOCK] = {0}, g[BLOCK] = {0}, b[BLOCK] = {0}, total[BLOCK] = {0};
-            for (int dy = -2; dy <= 2; dy++) {
-                int qy = y + dy * step;
-                if (qy < 0 || qy >= height) continue;
-                for (int dx = -2; dx <= 2; dx++) {
-                    Index q = (Index)qy * width + x0 + (Index)dx * step;
-                    const float *qr = in + q, *qg = qr + plane, *qb = qg + plane, *ql = qb + plane;
-                    const float *qx = guide + q, *qn = qx + plane, *qz = qn + plane,
-                                *qd = qz + plane;
-                    float base = kernel[dx < 0 ? -dx : dx] * kernel[dy < 0 ? -dy : dy];
-                    clip(x0, x1, dx * step, width, &from, &to);
-                    VECTORIZE for (int i = from; i < to; i++) {
-                        float n = max_f(0.0f, nx[i] * qx[i] + ny[i] * qn[i] + nz[i] * qz[i]);
-                        n *= n; n *= n; n *= n; n *= n; n *= n; /* potencia 32 */
-                        float w = base * n * falloff(abs_f(depth[i] - qd[i]) * inv_depth[i] +
-                                                     abs_f(mean[i] - ql[i]) * inv_luma[i]);
-                        r[i] += w * qr[i];
-                        g[i] += w * qg[i];
-                        b[i] += w * qb[i];
-                        total[i] += w;
-                    }
-                }
-            }
+            Taps job = {here, center[0], sums[0], taps, last};
+            edilpir_taps(&job);
+
             /* El cielo no tiene normal: su peso total es cero y se conserva. */
-            const float *ir = in + at, *ig = ir + plane, *ib = ig + plane, *il = ib + plane;
-            float *or = out + at, *og = or + plane, *ob = og + plane, *ol = ob + plane;
+            const float *r = sums[0], *g = sums[1], *b = sums[2], *total = sums[3];
+            const float *ir = here, *ig = ir + STRIDE, *ib = ig + STRIDE, *il = ib + STRIDE;
+            Cell *or = out + at, *og = or + plane, *ob = og + plane, *ol = ob + plane;
             VECTORIZE for (int i = 0; i < size; i++) {
                 float inv = 1.0f / max_f(total[i], 1e-6f);
                 int keep = total[i] <= 1e-6f;
                 float nr = r[i] * inv, ng = g[i] * inv, nb = b[i] * inv;
-                or[i] = keep ? ir[i] : nr;
-                og[i] = keep ? ig[i] : ng;
-                ob[i] = keep ? ib[i] : nb;
-                ol[i] = keep ? il[i] : 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
+                or[i] = (Cell)(keep ? ir[i] : nr);
+                og[i] = (Cell)(keep ? ig[i] : ng);
+                ob[i] = (Cell)(keep ? ib[i] : nb);
+                ol[i] = (Cell)(keep ? il[i] : 0.2126f * nr + 0.7152f * ng + 0.0722f * nb);
             }
         }
     }
@@ -152,7 +214,7 @@ static inline unsigned encode(float x) {
 }
 
 /* Si `light` es nulo se usa la media sin filtrar. */
-void EXPORT(edilpir_resolve)(const Pixel *in, const float *light, unsigned *out,
+void EXPORT(edilpir_resolve)(const Pixel *in, const Cell *light, unsigned *out,
                              int width, int plane_size, int y0, int y1, float exposure) {
     Index plane = plane_size;
     for (long long i = (long long)y0 * width; i < (long long)y1 * width; i++) {

@@ -4,7 +4,7 @@ use edilpir::{Orbit, Sequence, demo_scene, instances, is_project, load_scene, sa
 use edilpir_geometry::torus;
 use edilpir_pathtrace::PathTracer;
 use edilpir_raster::{Image, Options, Renderer};
-use edilpir_scene::Scene;
+use edilpir_scene::{Linked, Scene};
 use edilpir_kernels::tasks::Pool;
 use std::collections::HashSet;
 use std::path::Path;
@@ -27,10 +27,15 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let load = |path: &str| load_scene(Path::new(path));
+    let see = |path: &str| {
+        let (mut scene, mut linked) = (load(path)?, Linked::default());
+        linked.resolve(&mut scene, None);
+        linked.problem().map_or(Ok(scene), |error| Err(error.to_owned()))
+    };
     let result = match args[..] {
         ["render", output] => render(output, &demo_scene(), "64"),
-        ["render", output, file] => load(file).and_then(|s| render(output, &s, "64")),
-        ["render", output, file, samples] => load(file).and_then(|s| render(output, &s, samples)),
+        ["render", output, file] => see(file).and_then(|s| render(output, &s, "64")),
+        ["render", output, file, samples] => see(file).and_then(|s| render(output, &s, samples)),
         ["animate", output, file] => load(file).and_then(|s| animate(output, &s, "32")),
         ["animate", output, file, samples] => load(file).and_then(|s| animate(output, &s, samples)),
         ["convert", input, output] => load(input).and_then(|s| {
@@ -38,7 +43,7 @@ fn main() -> ExitCode {
             if is_project(output) {
                 edilpir_scene::save(&s, output)
             } else {
-                edilpir_exchange::export(&s, output)
+                edilpir_exchange::export(&s.flattened()?, output)
             }
         }),
         ["bench"] => {
@@ -46,13 +51,13 @@ fn main() -> ExitCode {
             [100, 316, 1000, 2000].iter().for_each(|&n| bench(&single_torus(n)));
             Ok(())
         }
-        ["bench", file] => load(file).map(|s| bench(&s)),
+        ["bench", file] => see(file).map(|s| bench(&s)),
         ["bench-render"] => {
             bench_render("escena de ejemplo", &demo_scene());
             bench_render("toro de 1 M de triángulos", &single_torus(1000));
             Ok(())
         }
-        ["bench-render", file] => load(file).map(|s| bench_render(file, &s)),
+        ["bench-render", file] => see(file).map(|s| bench_render(file, &s)),
         _ => Err(USAGE.into()),
     };
     match result {

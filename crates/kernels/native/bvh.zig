@@ -391,7 +391,7 @@ const Branch = struct {
 };
 
 /// Resultado, tal como lo ve Rust.
-const Tree = extern struct {
+pub const Tree = extern struct {
     nodes: ?[*]Node,
     node_count: usize,
     packets: ?[*]Tri4,
@@ -528,7 +528,7 @@ const Opened = struct {
     }
 };
 
-fn build(source: Source, leaf: usize, pool: ?*Pool) Tree {
+pub fn build(source: Source, leaf: usize, pool: ?*Pool) Tree {
     // El número de cada elemento, restado como si fuera un decimal, es de los diminutos.
     const brisk = tasks.Brisk.begin();
     defer brisk.end();
@@ -642,6 +642,10 @@ export fn edilpir_bvh_boxes(boxes: [*]const [2]P, count: usize, pool: ?*Pool, ou
 }
 
 export fn edilpir_bvh_free(tree: *Tree) void {
+    free(tree);
+}
+
+pub fn free(tree: *Tree) void {
     if (tree.nodes) |p| a.free(p[0..tree.node_count]);
     if (tree.packets) |p| a.free(p[0..tree.packet_count]);
 }

@@ -108,7 +108,7 @@ pub fn instances<'a>(scene: &'a Scene, selected: &HashSet<ObjectId>, pool: &Pool
             mesh: if o.hidden { &NOTHING } else { &o.mesh },
             transform: o.transform.matrix(),
             color: o.average_color(),
-            look: (o.material.pattern != Pattern::Plain).then(|| edilpir_pathtrace::look(o)),
+            look: (o.material.pattern != Pattern::Plain || !o.nodes().is_empty()).then(|| edilpir_pathtrace::look(o)),
             selected: selected.contains(&o.id),
             highlighted: &[],
         }

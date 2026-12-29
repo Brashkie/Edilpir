@@ -2,12 +2,16 @@
 //! símbolo exportado indica cuál.
 //!
 //! Recorre dos niveles de BVH de 8 hijos: uno de instancias y otro por malla.
-//! Las estructuras `extern` deben coincidir con las de `src/lib.rs`.
+//! `render.zig` prepara lo que recorre y le encarga cada baldosa.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-const V = @Vector(3, f32);
+const math = @import("math.zig");
+const V = math.V;
+const splat = math.splat;
+const dot = math.dot;
+const cross = math.cross;
 const F4 = @Vector(4, f32);
 
 const nodes_ = @import("nodes.zig");
@@ -20,107 +24,25 @@ const Lanes = @Vector(width, f32);
 const Refs = @Vector(width, u32);
 const Mask = std.meta.Int(.unsigned, width);
 
-const Blas = extern struct {
-    nodes: [*]const Node,
-    tris: [*]const Tri4,
-    indices: [*]const [3]u32,
-    normals: [*]const [3]f32,
-    /// Por triángulo, las de sus esquinas; solo si algún aspecto las usa.
-    uvs: ?[*]const [3][2]f32,
-};
+const stage = @import("stage.zig");
+const frosted = @import("glass.zig");
+const Blas = stage.Blas;
+const looks = @import("look.zig");
+const Look = looks.Look;
+const Span = looks.Span;
+const Map = stage.Map;
+const Instance = stage.Instance;
+const Scene = stage.Scene;
+const Pixel = stage.Pixel;
 
-const Look = @import("look.zig").Look;
-
-/// Imagen con datos en vez de colores; sin ella, `texels` es nulo.
-const Map = extern struct {
-    texels: ?[*]const u32,
-    width: u32,
-    height: u32,
-};
-
-const Instance = extern struct {
-    blas: *const Blas,
-    look: Look,
-    /// Normales, y factores de la rugosidad (verde) y del metal (azul).
-    relief: Map,
-    rough_map: Map,
-    metal_map: Map,
-    relief_strength: f32,
-    /// Columnas de la transformación de mundo a local; la última es la traslación.
-    to_local: [4][3]f32,
-    metallic: f32,
-    roughness: f32,
-    emission: f32,
-    glass: f32,
-    ior: f32,
-    /// Probabilidad por unidad de área de elegir un punto suyo como lámpara; 0
-    /// si no se muestrea directamente.
-    light_density: f32,
-    smooth_normals: u32,
-};
-
-/// Triángulo que emite luz, en el mundo.
-const Lamp = extern struct {
-    v0: [3]f32,
-    e1: [3]f32,
-    e2: [3]f32,
-    /// Probabilidad de elegir este o uno anterior, en partes de 2^32.
-    until: u32,
-    instance: u32,
-    triangle: u32,
-};
-
-const Scene = extern struct {
-    tlas: [*]const Node,
-    instances: [*]const Instance,
-    lamps: [*]const Lamp,
-    /// Luz del cielo según el ángulo con el sol y la altura, o nulo si es un degradado.
-    sky: ?[*]const [3]f32,
-    eye: [3]f32,
-    /// Dirección del centro de la imagen y desplazamientos hasta sus bordes.
-    forward: [3]f32,
-    right: [3]f32,
-    up: [3]f32,
-    sun_direction: [3]f32,
-    sun: [3]f32,
-    zenith: [3]f32,
-    horizon: [3]f32,
-    ground: [3]f32,
-    width: u32,
-    height: u32,
-    max_bounces: u32,
-    has_glass: u32,
-    lamp_count: u32,
-};
-
-/// Sumas de todas las muestras; `count` indica cuántas hay.
-const Pixel = extern struct {
-    color: [3]f32,
-    count: f32,
-    albedo: [3]f32,
-    depth: f32,
-    normal: [3]f32,
-    pad: f32,
-};
-
-inline fn splat(x: f32) V {
-    return @splat(x);
-}
-inline fn dot(a: V, b: V) f32 {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-inline fn cross(a: V, b: V) V {
-    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
-}
-inline fn normalize(a: V) V {
-    return a * splat(1.0 / @sqrt(@max(dot(a, a), 1e-30)));
-}
-inline fn mix(a: V, b: V, t: f32) V {
-    return a + (b - a) * splat(t);
-}
-inline fn luminance(c: V) f32 {
-    return dot(c, .{ 0.2126, 0.7152, 0.0722 });
-}
+const shader = @import("shader.zig");
+const normalize = shader.normalize;
+const mix = shader.mix;
+const luminance = shader.luminance;
+const picture = shader.picture;
+const Side = shader.Side;
+const uvPlane = @import("plane.zig").uvPlane;
+const Point = shader.Point;
 
 // ------------------------------------------------------------- intersección
 
@@ -365,156 +287,62 @@ fn disk(r: *Random) [2]f32 {
     return .{ radius * @cos(angle), radius * @sin(angle) };
 }
 
-// ------------------------------------------------------------------ textura
-
-/// De byte sRGB a valor lineal.
-const linear: [256]f32 = blk: {
-    @setEvalBranchQuota(100_000);
-    var table: [256]f32 = undefined;
-    for (&table, 0..) |*out, i| {
-        const c = @as(f64, @floatFromInt(i)) / 255.0;
-        out.* = @floatCast(if (c <= 0.04045) c / 12.92 else std.math.pow(f64, (c + 0.055) / 1.055, 2.4));
-    }
-    break :blk table;
-};
-
-/// Imagen repetida hasta el infinito, con interpolación bilineal. Está centrada
-/// en el origen del objeto: un cubo de lado 1 la muestra entera en cada cara.
-fn image(look: *const Look, s: f32, t: f32) V {
-    return picture(look.texels.?, look.width, look.height, look.mapped != 0, true, s, t);
-}
-
-/// Con `is_color` pasa de sRGB a valores lineales; si no, deja de 0 a 1.
-fn picture(texels: [*]const u32, columns: u32, rows: u32, mapped: bool, comptime is_color: bool, s: f32, t: f32) V {
-    const center: f32 = if (mapped) 0 else 0.5;
-    const u = s + center;
-    const v = t + center;
-    const w: f32 = @floatFromInt(columns);
-    const h: f32 = @floatFromInt(rows);
-    const x = (u - @floor(u)) * w - 0.5;
-    const y = (1.0 - (v - @floor(v))) * h - 0.5;
-    const fx = @floor(x);
-    const fy = @floor(y);
-    const x0 = wrap(fx, columns);
-    const y0 = wrap(fy, rows);
-    const x1 = if (x0 + 1 == columns) 0 else x0 + 1;
-    const y1 = if (y0 + 1 == rows) 0 else y0 + 1;
-    const top = mix(texel(texels[@as(usize, y0) * columns + x0], is_color), texel(texels[@as(usize, y0) * columns + x1], is_color), x - fx);
-    const bottom = mix(texel(texels[@as(usize, y1) * columns + x0], is_color), texel(texels[@as(usize, y1) * columns + x1], is_color), x - fx);
-    return mix(top, bottom, y - fy);
-}
-
-/// `i` está entre -1 y `size`; un valor no finito acaba en 0.
-inline fn wrap(i: f32, size: u32) u32 {
-    if (i < 0) return size - 1;
-    if (!(i < @as(f32, @floatFromInt(size)))) return 0;
-    return @intFromFloat(i);
-}
-
-inline fn texel(p: u32, comptime is_color: bool) V {
-    if (!is_color) {
-        const bytes: V = .{ @floatFromInt(p & 255), @floatFromInt(p >> 8 & 255), @floatFromInt(p >> 16 & 255) };
-        return bytes * splat(1.0 / 255.0);
-    }
-    return .{ linear[p & 255], linear[p >> 8 & 255], linear[p >> 16 & 255] };
-}
-
-fn hash(x: i32, y: i32, z: i32) f32 {
-    var h = @as(u32, @bitCast(x)) *% 0x8DA6B343 ^ @as(u32, @bitCast(y)) *% 0xD8163841 ^ @as(u32, @bitCast(z)) *% 0xCB1AB31F;
-    h = (h ^ (h >> 15)) *% 0x2C1B3C6D;
-    h = (h ^ (h >> 12)) *% 0x297A2D39;
-    return @as(f32, @floatFromInt((h ^ (h >> 15)) >> 8)) * (1.0 / 16777216.0);
-}
-
-/// Ruido suave en [0, 1): valores al azar en una rejilla, interpolados.
-fn noise(p: V) f32 {
-    const cell = @floor(p);
-    const f = p - cell;
-    const s = f * f * (splat(3) - splat(2) * f);
-    var i: [3]i32 = undefined;
-    inline for (0..3) |k| {
-        // Muy lejos ya no hay decimales que valgan; así nunca se desborda.
-        i[k] = @intFromFloat(@min(@max(cell[k], -1e9), 1e9));
-    }
-    var planes: [2]f32 = undefined;
-    inline for (0..2) |k| {
-        const dz: i32 = k;
-        var rows: [2]f32 = undefined;
-        inline for (0..2) |j| {
-            const dy: i32 = j;
-            const a = hash(i[0], i[1] + dy, i[2] + dz);
-            const b = hash(i[0] + 1, i[1] + dy, i[2] + dz);
-            rows[j] = a + (b - a) * s[0];
-        }
-        planes[k] = rows[0] + (rows[1] - rows[0]) * s[1];
-    }
-    return planes[0] + (planes[1] - planes[0]) * s[2];
-}
-
-const pattern_checker = @import("look.zig").pattern_checker;
-const pattern_noise = @import("look.zig").pattern_noise;
-const pattern_image = @import("look.zig").pattern_image;
-
-/// Color en un punto. `p` y `n` están en el espacio del objeto, de modo que el
-/// dibujo se mueve con él y no hacen falta coordenadas UV.
-noinline fn colorAt(look: *const Look, p: V, n: V) V {
-    const base: V = look.color;
-    const q = p * splat(look.scale);
-    switch (look.pattern) {
-        pattern_checker => {
-            // Un poco hacia dentro, para que una cara justo en el límite entre
-            // dos cubos no parpadee.
-            const c = @floor(q - normalize(n) * splat(1e-3));
-            const sum = c[0] + c[1] + c[2];
-            const odd = sum - 2.0 * @floor(sum * 0.5) > 0.5;
-            return if (odd) look.second else base;
-        },
-        pattern_noise => {
-            var total: f32 = 0;
-            var at = q;
-            var weight: f32 = 0.5;
-            for (0..5) |_| {
-                total += noise(at) * weight;
-                at = at * splat(2.03) + splat(17.7);
-                weight *= 0.5;
-            }
-            const t = std.math.clamp((total - 0.3) * 2.6, 0.0, 1.0);
-            return mix(base, look.second, t * t * (3.0 - 2.0 * t));
-        },
-        pattern_image => {
-            // Proyección en caja: desde los tres ejes, según hacia dónde mire la
-            // superficie, con una transición estrecha entre ellos.
-            const a = @abs(normalize(n));
-            var weights = a * a;
-            weights *= weights;
-            weights *= weights;
-            weights *= splat(1.0 / (weights[0] + weights[1] + weights[2]));
-            var color = splat(0);
-            // Con el signo, la imagen nunca sale reflejada.
-            if (weights[0] > 0.01) color += image(look, -std.math.sign(n[0]) * q[2], q[1]) * splat(weights[0]);
-            if (weights[1] > 0.01) color += image(look, q[0], -std.math.sign(n[1]) * q[2]) * splat(weights[1]);
-            if (weights[2] > 0.01) color += image(look, std.math.sign(n[2]) * q[0], q[1]) * splat(weights[2]);
-            return base * color;
-        },
-        else => return base,
-    }
-}
-
-/// Color en el punto (u, v) de un triángulo, o en `p` si no usa sus UV.
-inline fn colorOn(instance: *const Instance, triangle: u32, u: f32, v: f32, p: V, n: V) V {
+/// Dónde se calcula el material del punto (u, v) de un triángulo: en sus UV, o en `p`.
+inline fn pointOn(instance: *const Instance, triangle: u32, u: f32, v: f32, p: V, n: V, facing: f32) Point {
     const look = &instance.look;
     if (look.mapped != 0) {
         if (instance.blas.uvs) |uvs| {
             const c = uvs[triangle];
             const w = 1.0 - u - v;
-            return colorAt(look, .{
+            return .{ .q = .{
                 c[0][0] * w + c[1][0] * u + c[2][0] * v,
                 c[0][1] * w + c[1][1] * u + c[2][1] * v,
                 0,
-            }, .{ 0, 0, 1 });
+            }, .n = .{ 0, 0, 1 }, .facing = facing };
         }
     }
-    return colorAt(look, p, n);
+    return .{ .q = p, .n = n, .facing = facing };
+}
+
+/// Lo que vale el material sin nodos.
+inline fn plain(instance: *const Instance) shader.Shade {
+    return .{
+        .color = instance.look.color,
+        .roughness = instance.roughness,
+        .metallic = instance.metallic,
+        .glass = instance.glass,
+    };
+}
+
+/// Normal inclinada por el relieve de los nodos, en el objeto. La altura se mide en el
+/// punto y en otros dos a `step`.
+noinline fn raised(instance: *const Instance, hit: *const Hit, place: V, normal: V, at: Point, step: f32) V {
+    const look = &instance.look;
+    const n = normalize(normal);
+    const frame = Frame.init(n);
+    var uv: ?[2][4]f32 = null;
+    if (look.mapped != 0) if (instance.blas.uvs) |uvs| {
+        const tri = &instance.blas.tris[hit.packet];
+        const l = hit.lane;
+        const v0: V = .{ tri.v0[0][l], tri.v0[1][l], tri.v0[2][l] };
+        const e1: V = .{ tri.e1[0][l], tri.e1[1][l], tri.e1[2][l] };
+        const e2: V = .{ tri.e2[0][l], tri.e2[1][l], tri.e2[2][l] };
+        var plane: [2][4]f32 = undefined;
+        if (!uvPlane(&.{ v0, v0 + e1, v0 + e2 }, &uvs[tri.id[l]], &plane)) return n;
+        uv = plane;
+    };
+    const here = shader.height(look, at);
+    var slope = splat(0);
+    for ([2]V{ frame.t, frame.b }) |way| {
+        var other = at;
+        other.q = if (uv) |m| at.q + V{
+            (way[0] * m[0][0] + way[1] * m[0][1] + way[2] * m[0][2]) * step,
+            (way[0] * m[1][0] + way[1] * m[1][1] + way[2] * m[1][2]) * step,
+            0,
+        } else place + way * splat(step);
+        slope += way * splat((shader.height(look, other) - here) / step);
+    }
+    return normalize(n - slope);
 }
 
 // ------------------------------------------------------------------- mapas
@@ -559,29 +387,13 @@ const Spot = struct {
         return spot;
     }
 
-    /// Ejes desde los que se proyecta: dirección de U, de V y peso.
-    const Side = struct { u: V, v: V, s: f32, t: f32, weight: f32 };
-
     fn sides(spot: *const Spot) [3]Side {
         const q = spot.q;
-        const n = spot.n;
         if (spot.mapped) {
             const none = Side{ .u = splat(0), .v = splat(0), .s = 0, .t = 0, .weight = 0 };
             return .{ .{ .u = spot.tangents[0], .v = spot.tangents[1], .s = q[0], .t = q[1], .weight = 1 }, none, none };
         }
-        // Las mismas proyecciones que `colorAt`.
-        var weights = n * n;
-        weights *= weights;
-        weights *= weights;
-        weights *= splat(1.0 / (weights[0] + weights[1] + weights[2]));
-        const x = -std.math.sign(n[0]);
-        const y = -std.math.sign(n[1]);
-        const z = std.math.sign(n[2]);
-        return .{
-            .{ .u = .{ 0, 0, x }, .v = .{ 0, 1, 0 }, .s = x * q[2], .t = q[1], .weight = weights[0] },
-            .{ .u = .{ 1, 0, 0 }, .v = .{ 0, 0, y }, .s = q[0], .t = y * q[2], .weight = weights[1] },
-            .{ .u = .{ z, 0, 0 }, .v = .{ 0, 1, 0 }, .s = z * q[0], .t = q[1], .weight = weights[2] },
-        };
+        return shader.boxed(q, spot.n);
     }
 
     fn read(spot: *const Spot, map: *const Map) V {
@@ -778,6 +590,35 @@ fn dielectric(cosine: f32, eta: f32) f32 {
     return 0.5 * (a * a + b * b);
 }
 
+/// Lo que crece la luz de un cristal esmerilado por los rebotes entre microfacetas que no
+/// se siguen. `up` es el coseno con el que se mira.
+fn glassGain(rough: f32, eta: f32, up: f32) f32 {
+    const x = (eta - 1.0) / (eta + 1.0) / frosted.limit;
+    const bent = std.math.copysign(@sqrt(@min(@abs(x), 1.0)), x);
+    const at = [3]f32{ (bent + 1.0) * 0.5, std.math.clamp(rough, 0, 1), @sqrt(std.math.clamp(up, 0, 1)) };
+    const last = [3]f32{ frosted.kept.len - 1, frosted.kept[0].len - 1, frosted.kept[0][0].len - 1 };
+    var cell: [3]usize = undefined;
+    var part: [3]f32 = undefined;
+    for (&cell, &part, at, last) |*i, *p, a, l| {
+        const place = a * l;
+        const floor = @min(@floor(place), l - 1.0);
+        i.* = @intFromFloat(floor);
+        p.* = place - floor;
+    }
+    var sum: f32 = 0;
+    for (0..8) |corner| {
+        var share: f32 = 1;
+        var i = cell;
+        inline for (0..3) |axis| {
+            const high = corner >> axis & 1;
+            i[axis] += high;
+            share *= if (high == 1) part[axis] else 1.0 - part[axis];
+        }
+        sum += share * frosted.kept[i[0]][i[1]][i[2]];
+    }
+    return 1.0 / sum;
+}
+
 /// Refleja o refracta en un cristal, liso o esmerilado. `wi[2]` negativo indica
 /// que la luz lo atraviesa.
 noinline fn sampleGlass(tint: V, roughness: f32, eta: f32, wo: V, r: *Random) ?Surface.Sample {
@@ -786,15 +627,16 @@ noinline fn sampleGlass(tint: V, roughness: f32, eta: f32, wo: V, r: *Random) ?S
     const h = s.visibleNormal(wo, disk(r));
     const c = dot(wo, h);
     const lo = s.lambda(wo);
+    const gain = glassGain(rough, eta, wo[2]);
     if (r.next() < dielectric(c, eta)) {
         const wi = h * splat(2.0 * c) - wo;
         if (wi[2] <= 0) return null;
-        return .{ .wi = wi, .weight = splat((1.0 + lo) / (1.0 + lo + s.lambda(wi))) };
+        return .{ .wi = wi, .weight = splat(gain * (1.0 + lo) / (1.0 + lo + s.lambda(wi))) };
     }
     const inner = @sqrt(@max(1.0 - eta * eta * (1.0 - c * c), 0.0));
     const wi = h * splat(eta * c - inner) - wo * splat(eta);
     if (wi[2] >= 0) return null;
-    return .{ .wi = wi, .weight = tint * splat(1.0 / (1.0 + s.lambda(wi))) };
+    return .{ .wi = wi, .weight = tint * splat(gain / (1.0 + s.lambda(wi))) };
 }
 
 /// Luz que llega desde `d`. Los cristales la dejan pasar en línea recta, teñida:
@@ -805,14 +647,21 @@ noinline fn transmitted(scene: *const Scene, origin: V, d: V) V {
     for (0..16) |_| {
         const hit = closest(scene, o, d) orelse return light;
         const instance = &scene.instances[hit.instance];
-        const clear = instance.glass * (1.0 - instance.metallic);
-        if (clear <= 0) return splat(0);
+        if (instance.glass * (1.0 - instance.metallic) <= 0) return splat(0);
         const flat = flatNormal(instance, &hit);
         const n = worldNormal(instance, flat);
-        const pass = clear * (1.0 - dielectric(@abs(dot(n, d)), 1.0 / instance.ior));
-        light *= @sqrt(@as(V, instance.look.color)) * splat(pass);
-        if (luminance(light) < 1e-3) return splat(0);
         const at = o + d * splat(hit.t);
+        var shade = plain(instance);
+        if (instance.look.count != 0) {
+            const m = &instance.to_local;
+            const triangle = instance.blas.tris[hit.packet].id[hit.lane];
+            const point = pointOn(instance, triangle, hit.u, hit.v, turned(m, at) + @as(V, m[3]), flat, @abs(dot(n, d)));
+            shade = shader.shade(&instance.look, point, shade);
+        }
+        const clear = shade.glass * (1.0 - shade.metallic);
+        const pass = clear * (1.0 - dielectric(@abs(dot(n, d)), 1.0 / instance.ior));
+        light *= @sqrt(shade.color) * splat(pass);
+        if (luminance(light) < 1e-3) return splat(0);
         o = at + d * splat(margin(at, hit.t));
     }
     return splat(0);
@@ -849,7 +698,7 @@ const sun_radius = 0.02;
 /// Tabla del cielo: en horizontal, el seno de medio giro desde el sol; en
 /// vertical, la raíz de la altura, para que haya detalle junto al horizonte.
 noinline fn air(scene: *const Scene, table: [*]const [3]f32, d: V) V {
-    const s: V = scene.sun_direction;
+    const s: V = scene.light.sun_direction;
     const flat = @sqrt(@max((d[0] * d[0] + d[2] * d[2]) * (s[0] * s[0] + s[2] * s[2]), 1e-12));
     const turn = std.math.clamp((d[0] * s[0] + d[2] * s[2]) / flat, -1.0, 1.0);
     const last: f32 = sky_size - 1;
@@ -866,10 +715,10 @@ noinline fn air(scene: *const Scene, table: [*]const [3]f32, d: V) V {
 fn sky(scene: *const Scene, d: V) V {
     if (scene.sky) |table| {
         const color = air(scene, table, d);
-        return if (d[1] < 0) mix(color, scene.ground, @min(-d[1] * 4.0, 1.0)) else color;
+        return if (d[1] < 0) mix(color, scene.light.ground, @min(-d[1] * 4.0, 1.0)) else color;
     }
-    if (d[1] < 0) return mix(scene.horizon, scene.ground, @min(-d[1] * 4.0, 1.0));
-    return mix(scene.horizon, scene.zenith, @sqrt(d[1]));
+    if (d[1] < 0) return mix(scene.light.horizon, scene.light.ground, @min(-d[1] * 4.0, 1.0));
+    return mix(scene.light.horizon, scene.light.zenith, @sqrt(d[1]));
 }
 
 /// Limita la luz indirecta para evitar puntos sueltos muy brillantes, a costa
@@ -897,8 +746,9 @@ noinline fn lampLight(
     r: *Random,
 ) V {
     const choice = r.whole();
-    var low: u32 = 0;
-    var high = scene.lamp_count - 1;
+    const start = choice >> @intCast(scene.guide_shift);
+    var low = scene.guide[start];
+    var high = scene.guide[start + 1];
     while (low < high) {
         const middle = (low + high) / 2;
         if (scene.lamps[middle].until > choice) high = middle else low = middle + 1;
@@ -923,16 +773,16 @@ noinline fn lampLight(
     const f = l.specular * splat(opaque_part / (pdf + opaque_part * l.specular_pdf)) +
         l.diffuse * splat(opaque_part / (pdf + opaque_part * l.diffuse_pdf));
     if (!(luminance(f) > 0)) return splat(0);
-    var color: V = instance.look.color;
-    if (instance.look.pattern != 0) {
+    var shade = plain(instance);
+    if (instance.look.pattern != 0 or instance.look.count != 0) {
         const m = &instance.to_local;
         const local = turned(m, point) + @as(V, m[3]);
-        color = colorOn(instance, lamp.triangle, 1.0 - root, v, local, cross(turned(m, e1), turned(m, e2)));
+        shade = shader.shade(&instance.look, pointOn(instance, lamp.triangle, 1.0 - root, v, local, cross(turned(m, e1), turned(m, e2)), facing), shade);
     }
-    var light = f * color * splat(instance.emission);
+    var light = f * shade.color * splat(instance.emission * shade.glow);
     // Bajo el sol, lo que aporta poco se sortea: el rayo solo se lanza a veces y
     // entonces cuenta más, de modo que la media no cambia.
-    const chance = luminance(throughput * light) / (faint * (luminance(scene.sun) + luminance(scene.horizon)) + 1e-9);
+    const chance = luminance(throughput * light) / (faint * (luminance(scene.light.sun) + luminance(scene.light.horizon)) + 1e-9);
     if (chance < 1) {
         if (r.next() >= chance) return splat(0);
         light *= splat(1.0 / chance);
@@ -941,6 +791,14 @@ noinline fn lampLight(
     // cristales sí hacen sombra: su luz llega por los caminos que los atraviesan.
     if (occluded(scene, at, wi, distance - 2.0 * margin(point, distance))) return splat(0);
     return light;
+}
+
+/// Una normal inclinada, hacia el lado de `ng`. Lo que quedaría de espaldas a quien mira
+/// se endereza lo justo.
+inline fn seen(bent: V, ng: V, d: V) V {
+    const b = if (dot(bent, ng) < 0) -bent else bent;
+    const back = dot(b, d) + 0.02;
+    return if (back > 0) normalize(b - d * splat(back)) else b;
 }
 
 fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel) V {
@@ -956,8 +814,8 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
             if (bounce == 0) {
                 pixel.albedo = @as(V, pixel.albedo) + splat(1);
                 // Solo de forma directa: su luz ya se muestrea en cada superficie.
-                if (scene.sky != null and dot(d, scene.sun_direction) > 1.0 - 0.5 * sun_radius * sun_radius)
-                    color += @as(V, scene.sun) * splat(30);
+                if (scene.sky != null and dot(d, scene.light.sun_direction) > 1.0 - 0.5 * sun_radius * sun_radius)
+                    color += @as(V, scene.light.sun) * splat(30);
             }
             return light + limited(throughput * color, bounce);
         };
@@ -982,28 +840,30 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
 
         const at = o + d * splat(hit.t);
         const place = turned(m, at) + @as(V, m[3]);
-        var roughness = instance.roughness;
-        var metallic = instance.metallic;
+        var shade = plain(instance);
+        if (instance.look.pattern != 0 or instance.look.count != 0) {
+            const triangle = instance.blas.tris[hit.packet].id[hit.lane];
+            const point = pointOn(instance, triangle, hit.u, hit.v, place, facing, @abs(dot(n, d)));
+            shade = shader.shade(&instance.look, point, shade);
+            if (instance.look.masks.relief != 0) {
+                // Más lejos no se distinguen los detalles, y así tampoco bailan.
+                n = seen(worldNormal(instance, raised(instance, &hit, place, facing, point, @max(hit.t * 5e-4, 1e-4))), ng, d);
+            }
+        }
+        const color = shade.color;
+        var roughness = shade.roughness;
+        var metallic = shade.metallic;
         if (instance.relief.texels != null or instance.rough_map.texels != null or instance.metal_map.texels != null) {
             const spot = Spot.init(instance, &hit, place, facing);
             if (instance.rough_map.texels != null) roughness *= spot.read(&instance.rough_map)[1];
             if (instance.metal_map.texels != null) metallic *= spot.read(&instance.metal_map)[2];
             if (instance.relief.texels != null) {
-                var b = worldNormal(instance, spot.bent(&instance.relief, instance.relief_strength));
-                if (dot(b, ng) < 0) b = -b;
-                // Lo que quedaría de espaldas a quien mira se endereza lo justo.
-                const back = dot(b, d) + 0.02;
-                n = if (back > 0) normalize(b - d * splat(back)) else b;
+                n = seen(worldNormal(instance, spot.bent(&instance.relief, instance.relief_strength)), ng, d);
             }
         }
-        var color: V = instance.look.color;
-        if (instance.look.pattern != 0) {
-            const triangle = instance.blas.tris[hit.packet].id[hit.lane];
-            color = colorOn(instance, triangle, hit.u, hit.v, place, facing);
-        }
-        const clear = instance.glass * (1.0 - metallic);
+        const clear = shade.glass * (1.0 - metallic);
 
-        const emitted = color * splat(instance.emission);
+        const emitted = color * splat(instance.emission * shade.glow);
         if (bounce == 0) {
             const albedo = if (instance.emission > 0) splat(1) else mix(color, splat(1), clear);
             pixel.albedo = @as(V, pixel.albedo) + albedo;
@@ -1026,8 +886,8 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
         const outside = at + offset;
 
         const around = disk(r);
-        if (scene.sun[0] + scene.sun[1] + scene.sun[2] > 0) {
-            const sun_frame = Frame.init(scene.sun_direction);
+        if (scene.light.sun[0] + scene.light.sun[1] + scene.light.sun[2] > 0) {
+            const sun_frame = Frame.init(scene.light.sun_direction);
             const wi = normalize(sun_frame.toWorld(.{ around[0] * sun_radius, around[1] * sun_radius, 1.0 }));
             if (dot(wi, ng) > 0) {
                 const local = frame.toLocal(wi);
@@ -1035,13 +895,14 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
                 if (clear > 0) {
                     // El cristal solo devuelve el brillo, y desde dentro nada.
                     const base = (instance.ior - 1.0) / (instance.ior + 1.0);
-                    const shine = Surface{ .diffuse = splat(0), .f0 = splat(base * base), .alpha = surface.alpha };
+                    const gain = if (inside) 1.0 else glassGain(roughness, 1.0 / instance.ior, wo[2]);
+                    const shine = Surface{ .diffuse = splat(0), .f0 = splat(base * base), .alpha = surface.alpha, .gain = splat(gain) };
                     f = mix(f, if (inside) splat(0) else shine.eval(wo, local), clear);
                 }
                 if (luminance(f) > 0) {
                     const arriving = (if (scene.has_glass != 0)
                         transmitted(scene, outside, wi)
-                    else if (occluded(scene, outside, wi, infinity)) splat(0) else splat(1)) * @as(V, scene.sun);
+                    else if (occluded(scene, outside, wi, infinity)) splat(0) else splat(1)) * @as(V, scene.light.sun);
                     light += limited(throughput * f * arriving, bounce);
                 }
             }
@@ -1102,6 +963,7 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
             const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / h * 2.0;
             const d = normalize(@as(V, scene.forward) + @as(V, scene.right) * splat(sx) + @as(V, scene.up) * splat(sy));
             const pixel = &pixels[@as(usize, y) * scene.width + x];
+            if (sample == 0) pixel.* = .none;
             const color = path(scene, @as(V, scene.eye) + d * splat(skipped), d, &r, pixel);
             // Un NaN aislado estropearía el píxel para siempre.
             if (luminance(color) < infinity) pixel.color = @as(V, pixel.color) + color;
@@ -1110,39 +972,23 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
     }
 }
 
-/// Tramo horizontal de píxeles de un triángulo, en el espacio de su objeto.
-const Span = extern struct {
-    look: Look,
-    eye: [3]f32,
-    /// Rayo del primer píxel y cambio por píxel.
-    direction: [3]f32,
-    step: [3]f32,
-    normal: [3]f32,
-    /// De punto del objeto a U y V, si el aspecto las usa.
-    uv: [2][4]f32,
-    /// Color al que tiende el dibujo donde es demasiado fino para verse.
-    average: [3]f32,
-    fade: f32,
-    /// Iluminación, de 0 a 255.
-    level: f32,
-};
-
 /// Colorea un tramo para la vista de trabajo. `distances` es cuánto avanza el
 /// rayo de cada píxel, y el color sale como 0x00RRGGBB.
 fn paint(span: *const Span, distances: [*]const f32, count: u32, out: [*]u32) callconv(.c) void {
     for (0..count) |i| {
         const d = @as(V, span.direction) + @as(V, span.step) * splat(@floatFromInt(i));
         const p = @as(V, span.eye) + d * splat(distances[i]);
-        const own = if (span.look.mapped != 0) blk: {
+        const facing = if (span.look.count != 0) @abs(dot(normalize(d), normalize(span.normal))) else 1;
+        const own: Point = if (span.look.mapped != 0) blk: {
             const u = span.uv[0];
             const v = span.uv[1];
-            break :blk colorAt(&span.look, .{
+            break :blk .{ .q = .{
                 p[0] * u[0] + p[1] * u[1] + p[2] * u[2] + u[3],
                 p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + v[3],
                 0,
-            }, .{ 0, 0, 1 });
-        } else colorAt(&span.look, p, span.normal);
-        const color = mix(own, span.average, span.fade);
+            }, .n = .{ 0, 0, 1 }, .facing = facing };
+        } else .{ .q = p, .n = span.normal, .facing = facing };
+        const color = mix(shader.tone(&span.look, own), span.average, span.fade);
         // La raíz aproxima la codificación sRGB, como en el resto de la vista.
         const bytes = @sqrt(@min(@max(color, splat(0)), splat(1))) * splat(span.level);
         const c: @Vector(3, u32) = @intFromFloat(bytes);

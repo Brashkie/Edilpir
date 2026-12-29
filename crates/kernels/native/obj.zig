@@ -4,6 +4,7 @@
 //! los índices que cuentan hacia atrás se guardan respecto a él, y se resuelven después.
 
 const std = @import("std");
+const Slice = @import("buffer.zig").Slice;
 const builtin = @import("builtin");
 const picture = @import("picture.zig");
 
@@ -23,20 +24,6 @@ extern fn edilpir_pool_run(pool: *anyopaque, count: usize, context: *const anyop
 fn run(count: usize, context: *const anyopaque, task: Task) void {
     if (!builtin.is_test and count > 1) return edilpir_pool_run(edilpir_pool_shared(), count, context, task);
     for (0..count) |i| task(context, i);
-}
-
-fn Slice(comptime T: type) type {
-    return extern struct {
-        ptr: [*]const T,
-        len: usize,
-
-        fn of(items: []const T) @This() {
-            return .{ .ptr = items.ptr, .len = items.len };
-        }
-        fn get(s: @This()) []const T {
-            return s.ptr[0..s.len];
-        }
-    };
 }
 
 // ------------------------------------------------------------------- números

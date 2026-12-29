@@ -31,7 +31,7 @@ fn local(j: *const Joint) Affine {
 }
 
 /// Transformación de cada hueso desde el reposo hasta su postura.
-export fn edilpir_bones_pose(joints: [*]const Joint, count: usize, out: [*]Affine) void {
+pub export fn edilpir_bones_pose(joints: [*]const Joint, count: usize, out: [*]Affine) void {
     for (joints[0..count], out[0..count]) |*j, *o| {
         o.* = local(j);
         if (j.parent != none) o.* = compose(&out[j.parent], o);

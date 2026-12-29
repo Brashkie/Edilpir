@@ -3,14 +3,9 @@
 //! El núcleo parte cada imagen en trabajos independientes; aquí se reparten entre
 //! los hilos que ofrece quien llama.
 
-use crate::Span;
+use crate::{Look, Span};
 use std::ffi::c_void;
 
-pub const PAINT_NONE: u32 = 0;
-pub const PAINT_PLAIN: u32 = 1;
-pub const PAINT_CHECKER: u32 = 2;
-pub const PAINT_NOISE: u32 = 3;
-pub const PAINT_IMAGE: u32 = 4;
 
 /// Imagen o una de sus reducciones: píxeles con bytes R, G, B y uno libre.
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +14,14 @@ pub struct Level {
     pub texels: *const u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Level {
+    /// De ancho, alto y píxeles, si no falta ninguno. Solo vale mientras vivan.
+    pub fn new((width, height, pixels): &(usize, usize, Vec<u32>)) -> Option<Level> {
+        let whole = !pixels.is_empty() && width.checked_mul(*height) == Some(pixels.len());
+        whole.then_some(Level { texels: pixels.as_ptr(), width: *width as u32, height: *height as u32 })
+    }
 }
 
 /// Objeto que se dibuja.
@@ -42,13 +45,12 @@ pub struct Shape {
     pub high: [f32; 3],
     /// Color sin dibujo.
     pub color: [f32; 3],
-    pub look_color: [f32; 3],
-    pub second: [f32; 3],
+    /// Aspecto con la imagen entera, si `painted`. Con `PATTERN_IMAGE` tiene que haber
+    /// algún nivel, y ninguno vacío.
+    pub look: Look,
     pub average: [f32; 3],
-    pub scale: f32,
-    pub paint: u32,
-    pub mapped: u32,
-    pub selected: u32,
+    pub painted: bool,
+    pub selected: bool,
 }
 
 // SAFETY: solo se siguen los punteros en `Raster::render`, que exige que sean

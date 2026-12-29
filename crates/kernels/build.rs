@@ -60,32 +60,29 @@ fn main() {
         let object = out.join("crc.o").display().to_string();
         run(&["cc", "-c", "native/crc.S", "-o", &object, "-target", &target]);
         archive.push(object);
+        let object = out.join("taps.o").display().to_string();
+        run(&["cc", "-c", "native/taps.S", "-o", &object, "-target", &target, "-mcpu=x86_64_v3"]);
+        archive.push(object);
     }
     for (level, cpu) in levels {
-        let object = out.join(format!("trace_{level}.o")).display().to_string();
-        let mut args = vec!["build-obj", "native/trace.zig", "-O", "ReleaseFast", "-fstrip"];
-        let (emit, mcpu) = (format!("-femit-bin={object}"), format!("-mcpu={cpu}"));
-        args.extend(["-target", &target, &mcpu, &emit]);
-        if os != "windows" {
-            args.push(pic);
+        let mcpu = format!("-mcpu={cpu}");
+        for (name, mode) in [("trace", "ReleaseFast"), ("raster", mode)] {
+            let object = out.join(format!("{name}_{level}.o")).display().to_string();
+            let emit = format!("-femit-bin={object}");
+            let source = format!("native/{name}.zig");
+            let mut args = vec!["build-obj", &source, "-O", mode, "-fstrip", "-target", &target, &mcpu, &emit];
+            if os != "windows" {
+                args.push(pic);
+            }
+            run(&args);
+            archive.push(object);
         }
-        run(&args);
-        archive.push(object);
-
-        let object = out.join(format!("raster_{level}.o")).display().to_string();
-        let emit = format!("-femit-bin={object}");
-        let mut args = vec!["build-obj", "native/raster.zig", "-O", mode, "-fstrip"];
-        args.extend(["-target", &target, &mcpu, &emit]);
-        if os != "windows" {
-            args.push(pic);
-        }
-        run(&args);
-        archive.push(object);
 
         let object = out.join(format!("image_{level}.o")).display().to_string();
         let suffix = format!("-DSUFFIX=_{level}");
+        let taps = if *level == "v3" { "-DVECTOR_TAPS" } else { "-UVECTOR_TAPS" };
         run(&[
-            "cc", "-c", "native/image.c", "-o", &object, "-target", &target, &mcpu, &suffix, "-O3",
+            "cc", "-c", "native/image.c", "-o", &object, "-target", &target, &mcpu, &suffix, taps, "-O3",
             "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-math-errno",
             "-fno-sanitize=undefined", "-fno-stack-protector",
         ]);

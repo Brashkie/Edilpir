@@ -15,8 +15,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("math.zig");
-const Look = @import("look.zig").Look;
-const patterns = @import("look.zig");
+const looks = @import("look.zig");
+const Look = looks.Look;
+const Span = looks.Span;
 const surface = @import("plane.zig");
 const Buffer = @import("buffer.zig").Buffer;
 
@@ -55,12 +56,6 @@ const outline_color: u32 = 0x00FF_A028;
 
 const Level = extern struct { texels: [*]const u32, width: u32, height: u32 };
 
-const paint_none = 0;
-const paint_plain = 1;
-const paint_checker = 2;
-const paint_noise = 3;
-const paint_image = 4;
-
 /// Objeto que se dibuja. Debe coincidir con `Shape` en `src/raster.rs`.
 const Shape = extern struct {
     positions: [*]const P,
@@ -79,32 +74,17 @@ const Shape = extern struct {
     low: P,
     high: P,
     color: P,
-    look_color: P,
-    second: P,
+    /// Aspecto con la imagen entera, si `painted`.
+    look: Look,
     average: P,
-    scale: f32,
-    paint: u32,
-    mapped: u32,
-    selected: u32,
+    painted: bool,
+    selected: bool,
 };
 
 /// Línea o punto sobre la imagen.
 const Mark = extern struct { from: P, to: P, color: u32, width: u8 };
 
 const PaintFn = *const fn (*const Span, [*]const f32, u32, [*]u32) callconv(.c) void;
-
-/// Tramo de píxeles de una superficie con dibujo; coincide con el de `trace.zig`.
-const Span = extern struct {
-    look: Look,
-    eye: P,
-    direction: P,
-    step: P,
-    normal: P,
-    uv: [2][4]f32,
-    average: P,
-    fade: f32,
-    level: f32,
-};
 
 const Frame = extern struct {
     shapes: [*]const Shape,
@@ -316,8 +296,8 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     var painted = false;
     var outlined = false;
     for (frame.shapes[0..frame.shape_count], 0..) |*s, i| {
-        painted = painted or s.paint != paint_none;
-        outlined = outlined or s.selected != 0;
+        painted = painted or s.painted;
+        outlined = outlined or s.selected;
         if (s.position_count == 0 or !r.view.maySee(s)) continue;
         try r.visible.push(.{ .index = @intCast(i), .first_vertex = vertices, .first_triangle = triangles });
         vertices += s.position_count;
@@ -720,10 +700,10 @@ fn fillShape(r: *Raster, chunk: *Chunk, s: *const Shape, v: Visible, first: usiz
         .color = color,
         .bright = color * splat(0.35) + @as(V, highlight) * splat(0.65),
         // Dos objetos seleccionados vecinos deben distinguirse.
-        .mark = if (s.selected != 0) (v.index % 255 + 1) * selected_unit else 0,
+        .mark = if (s.selected) (v.index % 255 + 1) * selected_unit else 0,
         .cull = f.cull != 0,
         .ids = f.ids != 0,
-        .paint = s.paint != paint_none,
+        .paint = s.painted,
         .width = @intCast(f.width),
         .height = @intCast(f.height),
     };
@@ -1189,7 +1169,7 @@ const Place = struct {
 
     fn init(s: *const Shape, rays: *const Rays) Place {
         var inverse: m.Affine = undefined;
-        if (s.paint == paint_none or !m.inverse(&s.transform, &inverse)) {
+        if (!s.painted or !m.inverse(&s.transform, &inverse)) {
             return .{ .usable = false, .eye = m.zero, .corner = m.zero, .across = m.zero, .down = m.zero };
         }
         return .{
@@ -1202,29 +1182,14 @@ const Place = struct {
     }
 };
 
+/// El aspecto con la imagen reducida `level` veces.
 fn lookOf(s: *const Shape, level: usize) Look {
-    var look: Look = .{
-        .texels = null,
-        .color = s.look_color,
-        .pattern = switch (s.paint) {
-            paint_checker => patterns.pattern_checker,
-            paint_noise => patterns.pattern_noise,
-            else => 0,
-        },
-        .second = s.second,
-        .scale = s.scale,
-        .width = 0,
-        .height = 0,
-        .mapped = s.mapped,
-    };
-    if (s.paint == paint_image and s.level_count > 0) {
+    var look = s.look;
+    if (look.pattern == looks.pattern_image) {
         const own = s.levels[@min(level, s.level_count - 1)];
-        if (own.width > 0 and own.height > 0) {
-            look.texels = own.texels;
-            look.width = own.width;
-            look.height = own.height;
-            look.pattern = patterns.pattern_image;
-        }
+        look.texels = own.texels;
+        look.width = own.width;
+        look.height = own.height;
     }
     return look;
 }
@@ -1241,7 +1206,7 @@ fn paintTriangle(r: *const Raster, tile: *Tile, t: *const Triangle, painted: *co
     const z_left = t.z + t.dz_dx * real(box.x0 - t.min_x);
     const normal: V = painted.normal;
     var uv = std.mem.zeroes([2][4]f32); // sin área apenas se ve
-    const mapped = s.mapped != 0;
+    const mapped = s.look.mapped != 0;
     if (mapped) if (s.uvs) |uvs| {
         var corners: [3]P = undefined;
         for (&corners, s.triangles[painted.source]) |*c, v| c.* = s.positions[v];
@@ -1290,15 +1255,17 @@ fn paintTriangle(r: *const Raster, tile: *Tile, t: *const Triangle, painted: *co
                 break :blk @sqrt(u * u + v * v);
             } else m.length(moved);
         }
-        footprint *= distances[middle] * 0.5 * @abs(s.scale);
+        const nodes = s.look.count != 0;
+        footprint *= distances[middle] * 0.5 * (if (nodes) 1 else @abs(s.look.scale));
         var level: usize = 0;
         var fade: f32 = 0;
-        if (s.paint == paint_image) {
-            const size: f32 = if (s.level_count > 0) @floatFromInt(@max(s.levels[0].width, s.levels[0].height)) else 1;
+        if (s.look.pattern == looks.pattern_image) {
+            const size = @as(f32, @floatFromInt(@max(s.look.width, s.look.height))) * (if (nodes) @abs(s.look.scale) else 1);
             // Se redondea; de infinito o NaN sale un nivel válido.
             level = @intCast(whole(@log2(footprint * size) + 0.5, 0, 64));
-        } else if (s.paint != paint_plain) {
-            fade = (footprint - 0.4) / 0.8;
+        }
+        if (nodes or s.look.pattern != 0 and s.look.pattern != looks.pattern_image) {
+            fade = ((if (nodes) footprint * s.look.fine else footprint) - 0.4) / 0.8;
             fade = if (std.math.isNan(fade)) 1 else @min(@max(fade, 0), 1);
         }
         const own: Span = .{

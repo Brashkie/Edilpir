@@ -20,7 +20,7 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 
 ![The window, with an object selected and the arrows that move it](imagenes/editor.png)
 
-- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt or skeleton. On the right: undo, redo, animation, denoise and live render.
+- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt or skeleton. On the right: undo, redo, four views, material nodes, animation, denoise and live render.
 - **Left**: the tools for the current mode. Hover over one to see what it does and its key.
 - **Viewport**: the arrows, rings or cubes of the selection. Drag them to move, rotate or scale along one axis, or drag the center (or the outer ring) to do it freely. Drag the axis ball in the corner to orbit the view; click one of its tips to look straight down that axis.
 - **Right**: the objects in the scene and the properties of the selected one, in collapsible sections. The eye hides an object, in the render too. Double-click to rename. Drag the edges of the panel and of the list to resize them.
@@ -64,6 +64,7 @@ You can drag files onto the window: `.edil` projects; `.glb`, `.gltf` or `.obj` 
 | Space | Play or stop the animation |
 | Left and right arrows | Previous or next frame |
 | V | Live render |
+| N | Material nodes |
 | F12 | Export the view as PNG |
 | Ctrl + Z / Ctrl + Y | Undo / redo |
 | Ctrl + N, O, S | New, open, save (with Shift, save as) |
@@ -87,6 +88,22 @@ Select two or more solid objects; the last one you select is the one that stays.
 - **Dejar lo común** (intersect) keeps only what all of them share.
 
 The result keeps the name and material of the last object, and it is a normal mesh you can edit. Modifiers are applied first.
+
+#### Without applying the result
+
+![A block with a ball and a tube cutting it, drawn as outlines](imagenes/cortes.png)
+
+The same menu has **Unir**, **Restar** and **Lo común sin aplicar** (join, subtract and intersect without applying). Shift + - subtracts this way.
+
+The first objects become pieces of the last one. You see each piece as an outline, and the result follows as you move, edit or animate it. Click the outline to select a piece.
+
+- An object can have many pieces, and a piece can have its own.
+- Deleting a piece removes its effect. Deleting the object turns its pieces back into normal objects.
+- Duplicating a piece makes another hole. Duplicating it together with its object makes an independent copy of both.
+- On the modifiers page, **Sólidos** changes how a piece acts or releases it (**Soltar**). With the main object selected, **Aplicar los sólidos** makes the result permanent and removes the pieces.
+- While you edit, sculpt or pose an object, you see it whole, without the cuts.
+
+Exported models have the result already applied.
 
 ### Several objects
 
@@ -124,7 +141,7 @@ Dragging on the object sculpts it; dragging outside it orbits the view, as does 
 
 | Control | Action |
 |---|---|
-| 1 to 5 | Inflate, smooth, grab, flatten, pinch |
+| 1 to 7 | Inflate, smooth, grab, flatten, pinch, layers, crease |
 | D | Turn dynamic detail on or off |
 | Ctrl | Invert: push in or spread apart |
 | Shift | Smooth, whatever the brush |
@@ -220,6 +237,34 @@ Maps are placed the same way as the pattern and are only visible in the render.
 
 Any object with emission is a lamp. The smaller it is, the more emission it needs to give the same light.
 
+### Material nodes
+
+![Six materials made with nodes: wood, marble, rust, brick, stone and leather](imagenes/nodos.png)
+
+Nodes build a material out of patterns and operations instead of images. Select an object and press N to open them at the bottom of the window.
+
+The quickest start is a button under **Materiales hechos** (ready-made materials): wood, marble, rust, brick, stone or leather. It replaces the nodes of the object, and you can change any value afterwards.
+
+- **Add** a node with the buttons on the left. The first one is connected to the color.
+- **Connect** by dragging from the dot on the right of a node to a row of another. Any output fits any input; loops are refused.
+- **Disconnect** by dragging the cable away from the input.
+- **Move** a node by its header, and the view by the background or the wheel (with Shift, sideways).
+- Drag a value to change it, or click it to type.
+
+| Node | What it gives |
+|---|---|
+| **Dibujo** | The color, pattern or image set in the Material page |
+| **Color** | A fixed color |
+| **Colocar** | Moves, rotates or scales the pattern connected to it |
+| **Ruido**, **Celdas**, **Ondas** | Noise, cells and waves |
+| **Cuadros**, **Ladrillos** | Checker and bricks |
+| **Degradado** | Turns a value into a blend of two colors |
+| **Mezclar** | Mixes, multiplies, adds, subtracts or screens two colors |
+| **Cuenta** | Arithmetic with two values |
+| **Bordes** | Brighter where the surface turns away from you |
+
+**Resultado** (result) is the material. A connected row replaces the slider in the Material page, except **Emisión**, which multiplies it; the others keep using the panel. **Relieve** raises the surface where the value is higher, by up to **Altura** (height).
+
 ## UV coordinates
 
 In edit mode, the first page of the panel is **UV**. It shows the image with the selected faces on top, or all of them if none is selected.
@@ -251,8 +296,9 @@ The **Modificadores** (modifiers) page changes the result without touching the m
 - **Espejo** (mirror) across X, Y or Z: keeps the positive half (or the negative one, if there is no other) and joins it to its reflection.
 - **Redondear esquinas** (round corners): rounds the sharp edges, by width and number of steps.
 - **Suavizado** (smoothing), up to 3 levels.
+- **Relieve** (bumps): raises noise along the surface, by height and width, for terrain and rocks. The mesh needs enough vertices; add smoothing if it is coarse.
 - **Grosor** (thickness): turns a surface into a wall, inwards or outwards.
-- **Torcer y afinar** (twist and taper) along the axis you choose. The mesh needs enough divisions along it.
+- **Torcer, afinar y doblar** (twist, taper and bend) along the axis you choose. **Doblar** is the angle of the arc, and **Hacia** the direction it leans. The mesh needs enough divisions along the axis.
 - **Repetición** (array), up to 50 copies, spaced by the distance you set.
 - **Corona** (ring): copies around the vertical axis, at the radius you set.
 
@@ -283,7 +329,8 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - Physics uses every thread. On an i5-10400, a cloth with 10,000 vertices takes 12 to 14 ms per frame, and 200 colliding boxes take 12 to 19 ms.
 - Cloth collides at its vertices: a spike finer than the mesh can poke through between them. Very fast collisions between cloths can pass through.
 - Orthographic is a property of the view: it isn't saved in the file or animated with the camera.
-- Joining and subtracting need closed objects without bones or animation. All of the result gets a single material.
+- Joining and subtracting need closed objects. The commands that apply the result at once also need them without bones or animation. All of the result gets a single material.
+- Unapplied solids are recalculated on every change: about 11 ms for an object of 40,000 triangles and 55 ms for one of 250,000. Physics ignores them: an object collides as if it had no cuts.
 - The scale of an animated object can't be applied to its mesh.
 - The simulation itself isn't saved in the file, only its settings; it is computed again when you open it. Models are exported as they are at the start, except for anything converted to keys or to a mesh.
 - Computed frames can take up to 1 GB. If they don't fit, the simulation stops and says so.
@@ -292,8 +339,8 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - Box selection doesn't select what is covered.
 - With active modifiers, faces selected in edit mode are only marked by their edges.
 - The result of the modifiers can't exceed 4 million triangles.
-- Rough glass loses some light, because bounces between its microfacets aren't simulated.
 - Cameras, lights, morph targets and compressed meshes are not read from glTF. Emission and ambient occlusion images are ignored. Files that require an unknown extension are rejected with a message.
+- A material can have up to 48 nodes, and their values can't be animated. The working view shows only their color; roughness, metal, glass and relief appear in the render. Other formats don't have these nodes: `.glb` and `.obj` get the average color and values.
 - When an image is placed by axes on a curved surface, the seam between projections becomes jagged if it is converted to UV or exported.
 - Images must be non-interlaced PNG, or 8-bit grayscale or RGB JPEG (not CMYK), of up to 16 million pixels. Transparency and the orientation recorded by some cameras are ignored.
 - Glass doesn't focus light (no caustics): its shadow is straight and tinted.

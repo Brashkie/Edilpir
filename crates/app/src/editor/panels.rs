@@ -5,9 +5,10 @@
 //! aplica al documento.
 
 use super::skeleton::{Joint, Task};
-use super::{Axis, Editor, MAX_PASSES, Modal, Request, Slot, sculpt, skeleton, uv};
+use super::{Axis, Editor, MAX_PASSES, Modal, Request, Slot, skeleton, uv};
 use crate::orbit::native;
 use edilpir_geometry::{Mesh, Modifiers, Solid, Unwrap, cone, cube, cylinder, plane, sphere, torus};
+use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{MotionKind, Tool};
 use edilpir_math::Vec3;
 use edilpir_scene::{
@@ -86,6 +87,11 @@ enum Order {
     ApplyScale,
     Split,
     Solid,
+    Link,
+    Relink,
+    Unlink,
+    ApplyLinks,
+    Nodes,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -97,13 +103,13 @@ struct Act {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Text {
+pub(super) struct Text {
     bytes: *const u8,
     len: usize,
 }
 
 impl Text {
-    const NONE: Text = Text { bytes: null(), len: 0 };
+    pub const NONE: Text = Text { bytes: null(), len: 0 };
 }
 
 impl From<&str> for Text {
@@ -126,6 +132,7 @@ struct Given {
     live: bool,
     denoise: bool,
     timeline: bool,
+    nodes: bool,
     boxing: bool,
     flat: bool,
     split: bool,
@@ -327,6 +334,8 @@ struct Known {
     vertices: usize,
     triangles: usize,
     shown: usize,
+    /// Piezas que lo cortan sin aplicar.
+    cutters: usize,
     maps: [Text; 3],
     pinned: usize,
     /// Sin empezar, calculada, calculándose o con un fallo.
@@ -383,6 +392,7 @@ struct Status {
     started: bool,
     over_map: bool,
     over_strip: bool,
+    over_nodes: bool,
     curves: bool,
     /// De qué se informa a la derecha: una de las constantes de `state`.
     what: u32,
@@ -413,7 +423,7 @@ unsafe extern "C" {
         r: *const Rect,
         given: *const Given,
         shell: *mut Shell,
-        brush: *mut sculpt::Settings,
+        brush: *mut Brush,
         joints: *mut skeleton::Settings,
         act: *mut Act,
     );
@@ -424,7 +434,7 @@ unsafe extern "C" {
         known: *const Known,
         shell: *mut Shell,
         state: *mut Side,
-        brush: *mut sculpt::Settings,
+        brush: *mut Brush,
         joints: *mut skeleton::Settings,
         edit: *mut Edit,
     );
@@ -450,6 +460,7 @@ impl Editor {
             live: self.is_live,
             denoise: self.live.denoise,
             timeline: self.strip.open,
+            nodes: self.graph.open,
             boxing: self.box_armed,
             flat: self.main_orbit().is_flat(),
             split: self.panes.is_split(),
@@ -572,6 +583,7 @@ impl Editor {
             vertices: 0,
             triangles: 0,
             shown: 0,
+            cutters: 0,
             maps: [Text::NONE; 3],
             pinned: 0,
             simulation: 0,
@@ -593,6 +605,7 @@ impl Editor {
             let base = o.base();
             (known.vertices, known.triangles) = (base.positions().len(), base.triangles().len());
             known.shown = o.mesh.triangles().len();
+            known.cutters = self.document.scene.cutters(o.id).len();
             known.maps = o.maps.all().map(|m| m.as_ref().map_or(Text::NONE, |t| t.name.as_str().into()));
             if self.side.tab == Tab::Physics {
                 known.pinned = o.pinned().len();
@@ -798,7 +811,9 @@ impl Editor {
             Order::Timeline => {
                 self.strip.open = !self.strip.open;
                 self.strip.stop();
+                self.graph.open = false;
             }
+            Order::Nodes => self.toggle_nodes(),
             Order::Box => self.box_armed = !self.box_armed,
             Order::Key => {
                 self.edit_key(edilpir_ui::key(act.value));
@@ -847,12 +862,16 @@ impl Editor {
             Order::Look => self.look_from(STANDPOINTS[act.value as usize]),
             Order::Flat => self.main_orbit_mut().toggle_flat(),
             Order::Split => self.toggle_split(),
-            Order::Solid => self.combine([Solid::Join, Solid::Subtract, Solid::Intersect][act.value as usize]),
+            Order::Solid => self.combine(SOLIDS[act.value as usize]),
+            Order::Link => self.link(SOLIDS[act.value as usize]),
+            Order::Relink => self.relink(Some(SOLIDS[act.value as usize])),
+            Order::Unlink => self.relink(None),
+            Order::ApplyLinks => self.apply_links(),
             Order::ApplyScale => self.apply_scale(),
             Order::Focus => self.focus(),
             Order::Play => self.toggle_playback(),
             Order::InsertKey => self.insert_key(),
-            Order::Brush => self.brush.kind = sculpt::KINDS[act.value as usize],
+            Order::Brush => self.brush.kind = act.value,
             Order::Paint => {
                 self.joints.mode = [WeightMode::Add, WeightMode::Remove, WeightMode::Even][act.value as usize];
             }
@@ -880,6 +899,7 @@ impl Editor {
             started: self.skeleton.as_ref().is_some_and(|s| s.is_started()),
             over_map: self.side.map.rect.contains(mouse),
             over_strip: self.strip.contains(mouse),
+            over_nodes: self.graph.contains(mouse),
             curves: self.strip.panel.graph.open,
             what,
             counts,
@@ -933,6 +953,9 @@ pub(super) type Standpoint = (f32, f32);
 /// De frente, detrás, derecha, izquierda, arriba y abajo.
 pub(super) const STANDPOINTS: [Standpoint; 6] =
     [(0.0, 0.0), (PI, 0.0), (FRAC_PI_2, 0.0), (-FRAC_PI_2, 0.0), (0.0, FRAC_PI_2), (0.0, -FRAC_PI_2)];
+
+/// En el orden de los menús.
+const SOLIDS: [Solid; 3] = [Solid::Join, Solid::Subtract, Solid::Intersect];
 
 /// En el orden de los botones.
 const UNWRAPS: [Unwrap; 4] = [Unwrap::Box, Unwrap::Pieces, Unwrap::Cylinder, Unwrap::Sphere];

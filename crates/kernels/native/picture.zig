@@ -298,14 +298,6 @@ fn dynamic(bits: *Bits, literals: *Huffman, distances: *Huffman, report: *Report
 
 const signature = "\x89PNG\r\n\x1a\n";
 
-fn paeth(a: u8, b: u8, c: u8) u8 {
-    const p = @as(i32, a) + b - c;
-    const da = @abs(p - a);
-    const db = @abs(p - b);
-    const dc = @abs(p - c);
-    return if (da <= db and da <= dc) a else if (db <= dc) b else c;
-}
-
 fn readPng(a: Allocator, data: []const u8, report: *Report) Failure!Image {
     const cut = "PNG incompleto";
     if (!std.mem.startsWith(u8, data, signature)) return report.say("no es una imagen PNG ni JPEG");
@@ -381,7 +373,7 @@ fn readPng(a: Allocator, data: []const u8, report: *Report) Failure!Image {
                 o.* +%= @intCast((left + up) / 2);
             },
             4 => for (line, above, 0..) |*o, up, i| {
-                o.* +%= if (i >= step) paeth(line[i - step], up, above[i - step]) else up;
+                o.* +%= if (i >= step) compress.paeth(line[i - step], up, above[i - step]) else up;
             },
             else => return report.say("filtro de PNG no válido"),
         }

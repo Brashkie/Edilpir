@@ -75,7 +75,7 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
         }
         Request::ExportModel => {
             if let Some(path) = window.save_file(MODEL) {
-                editor.message = match edilpir_exchange::export(&editor.document.scene, &path) {
+                editor.message = match editor.document.scene.flattened().and_then(|s| edilpir_exchange::export(&s, &path)) {
                     Ok(()) => format!("Modelo guardado: {}", path.display()),
                     Err(error) => error,
                 };

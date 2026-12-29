@@ -35,6 +35,7 @@ type
     function Whole: LongWord;
     function Many(Size: Int64): PByte;
     procedure Numbers(Count: Int64);
+    procedure Within(Count: Int64; Limit: Single);
     function Text: AnsiString;
   end;
 
@@ -71,6 +72,7 @@ type
     procedure ReadBones(var R: TReader);
     procedure ReadWeights(var R: TReader);
     procedure ReadPhysics(var R: TReader);
+    procedure ReadNodes(var R: TReader);
     procedure Block(const Tag: AnsiString; var R: TReader);
     procedure CheckMesh(Index: Integer);
     procedure Check(Data: PByte; Size: Int64);
@@ -136,6 +138,25 @@ end;
 procedure TReader.Numbers(Count: Int64);
 begin
   Finite(Many(Count), Count);
+end;
+
+{ Números que no pasan de un límite, con cualquier signo. }
+procedure TReader.Within(Count: Int64; Limit: Single);
+var
+  I: Int64;
+  P: PByte;
+  Bits: LongWord;
+  Value: Single absolute Bits;
+begin
+  P := Many(Count);
+  Finite(P, Count);
+  I := 0;
+  while I < Count do
+  begin
+    Bits := WordAt(P, I);
+    if Abs(Value) > Limit then Bad('número demasiado grande');
+    Inc(I);
+  end;
 end;
 
 function TReader.Text: AnsiString;
@@ -421,6 +442,35 @@ begin
   end;
 end;
 
+{ Cada nodo usa solo los anteriores, y el último, y solo él, es el resultado. }
+procedure TChecker.ReadNodes(var R: TReader);
+const
+  Kinds = 13;
+  Rows: array[0..Kinds - 1] of Integer = (6, 1, 1, 4, 4, 3, 3, 4, 6, 5, 3, 2, 1);
+  Modes: array[0..Kinds - 1] of Integer = (1, 1, 1, 1, 1, 3, 2, 1, 1, 3, 5, 7, 1);
+var
+  I, J, K: Integer;
+  Count, Op, From: LongWord;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Count := R.Whole;
+    if Count > 48 then Bad('nodos de material no válidos');
+    for J := 1 to Count do
+    begin
+      Op := R.Whole;
+      if (Op >= Kinds) or ((Op = 0) <> (J = Count)) then Bad('nodos de material no válidos');
+      if R.Whole >= Modes[Op] then Bad('nodos de material no válidos');
+      for K := 1 to 6 do
+      begin
+        From := R.Whole;
+        if (From <> None) and ((From >= J - 1) or (K > Rows[Op])) then Bad('nodos de material no válidos');
+      end;
+      R.Within(14, 1e9);
+    end;
+  end;
+end;
+
 procedure TChecker.Block(const Tag: AnsiString; var R: TReader);
 var
   I, K: Integer;
@@ -474,6 +524,13 @@ begin
         if (NumberAt(P, 0) > 0) or (NumberAt(P, 2) <> 0) or (NumberAt(P, 4) <> 0) or (NumberAt(P, 5) <> 0)
           or (WordAt(P, 6) > 1) then Objects[I].Modified := True;
       end;
+    'MOD3':
+      for I := 0 to High(Objects) do
+      begin
+        P := R.Many(4);
+        Finite(P, 4);
+        if (NumberAt(P, 0) <> 0) or (NumberAt(P, 2) <> 0) then Objects[I].Modified := True;
+      end;
     'MAPA': for I := 0 to High(Objects) do if R.Whole > 1 then Note('marca de UV desconocida');
     'MAPS':
       for I := 0 to High(Objects) do
@@ -488,6 +545,13 @@ begin
     'MUND': R.Numbers(4);
     'AIRE': R.Numbers(1);
     'FISI': ReadPhysics(R);
+    'SOLI':
+      for I := 0 to High(Objects) do
+      begin
+        R.Whole;
+        if R.Whole > 2 then Bad('sólido desconocido');
+      end;
+    'NODO': ReadNodes(R);
     'FIN ': ;
   else
     Note('bloque desconocido «' + Trim(Tag) + '»');

@@ -1,18 +1,34 @@
 //! Modo esqueleto: crear los huesos de un objeto y darle posturas.
 
 use super::{Editor, MAX_SUBDIVIDED, weights};
-use crate::project;
-use edilpir_math::{Affine, Vec3, vec3};
+use crate::orbit::native;
+use edilpir_kernels::skeleton::{self as kernel, NONE};
+use edilpir_kernels::view::Camera;
+use edilpir_math::{Vec3, vec3};
 use edilpir_platform::Key;
-use edilpir_raster::Camera;
 use edilpir_scene::{Bone, MAX_BONES, Object, ObjectId, Shared, WeightMode, through};
 use edilpir_ui::{Rect, Ui};
+use std::ffi::c_void;
 
-/// Distancia a la que se acierta una articulación, en píxeles.
-const NEAR: f32 = 12.0;
-const LINE: u32 = 0xE4E8F0;
-const EDGE: u32 = 0x101114;
-const CHOSEN: u32 = 0xFFB02E;
+/// Los huesos tal como los ve el núcleo (`rig.zig`).
+#[repr(C)]
+struct Rig {
+    camera: Camera,
+    area: Rect,
+    to_world: [[f32; 3]; 4],
+    joints: *const kernel::Joint,
+    count: usize,
+    posing: bool,
+    chosen: u32,
+    start: [f32; 3],
+    started: bool,
+}
+
+unsafe extern "C" {
+    fn edilpir_rig_pick(rig: *const Rig, mouse: *const [i32; 2], out: *mut [f32; 3]) -> u32;
+    fn edilpir_rig_draw(ui: *mut c_void, rig: *const Rig);
+}
+
 /// Dos puntos más cerca que esto, en partes del tamaño de la malla, son el mismo.
 const SAME: f32 = 1e-4;
 /// Lo que queda tan cerca del plano de simetría se pone en él.
@@ -105,7 +121,7 @@ impl Skeleton {
     }
 }
 
-fn mirrored(p: Vec3) -> Vec3 {
+pub(super) fn mirrored(p: Vec3) -> Vec3 {
     vec3(-p.x, p.y, p.z)
 }
 
@@ -324,28 +340,38 @@ impl Editor {
         self.message = "Postura de reposo".into();
     }
 
-    /// Las articulaciones y dónde se ven, en el mundo.
-    fn joints(&self) -> Vec<(Joint, Vec3)> {
-        let Some((skeleton, object)) = self.rigged() else { return Vec::new() };
-        let to_world = object.transform.matrix();
-        let bones = object.bones();
-        let pose = if skeleton.posing() { object.bone_matrices() } else { Vec::new() };
-        let place = |j: Joint| {
-            let p = j.place(bones);
-            to_world.point(pose.get(j.bone()).map_or(p, |m| m.point(p)))
-        };
-        // Los demás principios coinciden con el final de su padre.
-        let heads = (0..bones.len()).filter(|&b| bones[b].parent().is_none()).map(Joint::Head);
-        (0..bones.len()).map(Joint::Tail).chain(heads).map(|j| (j, place(j))).collect()
+    /// Los huesos del modo, para que el núcleo los dibuje o los busque.
+    fn with_rig<T>(&self, then: impl FnOnce(&Rig) -> T) -> Option<T> {
+        let (skeleton, object) = self.rigged()?;
+        let joints = object.joints();
+        let m = object.transform.matrix();
+        let chosen = skeleton.chosen.map_or(NONE, |j| match j {
+            Joint::Tail(b) => b as u32,
+            Joint::Head(b) => (joints.len() + b) as u32,
+        });
+        Some(then(&Rig {
+            camera: native(&self.orbit.camera()),
+            area: self.area,
+            to_world: [m.x, m.y, m.z, m.t].map(Vec3::to_array),
+            joints: joints.as_ptr(),
+            count: joints.len(),
+            posing: skeleton.posing(),
+            chosen,
+            start: skeleton.start.unwrap_or(Vec3::ZERO).to_array(),
+            started: skeleton.start.is_some(),
+        }))
     }
 
-    pub(super) fn joint_at(&self, (x, y): (i32, i32)) -> Option<(Joint, Vec3)> {
-        let (w, h) = (self.area.w as f32, self.area.h as f32);
-        let (x, y) = ((x - self.area.x) as f32, (y - self.area.y) as f32);
-        let camera = self.orbit.camera();
-        let away = |p: Vec3| project(&camera, p, w, h).map_or(f32::MAX, |(a, b)| (a - x).hypot(b - y));
-        let all = self.joints().into_iter().map(|(j, p)| (away(p), j, p)).filter(|a| a.0 <= NEAR);
-        all.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, j, p)| (j, p))
+    /// Articulación bajo el ratón, y dónde está en el mundo.
+    pub(super) fn joint_at(&self, at: (i32, i32)) -> Option<(Joint, Vec3)> {
+        self.with_rig(|rig| {
+            let mut place = [0.0; 3];
+            // SAFETY: `joints` y `count` son los de una lista viva; lo demás, valores propios.
+            let found = unsafe { edilpir_rig_pick(rig, &[at.0, at.1], &mut place) };
+            let i = (found != NONE).then_some(found as usize)?;
+            let joint = if i < rig.count { Joint::Tail(i) } else { Joint::Head(i - rig.count) };
+            Some((joint, Vec3::from_array(place)))
+        })?
     }
 
     /// Elige la articulación bajo el ratón y empieza a moverla.
@@ -459,70 +485,18 @@ impl Editor {
 
     /// Punto de la malla en reposo bajo el ratón, a mitad de camino entre donde
     /// entra la vista y donde sale.
-    fn middle(&self, (x, y): (i32, i32), object: &Object) -> Option<Vec3> {
-        let camera = self.orbit.camera();
-        let (w, h) = (self.area.w as f32, self.area.h as f32);
-        let unit = 2.0 * camera.tan_half_fov / h;
-        let (x, y) = ((x - self.area.x) as f32 - w * 0.5, (y - self.area.y) as f32 - h * 0.5);
-        let ray = camera.forward + camera.right * (x * unit) - camera.up * (y * unit);
-        let to_local: Affine = object.transform.matrix().inverse()?;
-        let (origin, direction) = (to_local.point(camera.eye), to_local.vector(ray));
-        let (near, far) = through(object.base(), origin, direction)?;
-        Some(origin + direction * ((near + far) * 0.5)).filter(|p| p.is_finite())
+    fn middle(&self, at: (i32, i32), object: &Object) -> Option<Vec3> {
+        let (origin, way) = self.pen(object)?.ray(self.in_area(at));
+        let (origin, way) = (Vec3::from_array(origin), Vec3::from_array(way));
+        let (near, far) = through(object.base(), origin, way)?;
+        Some(origin + way * ((near + far) * 0.5)).filter(|p| p.is_finite())
     }
 
     // -------------------------------------------------------------- dibujo
 
-    pub(super) fn draw_skeleton(&self, ui: &mut Ui, camera: &Camera) {
-        let Some((skeleton, object)) = self.rigged() else { return };
-        let area = self.area;
-        let screen = |p: Vec3| {
-            let (x, y) = project(camera, p, area.w as f32, area.h as f32)?;
-            Some((x + area.x as f32, y + area.y as f32))
-        };
-        let joints = self.joints();
-        let to_world = object.transform.matrix();
-        let pose = if skeleton.posing() { object.bone_matrices() } else { Vec::new() };
-        for (i, bone) in object.bones().iter().enumerate() {
-            let at = |p: Vec3| screen(to_world.point(pose.get(i).map_or(p, |m| m.point(p))));
-            let (Some(a), Some(b)) = (at(bone.head), at(bone.tail)) else { continue };
-            let color = if skeleton.chosen == Some(Joint::Tail(i)) { CHOSEN } else { LINE };
-            // Más ancho cerca del principio, para que se vea hacia dónde va.
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let length = dx.hypot(dy).max(1.0);
-            let wide = (length * 0.1).min(9.0) / length;
-            let (mx, my) = (a.0 + dx * 0.15, a.1 + dy * 0.15);
-            for side in [-wide, wide] {
-                let m = (mx - dy * side, my + dx * side);
-                // Con borde oscuro, para que se vea también sobre una malla clara.
-                for (shift, color) in [(-1.0, EDGE), (2.0, EDGE), (0.0, color), (1.0, color)] {
-                    let near = |(x, y): (f32, f32)| if dx.abs() > dy.abs() { (x, y + shift) } else { (x + shift, y) };
-                    ui.canvas.line_in(area, near(a), near(m), color);
-                    ui.canvas.line_in(area, near(m), near(b), color);
-                }
-            }
-        }
-        let mut dot = |p: Vec3, color: u32, size: i32| {
-            let Some((x, y)) = screen(p) else { return };
-            let (x, y) = (x.round() as i32, y.round() as i32);
-            for d in -size..=size {
-                let half = ((size * size - d * d) as f32).sqrt().round() as i32;
-                let from = (x - half).max(area.x);
-                let to = (x + half + 1).min(area.x + area.w);
-                if y + d >= area.y && y + d < area.y + area.h && to > from {
-                    ui.canvas.fill(Rect::new(from, y + d, to - from, 1), color);
-                }
-            }
-        };
-        for (joint, p) in joints {
-            let chosen = skeleton.chosen == Some(joint);
-            dot(p, EDGE, 6);
-            dot(p, if chosen { CHOSEN } else { LINE }, 4);
-        }
-        if let Some(start) = skeleton.start {
-            dot(to_world.point(start), EDGE, 6);
-            dot(to_world.point(start), CHOSEN, 4);
-        }
+    pub(super) fn draw_skeleton(&self, ui: &mut Ui) {
+        // SAFETY: como en `joint_at`.
+        self.with_rig(|rig| ui.native(|ui| unsafe { edilpir_rig_draw(ui, rig) }));
     }
 
     pub(super) fn new_chain(&mut self) {

@@ -256,6 +256,10 @@ pub struct Object<'a> {
     pub taper: f32,
     pub ring: u32,
     pub radius: f32,
+    pub bend: f32,
+    pub lean: f32,
+    pub bumps: f32,
+    pub grain: f32,
     pub mapped: u32,
     /// Relieve, rugosidad y metal.
     pub maps: [u32; 3],
@@ -263,6 +267,10 @@ pub struct Object<'a> {
     pub physics: crate::physics::Body,
     /// Por dónde está sujeta una tela.
     pub pins: List<'a, [f32; 3]>,
+    /// A qué objeto corta, o `u32::MAX`, y cómo: unir, restar o lo común.
+    pub link: [u32; 2],
+    /// Los del material.
+    pub nodes: List<'a, crate::shader::Node>,
 }
 
 /// Todo lo que se guarda, en listas planas. Al leer ya están comprobados los

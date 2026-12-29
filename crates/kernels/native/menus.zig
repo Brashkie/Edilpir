@@ -111,25 +111,34 @@ pub const transforms = [_]Command{
     .{ .name = "Rotar", .icon = .rotate, .order = .tool, .value = 1, .keys = "R" },
     .{ .name = "Escalar", .icon = .scale, .order = .tool, .value = 2, .keys = "S" },
 };
-const box: Command = .{ .name = "Recuadro", .icon = .box, .order = .box, .keys = "C" };
+pub const box: Command = .{ .name = "Recuadro", .icon = .box, .order = .box, .keys = "C" };
+
+pub const on_whole = [_]Command{
+    .{ .name = "Duplicar", .icon = .copy, .order = .duplicate, .keys = "Mayús D" },
+    .{ .name = "Subdividir", .icon = .grid, .order = .subdivide },
+    .{ .name = "Borrar", .icon = .trash, .order = .delete, .keys = "X" },
+};
 
 const on_objects = transforms ++ [_]Command{
     line,
-    .{ .name = "Duplicar", .icon = .copy, .order = .duplicate, .keys = "Mayús D" },
-    .{ .name = "Subdividir", .icon = .grid, .order = .subdivide },
+    on_whole[0],
+    on_whole[1],
     .{ .name = "Aplicar escala", .icon = .scale, .order = .apply_scale, .keys = "Ctrl A" },
     .{ .name = "Poner clave", .icon = .key, .order = .insert_key, .keys = "I" },
     line,
     .{ .name = "Unir sólidos", .icon = .join, .order = .solid, .value = 0, .keys = "Ctrl +" },
     .{ .name = "Restar sólidos", .icon = .subtract, .order = .solid, .value = 1, .keys = "Ctrl -" },
     .{ .name = "Dejar lo común", .icon = .common, .order = .solid, .value = 2 },
+    .{ .name = "Unir sin aplicar", .icon = .join, .order = .link, .value = 0 },
+    .{ .name = "Restar sin aplicar", .icon = .subtract, .order = .link, .value = 1, .keys = "Mayús -" },
+    .{ .name = "Lo común sin aplicar", .icon = .common, .order = .link, .value = 2 },
     line,
     .{ .name = "Todo o nada", .icon = .all, .order = .select_all, .keys = "A" },
     box,
     .{ .name = "Ocultar", .icon = .eye_off, .order = .hide, .keys = "Mayús H" },
     .{ .name = "Mostrar todo", .icon = .eye, .order = .show_all, .keys = "Ctrl H" },
     line,
-    .{ .name = "Borrar", .icon = .trash, .order = .delete, .keys = "X" },
+    on_whole[2],
 };
 
 pub const modeling = [_]Command{
@@ -161,6 +170,8 @@ pub const brushes = [_]Command{
     .{ .name = "Arrastrar", .icon = .grab, .order = .brush, .value = 2, .keys = "3" },
     .{ .name = "Aplanar", .icon = .flatten, .order = .brush, .value = 3, .keys = "4" },
     .{ .name = "Pellizcar", .icon = .pinch, .order = .brush, .value = 4, .keys = "5" },
+    .{ .name = "Capas", .icon = .layer, .order = .brush, .value = 5, .keys = "6" },
+    .{ .name = "Surco", .icon = .crease, .order = .brush, .value = 6, .keys = "7" },
 };
 pub const details = [_]Command{
     .{ .name = "Más detalle", .icon = .grid, .order = .subdivide },
@@ -200,6 +211,7 @@ pub const modes = [_]Command{
 pub const live: Command = .{ .name = "Render en vivo", .icon = .light, .order = .live, .keys = "V" };
 pub const denoise: Command = .{ .name = "Quitar ruido", .icon = .clean, .order = .denoise };
 pub const timeline: Command = .{ .name = "Animación", .icon = .film, .order = .timeline };
+pub const nodes: Command = .{ .name = "Nodos del material", .icon = .nodes, .order = .nodes, .keys = "N" };
 pub const split: Command = .{ .name = "Cuatro vistas", .icon = .panes, .order = .split, .keys = "Q" };
 
 pub const sides = [_]Command{
@@ -214,6 +226,7 @@ const seeing = [_]Command{
     live,
     denoise,
     timeline,
+    nodes,
     .{ .name = "Reproducir o parar", .icon = .play, .order = .play, .keys = "Espacio" },
     line,
     .{ .name = "Encuadrar", .icon = .frame, .order = .focus, .keys = "F" },
@@ -264,6 +277,7 @@ pub fn isOn(c: Command, g: *const Given) bool {
         .live => g.live,
         .denoise => g.denoise,
         .timeline => g.timeline,
+        .nodes => g.nodes,
         .box => g.boxing,
         .flat => g.flat,
         .split => g.split,

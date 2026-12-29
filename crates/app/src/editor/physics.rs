@@ -46,8 +46,14 @@ impl Editor {
         self.physics.bake.as_ref()
     }
 
-    /// La escena tal como se ve, con lo simulado en su sitio.
+    /// La escena tal como se ve, con lo simulado en su sitio y las piezas aplicadas.
     pub fn display(&mut self) -> Scene {
+        let mut scene = self.simulated();
+        self.resolve_links(&mut scene);
+        scene
+    }
+
+    fn simulated(&mut self) -> Scene {
         let frame = self.now();
         // Mientras se cambia algo se ve cómo empieza, que es lo que se está cambiando.
         let changing = self.edit.is_some() || self.is_shaping() || self.modal.is_some() || self.editing;

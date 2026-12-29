@@ -1,38 +1,103 @@
 //! Malla que se esculpe (`native/sculpt.zig`).
 
+use crate::view::Camera;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
-pub const BRUSH_INFLATE: u32 = 0;
-pub const BRUSH_SMOOTH: u32 = 1;
-pub const BRUSH_FLATTEN: u32 = 2;
-pub const BRUSH_PINCH: u32 = 3;
+/// Pinceles, en el orden de sus botones: inflar, suavizar, arrastrar, aplanar, pellizcar,
+/// capas y surco.
+pub const BRUSHES: u32 = 7;
 
+/// Cómo es el pincel. Se recuerda de una vez para otra, y lo cambia también el núcleo
+/// desde el panel.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Brush {
-    pub center: [f32; 3],
-    pub radius: f32,
-    /// Hacia dónde mira la superficie bajo el pincel, con longitud 1.
-    pub normal: [f32; 3],
-    /// Con signo: negativa hunde en vez de inflar.
-    pub strength: f32,
+    /// Menor que `BRUSHES`.
     pub kind: u32,
+    /// Radio en píxeles.
+    pub size: f32,
+    pub strength: f32,
+    /// Repite la pincelada al otro lado del plano X = 0 del objeto.
+    pub mirror: bool,
+    /// Crea bajo el pincel los triángulos que falten.
+    pub dynamic: bool,
+    /// Largo que se busca para ellos, en píxeles.
+    pub detail: f32,
+    /// Además une los que sean mucho más pequeños.
+    pub simplify: bool,
 }
 
-/// Zona en la que se ajusta el tamaño de los triángulos.
+impl Default for Brush {
+    fn default() -> Self {
+        Brush { kind: 0, size: 60.0, strength: 0.5, mirror: true, dynamic: false, detail: 10.0, simplify: false }
+    }
+}
+
+impl Brush {
+    pub fn resize(&mut self, steps: f32) {
+        self.size = (self.size * 1.1f32.powf(steps)).clamp(5.0, 400.0);
+    }
+}
+
+/// Desde dónde se mira y dónde está el objeto. Los sitios de la vista van en píxeles.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct Detail {
+pub struct Pen {
+    pub camera: Camera,
+    pub size: [f32; 2],
+    pub to_world: [[f32; 3]; 4],
+    pub to_local: [[f32; 3]; 4],
+}
+
+impl Pen {
+    /// Ojo y dirección, en el espacio del objeto, de lo que se ve en un sitio.
+    pub fn ray(&self, at: [f32; 2]) -> ([f32; 3], [f32; 3]) {
+        let (mut origin, mut way) = ([0.0; 3], [0.0; 3]);
+        // SAFETY: todo son valores propios del tamaño que se espera.
+        unsafe { edilpir_pen_ray(self, &at, &mut origin, &mut way) };
+        (origin, way)
+    }
+}
+
+/// Qué ha pasado al llevar el pincel de un sitio a otro.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Report {
+    pub moved: bool,
+    /// Si han cambiado los triángulos.
+    pub reshaped: bool,
+    /// Si se ha llegado al máximo de triángulos.
+    pub full: bool,
+}
+
+/// Recorrido de un pincel que no cambia la malla.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Path {
+    pub start: [f32; 2],
+    last: [f32; 2],
+    begun: bool,
+}
+
+impl Path {
+    pub fn new(start: [f32; 2]) -> Path {
+        Path { start, last: start, begun: false }
+    }
+}
+
+/// Un toque de ese pincel, en el espacio del objeto.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Touch {
     pub center: [f32; 3],
     pub radius: f32,
-    /// Longitud que se busca para las aristas.
-    pub length: f32,
-    /// Con 1 también se unen las que son mucho más cortas.
-    pub join: u32,
-    /// Triángulos a partir de los que ya no se añaden más.
-    pub limit: usize,
+    /// Fuerza que le toca, para que dos pinceladas simétricas que se pisan valgan como una.
+    pub share: f32,
 }
+
+/// Toques de una vez, como mucho: `most_dabs + 2` en `stroke.zig`.
+const TOUCHES: usize = 66;
 
 /// UV de las tres esquinas de un triángulo.
 type Corners = [[f32; 2]; 3];
@@ -54,15 +119,19 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn edilpir_clay_destroy(clay: *mut c_void);
     fn edilpir_clay_show(clay: *const c_void, out: *mut Shown);
-    fn edilpir_clay_brush(clay: *mut c_void, brush: *const Brush) -> usize;
-    fn edilpir_clay_adjust(clay: *mut c_void, zone: *const Detail) -> usize;
-    fn edilpir_clay_pick(
-        clay: *mut c_void, origin: *const [f32; 3], direction: *const [f32; 3], distance: *mut f32,
-    ) -> usize;
-    fn edilpir_clay_moved(clay: *mut c_void);
-    fn edilpir_clay_grab(
-        clay: *mut c_void, from: *const [f32; 3], center: *const [f32; 3], radius: f32, delta: *const [f32; 3],
+    fn edilpir_stroke_start(
+        clay: *mut c_void, pen: *const Pen, brush: *const Brush, at: *const [f32; 2], smooth: bool, down: bool,
+    ) -> bool;
+    fn edilpir_stroke_advance(
+        clay: *mut c_void, pen: *const Pen, brush: *const Brush, mouse: *const [f32; 2], out: *mut Report,
     );
+    fn edilpir_stroke_finish(clay: *mut c_void) -> bool;
+    fn edilpir_stroke_touches(
+        clay: *mut c_void, pen: *const Pen, path: *mut Path, mouse: *const [f32; 2], size: f32, mirror: bool,
+        out: *mut Touch,
+    ) -> usize;
+    fn edilpir_pen_hits(clay: *mut c_void, pen: *const Pen, at: *const [f32; 2], size: f32) -> bool;
+    fn edilpir_pen_ray(pen: *const Pen, at: *const [f32; 2], origin: *mut [f32; 3], way: *mut [f32; 3]);
 }
 
 /// Los pinceles mueven sus vértices; `adjust` cambia además sus triángulos.
@@ -130,50 +199,47 @@ impl Sculpture {
         (!s.uvs.is_null()).then(|| unsafe { list(s.uvs, s.triangle_count) })
     }
 
-    /// Debe haber tantas como antes.
-    pub fn set_positions(&mut self, positions: &[[f32; 3]]) {
-        let s = self.show();
-        assert_eq!(positions.len(), s.vertex_count);
-        if positions.is_empty() {
-            return;
-        }
-        // SAFETY: miden lo mismo, y `self` está prestado en exclusiva.
+    // En lo que sigue `clay` es válido mientras exista `self`, y lo demás son valores
+    // propios del tamaño que se espera.
+
+    /// Empieza un trazo si hay malla en ese sitio. Con `smooth` alisa, sea cual sea el
+    /// pincel; con `down` hunde o separa.
+    pub fn start(&mut self, pen: &Pen, brush: &Brush, at: [f32; 2], smooth: bool, down: bool) -> bool {
+        // SAFETY: véase arriba; `self` está prestado en exclusiva.
+        unsafe { edilpir_stroke_start(self.clay, pen, brush, &at, smooth, down) }
+    }
+
+    /// Lleva el pincel hasta donde está el ratón.
+    pub fn advance(&mut self, pen: &Pen, brush: &Brush, mouse: [f32; 2]) -> Report {
+        let mut report = Report::default();
+        // SAFETY: como en `start`.
+        unsafe { edilpir_stroke_advance(self.clay, pen, brush, &mouse, &mut report) };
+        report
+    }
+
+    /// Termina el trazo. Devuelve si la forma ha cambiado desde que empezó.
+    pub fn finish(&mut self) -> bool {
+        // SAFETY: como en `start`.
+        unsafe { edilpir_stroke_finish(self.clay) }
+    }
+
+    /// Toques desde el último del recorrido hasta el ratón.
+    pub fn touches(&self, pen: &Pen, path: &mut Path, mouse: [f32; 2], size: f32, mirror: bool) -> Vec<Touch> {
+        let mut out = Vec::with_capacity(TOUCHES);
+        // SAFETY: véase arriba. Solo cambia las cajas con las que busca, que no se ven
+        // desde aquí, y `Sculpture` no se puede usar desde dos hilos a la vez. Escribe en
+        // `out`, que tiene sitio, los que dice.
         unsafe {
-            std::ptr::copy(positions.as_ptr(), s.positions.cast_mut(), positions.len());
-            edilpir_clay_moved(self.clay);
+            let count = edilpir_stroke_touches(self.clay, pen, path, &mouse, size, mirror, out.as_mut_ptr());
+            out.set_len(count);
         }
+        out
     }
 
-    /// Distancia, en longitudes de `direction`, y número del primer triángulo que
-    /// toca el rayo.
-    pub fn pick(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<(f32, usize)> {
-        let mut distance = 0.0;
-        // SAFETY: solo cambia las cajas con las que busca, que no se ven desde
-        // aquí, y `Sculpture` no se puede usar desde dos hilos a la vez.
-        let found = unsafe { edilpir_clay_pick(self.clay, &origin, &direction, &mut distance) };
-        (found < self.triangles().len()).then_some((distance, found))
-    }
-
-    /// Una pasada del pincel. Devuelve cuántos vértices ha alcanzado.
-    pub fn brush(&mut self, brush: &Brush) -> usize {
-        // SAFETY: `clay` es válido y está prestado en exclusiva.
-        unsafe { edilpir_clay_brush(self.clay, brush) }
-    }
-
-    /// Parte, une y gira las aristas de una zona. Devuelve cuántos cambios ha
-    /// hecho.
-    pub fn adjust(&mut self, zone: &Detail) -> usize {
-        // SAFETY: como en `brush`.
-        unsafe { edilpir_clay_adjust(self.clay, zone) }
-    }
-
-    /// Desplaza lo que en `from` estaba cerca de `center`; sin `from`, lo que
-    /// está ahora.
-    pub fn grab(&mut self, from: Option<&[[f32; 3]]>, center: [f32; 3], radius: f32, delta: [f32; 3]) {
-        assert!(from.is_none_or(|from| from.len() == self.positions().len()));
-        let from = from.map_or(std::ptr::null(), <[_]>::as_ptr);
-        // SAFETY: como en `brush`; `from` tiene un punto por vértice.
-        unsafe { edilpir_clay_grab(self.clay, from, &center, radius, &delta) };
+    /// Si un pincel de ese tamaño tocaría la malla en un sitio.
+    pub fn is_under(&self, pen: &Pen, at: [f32; 2], size: f32) -> bool {
+        // SAFETY: como en `touches`.
+        unsafe { edilpir_pen_hits(self.clay, pen, &at, size) }
     }
 }
 
@@ -181,58 +247,5 @@ impl Drop for Sculpture {
     fn drop(&mut self) {
         // SAFETY: lo creó `new` y nadie más lo tiene.
         unsafe { edilpir_clay_destroy(self.clay) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Cuadrícula de n x n vértices en el plano XY.
-    fn grid(n: u32) -> Sculpture {
-        let positions: Vec<_> = (0..n * n).map(|i| [(i % n) as f32, (i / n) as f32, 0.0]).collect();
-        let triangles = (0..(n - 1) * (n - 1)).flat_map(|i| {
-            let a = i / (n - 1) * n + i % (n - 1);
-            [[a, a + 1, a + n], [a + 1, a + n + 1, a + n]]
-        });
-        Sculpture::new(&positions, &triangles.collect::<Vec<_>>(), None)
-    }
-
-    #[test]
-    fn brushes_move_only_what_they_touch() {
-        let brush = |kind, strength| Brush {
-            center: [10.0, 10.0, 0.0], radius: 4.0, normal: [0.0, 0.0, 1.0], strength, kind,
-        };
-        let mut s = grid(21);
-        let (t, triangle) = s.pick([10.2, 10.1, 5.0], [0.0, 0.0, -1.0]).unwrap();
-        assert!((t - 5.0).abs() < 1e-5 && triangle < 800);
-        assert!(s.pick([30.0, 0.0, 5.0], [0.0, 0.0, -1.0]).is_none());
-        let touched = s.brush(&brush(BRUSH_INFLATE, 0.5));
-        let top = s.positions()[10 * 21 + 10][2];
-        assert!((top - 2.0).abs() < 1e-5 && touched == 45, "{top} {touched}");
-        assert_eq!(s.positions().iter().filter(|p| p[2] != 0.0).count(), touched);
-        s.brush(&brush(BRUSH_SMOOTH, 1.0));
-        assert!(s.positions()[10 * 21 + 10][2] < top);
-        (0..40).for_each(|_| _ = s.brush(&brush(BRUSH_FLATTEN, 1.0)));
-        let near: Vec<f32> = [10 * 21 + 10, 10 * 21 + 11, 11 * 21 + 10].map(|i| s.positions()[i][2]).into();
-        assert!(near.iter().all(|z| (z - near[0]).abs() < 0.05), "{near:?}");
-
-        // Pellizcar acerca al centro y arrastrar mueve el centro justo lo pedido.
-        let mut s = grid(21);
-        s.brush(&brush(BRUSH_PINCH, 0.5));
-        assert!(s.positions()[10 * 21 + 12][0] < 12.0 && s.positions()[10 * 21 + 12][2] == 0.0);
-        let mut s = grid(21);
-        let from = s.positions().to_vec();
-        s.grab(Some(&from), [10.0, 10.0, 0.0], 4.0, [1.0, 2.0, 3.0]);
-        assert_eq!(s.positions()[10 * 21 + 10], [11.0, 12.0, 3.0]);
-        assert_eq!(s.positions()[0], [0.0; 3]);
-        // Una malla vacía no da problemas.
-        let mut empty = Sculpture::new(&[], &[], None);
-        empty.set_positions(&[]);
-        assert_eq!((empty.brush(&brush(BRUSH_INFLATE, 1.0)), empty.positions().len(), empty.triangles().len()), (0, 0, 0));
-        // El borde de una lámina no se encoge al suavizar.
-        let mut s = grid(21);
-        s.brush(&Brush { center: [10.0, 0.0, 0.0], ..brush(BRUSH_SMOOTH, 1.0) });
-        assert!(s.positions()[..21].iter().all(|p| p[1].abs() < 1e-6));
     }
 }

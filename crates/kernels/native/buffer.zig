@@ -37,3 +37,18 @@ pub fn Buffer(comptime T: type) type {
         }
     };
 }
+
+/// Lista ajena que cruza entre lenguajes.
+pub fn Slice(comptime T: type) type {
+    return extern struct {
+        ptr: [*]const T,
+        len: usize,
+
+        pub fn of(items: []const T) @This() {
+            return .{ .ptr = items.ptr, .len = items.len };
+        }
+        pub fn get(s: @This()) []const T {
+            return s.ptr[0..s.len];
+        }
+    };
+}

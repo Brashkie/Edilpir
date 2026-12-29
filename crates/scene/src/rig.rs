@@ -99,6 +99,11 @@ fn joints(bones: &[Bone], posed: bool) -> Vec<Joint> {
 }
 
 impl Object {
+    /// Los huesos con su postura, en el orden de `bones`.
+    pub fn joints(&self) -> Vec<Joint> {
+        joints(self.bones(), true)
+    }
+
     pub fn bones(&self) -> &[Bone] {
         &self.bones
     }

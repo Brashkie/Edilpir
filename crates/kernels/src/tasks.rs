@@ -99,11 +99,19 @@ impl Pool {
     /// Una lista con `make(0..count)`, en orden. Pensada para muchos elementos
     /// baratos: cada tarea hace un bloque.
     pub fn collect<T: Send>(&self, count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let mut list = Vec::new();
+        self.collect_into(&mut list, count, make);
+        list
+    }
+
+    /// Lo mismo, aprovechando el sitio de una lista.
+    pub fn collect_into<T: Send>(&self, list: &mut Vec<T>, count: usize, make: impl Fn(usize) -> T + Sync) {
         const BLOCK: usize = 1024;
+        list.clear();
         if count <= BLOCK {
-            return (0..count).map(make).collect();
+            return list.extend((0..count).map(make));
         }
-        let mut list = Vec::with_capacity(count);
+        list.reserve(count);
         let mut blocks: Vec<_> = list.spare_capacity_mut()[..count].chunks_mut(BLOCK).collect();
         self.for_each_mut(&mut blocks, |b, block| {
             for (i, place) in block.iter_mut().enumerate() {
@@ -112,7 +120,6 @@ impl Pool {
         });
         // SAFETY: sin pánico, que habría salido ya, están escritos todos.
         unsafe { list.set_len(count) };
-        list
     }
 }
 

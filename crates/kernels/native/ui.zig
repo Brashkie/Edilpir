@@ -568,7 +568,8 @@ pub const Ui = extern struct {
         const written = if (entire)
             std.fmt.bufPrint(&room, "{d:.0}", .{value.*})
         else
-            std.fmt.bufPrint(&room, "{d:.2}", .{value.*});
+            // Lo que se mueve muy despacio necesita más cifras.
+            std.fmt.bufPrint(&room, "{d:.[1]}", .{ value.*, @as(usize, if (range == null and speed < 0.005) 3 else 2) });
         u.pair(r, name, written catch "...", .{ text_color, text_color });
         return value.* != old;
     }

@@ -5,6 +5,8 @@ mod document;
 mod format;
 #[cfg(test)]
 mod jpeg;
+mod link;
+mod look;
 mod physics;
 mod rig;
 mod store;
@@ -14,6 +16,8 @@ pub use animation::{Curves, Ease, MAX_FRAME, Motion, Side, Timeline, Track};
 pub use document::Document;
 pub use texture::{Texture, encode_png, stored_png};
 pub use format::{load, save};
+pub use edilpir_kernels::shader::{Average, Node};
+pub use link::{Link, Linked};
 pub use physics::{Bake, Physics, PhysicsKind, Simulation};
 pub use rig::{MAX_BONES, Weight, WeightMode, WeightStroke, through};
 pub use store::{Bone, Objects, Shared, Text};
@@ -22,7 +26,7 @@ use edilpir_geometry::{Mesh, Modifiers};
 use edilpir_math::{Affine, Vec3, vec3};
 use rig::{Painted, Skin};
 use std::sync::Arc;
-use store::{Bones, Points};
+use store::{Bones, Nodes, Points};
 
 /// Identificador estable: no se reutiliza ni cambia al reordenar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -165,6 +169,9 @@ pub struct Object {
     modifiers: Modifiers,
     pub physics: Physics,
     pins: Points,
+    /// Los del material.
+    nodes: Nodes,
+    link: Link,
 }
 
 impl Object {
@@ -187,6 +194,8 @@ impl Object {
             modifiers: Modifiers::default(),
             physics: Physics::default(),
             pins: Points::default(),
+            nodes: Nodes::default(),
+            link: Link::default(),
             smooth,
             resting: false,
             hidden: false,
@@ -262,18 +271,6 @@ impl Object {
     /// Pone una malla ya terminada: los modificadores estaban en ella y se quitan.
     pub fn replace_mesh(&mut self, mesh: Arc<Mesh>) -> Result<(), String> {
         self.modify(mesh, Modifiers::default())
-    }
-
-    /// Color representativo, para lo que no necesita el dibujo.
-    pub fn average_color(&self) -> [f32; 3] {
-        let m = &self.material;
-        match (m.pattern, &self.texture) {
-            (Pattern::Checker | Pattern::Noise, _) => {
-                [0, 1, 2].map(|i| (m.color[i] + m.second[i]) * 0.5)
-            }
-            (Pattern::Image, Some(t)) => [0, 1, 2].map(|i| m.color[i] * t.mean[i]),
-            _ => m.color,
-        }
     }
 }
 

@@ -1,34 +1,26 @@
 //! Path tracer progresivo por CPU.
 //!
-//! Este módulo prepara los datos, reparte el trabajo y acumula muestras. El
-//! trazado (Zig) y el filtrado (C) están en `edilpir-kernels`.
+//! El trazado, la organización del trabajo (Zig) y el filtrado (C y ensamblador) están en
+//! `edilpir-kernels`. Aquí se guardan las mallas ya preparadas y se describe la escena.
 //!
 //! Hay dos niveles de BVH: el de cada malla se construye una vez y se conserva;
 //! al mover un objeto solo se rehace el pequeño árbol de instancias.
 
 use edilpir_geometry::Mesh;
-use edilpir_kernels::{self as kernels, sky, Kernels, Pixel, bvh::Bvh};
+use edilpir_kernels::render::{self, Render, Shape};
+use edilpir_kernels::{self as kernels, Kernels, bvh::Bvh, tasks::Pool};
 use edilpir_math::Vec3;
 use edilpir_raster::{Camera, Image, Look, Paint};
 use edilpir_scene::{Object, Pattern, Scene, Sky, Texture};
-use edilpir_kernels::tasks::Pool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const TILE: usize = 32;
-const MAX_BOUNCES: u32 = 8;
-/// Con cristales, porque atravesar uno gasta dos.
-const MAX_GLASS_BOUNCES: u32 = 12;
 /// Hasta este tamaño una malla se prepara en el acto: tarda pocos milisegundos.
 const INSTANT_TRIANGLES: usize = 20_000;
-const FILTER_PASSES: i32 = 5;
-/// Los emisores con más triángulos no se muestrean directamente: solo iluminan
-/// cuando un rayo da con ellos.
-const MAX_LAMP_TRIANGLES: usize = 2_000_000;
 
-/// Color y dibujo de un objeto, tal como se ven en el render y en la vista.
+/// Color y dibujo de un objeto para la vista, que se ven como en el render.
 pub fn look(object: &Object) -> Look<'_> {
     let m = &object.material;
     let unit = |color: [f32; 3]| color.map(|c| c.clamp(0.0, 1.0));
@@ -44,16 +36,8 @@ pub fn look(object: &Object) -> Look<'_> {
         scale: m.pattern_scale,
         mapped: m.mapped && object.mesh.uvs().is_some(),
         average: unit(object.average_color()),
+        nodes: object.nodes(),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Light {
-    sun_direction: [f32; 3],
-    sun: [f32; 3],
-    zenith: [f32; 3],
-    horizon: [f32; 3],
-    ground: [f32; 3],
 }
 
 /// Datos de una malla. `ffi` apunta a lo demás, que nunca se modifica.
@@ -63,10 +47,6 @@ struct MeshData {
     _normals: Vec<Vec3>,
     ffi: Box<kernels::Blas>,
 }
-
-// SAFETY: los punteros de `ffi` apuntan a datos inmutables del propio valor.
-unsafe impl Send for MeshData {}
-unsafe impl Sync for MeshData {}
 
 impl MeshData {
     fn new(mesh: Arc<Mesh>, pool: &Pool) -> MeshData {
@@ -89,39 +69,16 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct PathTracer {
     pool: Arc<Pool>,
     kernels: &'static Kernels,
+    render: Render,
     /// Mallas que está preparando otro hilo; el canal se cierra al terminar.
     building: Option<Receiver<MeshData>>,
     waker: Option<Waker>,
     /// Por dirección de la malla, que `MeshData` mantiene viva.
-    meshes: HashMap<*const Mesh, MeshData>,
-    instances: Vec<kernels::Instance>,
-    /// Mantiene vivas las imágenes a las que apuntan las instancias.
-    textures: Vec<Arc<Texture>>,
-    lamps: Vec<kernels::Lamp>,
-    /// Tabla del cielo y con qué altura del sol y bruma se calculó.
-    sky: Option<sky::Air>,
-    /// La tabla, ya con la intensidad de la escena; vacía si es un degradado.
-    sky_colors: Vec<[f32; 3]>,
-    tlas: Bvh,
-    light: Light,
-    camera: Option<Camera>,
-    width: usize,
-    height: usize,
-    pixels: Vec<Pixel>,
-    /// Búferes del filtro, de 4 planos: luz, luz filtrada y guía.
-    planes: [Vec<f32>; 3],
-    /// Pasadas completas y siguiente baldosa de la pasada en curso.
-    passes: u32,
-    next_tile: usize,
-}
-
-struct Shared<T>(*mut T);
-// SAFETY: cada tarea escribe en un rectángulo o grupo de filas distinto.
-unsafe impl<T: Send> Sync for Shared<T> {}
-impl<T> Shared<T> {
-    fn get(&self) -> *mut T {
-        self.0
-    }
+    meshes: HashMap<usize, MeshData>,
+    /// La escena cargada: mantiene vivas las imágenes que señala el núcleo.
+    scene: Scene,
+    /// Solo para aprovechar su sitio.
+    shapes: Vec<Shape>,
 }
 
 impl PathTracer {
@@ -131,31 +88,14 @@ impl PathTracer {
 
     pub fn with_kernels(pool: Arc<Pool>, kernels: &'static Kernels) -> PathTracer {
         PathTracer {
-            tlas: Bvh::of_boxes(&[], &pool),
+            render: Render::new(pool.clone(), &kernels.render),
             pool,
             kernels,
             building: None,
             waker: None,
             meshes: HashMap::new(),
-            instances: Vec::new(),
-            textures: Vec::new(),
-            lamps: Vec::new(),
-            sky: None,
-            sky_colors: Vec::new(),
-            light: Light {
-                sun_direction: [0.0, 1.0, 0.0],
-                sun: [0.0; 3],
-                zenith: [0.0; 3],
-                horizon: [0.0; 3],
-                ground: [0.0; 3],
-            },
-            camera: None,
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
-            planes: Default::default(),
-            passes: 0,
-            next_tile: 0,
+            scene: Scene::default(),
+            shapes: Vec::new(),
         }
     }
 
@@ -165,11 +105,30 @@ impl PathTracer {
 
     /// Muestras por píxel terminadas.
     pub fn passes(&self) -> u32 {
-        self.passes
+        self.render.passes()
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
+    }
+
+    /// Las mallas de la escena, sin repetir.
+    fn distinct<'a>(&self, scene: &'a Scene) -> HashMap<usize, &'a Arc<Mesh>> {
+        const BLOCK: usize = 2048;
+        let objects = &scene.objects[..];
+        let mut parts = vec![HashMap::new(); objects.len().div_ceil(BLOCK)];
+        self.pool.for_each_mut(&mut parts, |b, seen| {
+            let mut last = 0;
+            for object in &objects[b * BLOCK..((b + 1) * BLOCK).min(objects.len())] {
+                // Las copias suelen ir seguidas.
+                let at = address(&object.mesh);
+                if at != last {
+                    seen.insert(at, &object.mesh);
+                    last = at;
+                }
+            }
+        });
+        parts.into_iter().flatten().collect()
     }
 
     /// Prepara las mallas de la escena sin bloquear. Devuelve true cuando
@@ -178,19 +137,17 @@ impl PathTracer {
         while let Some(receiver) = &self.building {
             match receiver.try_recv() {
                 Ok(data) => {
-                    self.meshes.insert(Arc::as_ptr(&data.mesh), data);
+                    self.meshes.insert(address(&data.mesh), data);
                 }
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => self.building = None,
             }
         }
-        let mut seen = HashSet::new();
-        let missing: Vec<Arc<Mesh>> = scene
-            .objects
-            .iter()
-            .map(|o| &o.mesh)
-            .filter(|m| !self.meshes.contains_key(&Arc::as_ptr(m)) && seen.insert(Arc::as_ptr(m)))
-            .cloned()
+        let missing: Vec<Arc<Mesh>> = self
+            .distinct(scene)
+            .into_iter()
+            .filter(|(at, _)| !self.meshes.contains_key(at))
+            .map(|(_, mesh)| mesh.clone())
             .collect();
         if missing.iter().map(|m| m.triangles().len()).sum::<usize>() <= INSTANT_TRIANGLES {
             return true;
@@ -214,252 +171,113 @@ impl PathTracer {
 
     /// Carga la escena y descarta lo acumulado. Prepara lo que falte.
     pub fn set_scene(&mut self, scene: &Scene) {
-        let used: HashSet<_> = scene.objects.iter().map(|o| Arc::as_ptr(&o.mesh)).collect();
-        self.meshes.retain(|mesh, _| used.contains(mesh));
-        for object in &scene.objects {
-            self.meshes
-                .entry(Arc::as_ptr(&object.mesh))
-                .or_insert_with(|| MeshData::new(object.mesh.clone(), &self.pool));
+        // Desde aquí el núcleo ya no señala nada de la escena anterior.
+        let mut instances = self.render.take_instances();
+        self.scene = scene.clone();
+        let used = self.distinct(scene);
+        self.meshes.retain(|at, _| used.contains_key(at));
+        for (at, mesh) in used {
+            self.meshes.entry(at).or_insert_with(|| MeshData::new(mesh.clone(), &self.pool));
         }
 
-        self.instances.clear();
-        self.textures.clear();
-        self.lamps.clear();
-        let mut power = 0f64; // de las lámparas, sin escala
-        let mut shares = Vec::new(); // lo que suman hasta cada triángulo
-        let mut boxes = Vec::new();
-        for object in &scene.objects {
-            if object.hidden {
-                continue;
-            }
-            // Un objeto aplastado hasta volumen cero no se puede invertir.
-            let Some(inverse) = object.transform.matrix().inverse() else { continue };
-            let Some((lo, hi)) = Scene::bounds([object]) else { continue };
-            if object.mesh.triangles().is_empty() || !lo.is_finite() || !hi.is_finite() {
-                continue;
-            }
-            boxes.push([lo.to_array(), hi.to_array()]);
-            let data = &self.meshes[&Arc::as_ptr(&object.mesh)];
-            let m = object.material;
-            let image = object.texture.as_ref().filter(|_| m.pattern == Pattern::Image);
-            self.textures.extend(image.cloned());
-            let mut map = |texture: &Option<Arc<Texture>>| {
-                let Some(texture) = texture else { return kernels::Map::NONE };
-                self.textures.push(texture.clone());
-                let (width, height, pixels) = &texture.levels[0];
-                let (width, height) = (*width as u32, *height as u32);
-                kernels::Map { texels: pixels.as_ptr(), width, height }
-            };
-            let [relief, rough_map, metal_map] = object.maps.all().map(&mut map);
-
-            let brightness = m.emission.max(0.0) * luminance(object.average_color());
-            let sampled = brightness > 0.0 && object.mesh.triangles().len() <= MAX_LAMP_TRIANGLES;
-            if sampled {
-                let matrix = object.transform.matrix();
-                for (number, triangle) in (0..).zip(object.mesh.triangles()) {
-                    let [a, b, c] = triangle.map(|i| matrix.point(object.mesh.positions()[i as usize]));
-                    let (e1, e2) = (b - a, c - a);
-                    let area = e1.cross(e2).length() * 0.5;
-                    if area > 0.0 && area.is_finite() {
-                        power += (area * brightness) as f64;
-                        shares.push(power);
-                        self.lamps.push(kernels::Lamp {
-                            v0: a.to_array(),
-                            e1: e1.to_array(),
-                            e2: e2.to_array(),
-                            until: 0,
-                            instance: self.instances.len() as u32,
-                            triangle: number,
-                        });
-                    }
-                }
-            }
-            self.instances.push(kernels::Instance {
-                blas: &*data.ffi,
-                to_local: [inverse.x, inverse.y, inverse.z, inverse.t].map(Vec3::to_array),
-                look: look(object).kernel(0),
-                relief,
-                rough_map,
-                metal_map,
-                relief_strength: m.relief,
-                metallic: m.metallic.clamp(0.0, 1.0),
-                roughness: m.roughness.clamp(0.0, 1.0),
-                emission: m.emission.max(0.0),
-                glass: m.glass.clamp(0.0, 1.0),
-                ior: m.ior.clamp(1.0, 4.0),
-                light_density: if sampled { brightness } else { 0.0 },
-                smooth: object.smooth as u32,
-            });
-        }
-        self.tlas = Bvh::of_boxes(&boxes, &self.pool);
-        // En partes de 2^32: con menos precisión, en una lámpara de un millón de triángulos
-        // unos brillarían más que otros.
-        let scale = 1.0 / power;
-        if (scale as f32) > 0.0 && (scale as f32).is_finite() {
-            self.lamps.iter_mut().zip(&shares).for_each(|(l, s)| l.until = (s * scale * 4_294_967_296.0) as u32);
-            self.instances.iter_mut().for_each(|i| i.light_density *= scale as f32);
-        } else {
-            self.lamps.clear();
-            self.instances.iter_mut().for_each(|i| i.light_density = 0.0);
-        }
-
-        let world = scene.world;
-        let tint = |rgb: [f32; 3], strength: f32| rgb.map(|c| c * strength.max(0.0));
-        self.light = Light {
-            sun_direction: world.sun_direction().to_array(),
-            sun: tint([1.0, 0.93, 0.82], world.sun_strength),
-            zenith: tint([0.28, 0.48, 0.95], world.sky_strength),
-            horizon: tint([0.85, 0.92, 1.0], world.sky_strength),
-            ground: tint([0.22, 0.21, 0.20], world.sky_strength),
+        let objects = &self.scene.objects[..];
+        let mut shapes = std::mem::take(&mut self.shapes);
+        let meshes = &self.meshes;
+        // Casi siempre hay pocos objetos o comparten la malla del primero.
+        let first = objects.first().map(|o| (address(&o.mesh), &*meshes[&address(&o.mesh)].ffi));
+        self.pool.collect_into(&mut instances, objects.len(), |i| {
+            let at = address(&objects[i].mesh);
+            let known = first.filter(|(mesh, _)| *mesh == at).map(|(_, blas)| blas);
+            instance(&objects[i], known.unwrap_or_else(|| &meshes[&at].ffi))
+        });
+        self.pool.collect_into(&mut shapes, objects.len(), |i| shape(&objects[i]));
+        let w = scene.world;
+        let world = render::World {
+            sun_azimuth: w.sun_azimuth,
+            sun_elevation: w.sun_elevation,
+            sun_strength: w.sun_strength,
+            sky_strength: w.sky_strength,
+            sky: (w.sky == Sky::Air) as u32,
+            haze: w.haze,
+            rest: [0.0; 3],
         };
-        self.sky_colors.clear();
-        if world.sky == Sky::Air {
-            let key = (world.sun_elevation, world.haze);
-            let sky = match self.sky.take() {
-                Some(sky) if sky.key == key => sky,
-                last => sky::Air::new(world.sun_elevation, world.haze, last, &self.pool),
-            };
-            // Con el sol alto queda tan claro como el degradado.
-            let strength = world.sky_strength.max(0.0) * 14.0;
-            self.sky_colors.extend(sky.colors.iter().map(|c| c.map(|v| v * strength)));
-            let share = 1.0 / sky.colors.len() as f32;
-            let mean = self.sky_colors.iter().fold([0.0; 3], |s, c| {
-                [0, 1, 2].map(|i| s[i] + c[i] * share)
-            });
-            let light = [0, 1, 2].map(|i| world.sun_strength.max(0.0) * 1.25 * sky.sun[i]);
-            (self.light.sun, self.light.horizon) = (light, mean);
-            // El suelo que rodea la escena refleja una parte de lo que recibe.
-            let height = world.sun_direction().y.max(0.0);
-            self.light.ground =
-                [0, 1, 2].map(|i| 0.25 * (mean[i] + light[i] * height / std::f32::consts::PI));
-            self.sky = Some(sky);
-        }
-        self.restart();
+        // SAFETY: `meshes` y `scene` mantienen vivo lo que señalan hasta la próxima escena,
+        // y las mallas, sus árboles y las imágenes no cambian una vez hechos.
+        unsafe { self.render.set_scene(instances, &shapes, &world) };
+        self.shapes = shapes;
     }
 
     /// Cambia la vista y descarta lo acumulado.
     pub fn set_view(&mut self, camera: Camera, width: usize, height: usize) {
-        self.camera = Some(camera);
-        (self.width, self.height) = (width, height);
-        self.restart();
-    }
-
-    fn restart(&mut self) {
-        self.pixels.clear();
-        self.pixels.resize(self.width * self.height, Pixel::default());
-        self.passes = 0;
-        self.next_tile = 0;
+        let [eye, forward, right, up] =
+            [camera.eye, camera.forward, camera.right, camera.up].map(Vec3::to_array);
+        let camera = render::Camera { eye, forward, right, up, tan_half_fov: camera.tan_half_fov };
+        self.render.set_view(&camera, width, height);
     }
 
     /// Traza hasta acabar la pasada actual o agotar el tiempo. Devuelve si la
     /// pasada ha terminado.
     pub fn advance(&mut self, budget: Duration) -> bool {
-        let Some(camera) = self.camera.filter(|_| !self.pixels.is_empty()) else { return true };
-        let start = Instant::now();
-        let (width, height) = (self.width, self.height);
-        let tangent = camera.tan_half_fov;
-        let aspect = width as f32 / height as f32;
-        let has_glass = self.instances.iter().any(|i| i.glass * (1.0 - i.metallic) > 0.0);
-        let scene = SceneRef(kernels::Scene {
-            tlas: self.tlas.nodes(),
-            instances: self.instances.as_ptr(),
-            lamps: self.lamps.as_ptr(),
-            sky: if self.sky_colors.is_empty() { std::ptr::null() } else { self.sky_colors.as_ptr() },
-            eye: camera.eye.to_array(),
-            forward: camera.forward.to_array(),
-            right: (camera.right * (tangent * aspect)).to_array(),
-            up: (camera.up * tangent).to_array(),
-            sun_direction: self.light.sun_direction,
-            sun: self.light.sun,
-            zenith: self.light.zenith,
-            horizon: self.light.horizon,
-            ground: self.light.ground,
-            width: width as u32,
-            height: height as u32,
-            max_bounces: if has_glass { MAX_GLASS_BOUNCES } else { MAX_BOUNCES },
-            has_glass: has_glass as u32,
-            lamp_count: self.lamps.len() as u32,
-        });
-        let pixels = Shared(self.pixels.as_mut_ptr());
-        let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
-        let total = columns * rows;
-        let round = self.pool.threads() * 4;
-        let (trace, sample) = (self.kernels.trace, self.passes);
-        while self.next_tile < total {
-            let first = self.next_tile;
-            let count = round.min(total - first);
-            self.pool.run(count, &|i| {
-                let tile = first + i;
-                let (x, y) = (tile % columns * TILE, tile / columns * TILE);
-                let (x1, y1) = ((x + TILE).min(width), (y + TILE).min(height));
-                // SAFETY: la escena apunta a datos de `self`, vivos y sin
-                // cambios durante la llamada; las baldosas son disjuntas.
-                unsafe {
-                    let scene = scene.get();
-                    trace(scene, x as u32, y as u32, x1 as u32, y1 as u32, sample, pixels.get());
-                }
-            });
-            self.next_tile += count;
-            if start.elapsed() >= budget {
-                break;
-            }
-        }
-        let done = self.next_tile == total;
-        if done {
-            self.next_tile = 0;
-            self.passes += 1;
-        }
-        done
+        self.render.advance(budget)
     }
 
     /// Convierte lo acumulado en imagen, con reducción de ruido opcional.
     pub fn resolve(&mut self, denoise: bool, exposure: f32, image: &mut Image) {
-        let (width, height) = (self.width, self.height);
+        let (width, height) = self.render.size();
         image.resize(width, height);
-        if self.pixels.is_empty() {
-            return;
-        }
-        const ROWS: usize = 16;
-        let bands = height.div_ceil(ROWS);
-        let (w, h) = (width as i32, height as i32);
-        let range = |i: usize| ((i * ROWS) as i32, ((i + 1) * ROWS).min(height) as i32);
-        let pixels = Source(self.pixels.as_ptr());
-        let k = self.kernels;
+        self.render.resolve(denoise, exposure, image.pixels_mut());
+    }
+}
 
-        let plane = width * height;
-        let gap = plane as i32;
-        let mut filtered = Source(std::ptr::null());
-        if denoise {
-            for buffer in &mut self.planes {
-                buffer.resize(plane * 4, 0.0);
-            }
-            let [a, b, guide] = &mut self.planes;
-            let guide = Shared(guide.as_mut_ptr());
-            let (mut from, mut to) = (Shared(a.as_mut_ptr()), Shared(b.as_mut_ptr()));
-            // SAFETY: búferes de 4 planos; cada banda escribe sus filas.
-            self.pool.run(bands, &|i| unsafe {
-                let (y0, y1) = range(i);
-                (k.prepare)(pixels.get(), from.get(), guide.get(), w, gap, y0, y1);
-            });
-            // Con más muestras queda menos ruido, así que se filtra menos.
-            let mut tolerance = 6.0 / (self.passes.max(1) as f32).sqrt();
-            for pass in 0..FILTER_PASSES {
-                // SAFETY: igual que arriba; `from` y `to` son búferes distintos.
-                self.pool.run(bands, &|i| unsafe {
-                    let (y0, y1) = range(i);
-                    (k.filter)(from.get(), guide.get(), to.get(), w, h, gap, y0, y1, 1 << pass, tolerance);
-                });
-                std::mem::swap(&mut from, &mut to);
-                tolerance *= 0.6;
-            }
-            filtered = Source(from.get());
-        }
-        let out = Shared(image.pixels_mut().as_mut_ptr());
-        // SAFETY: la imagen tiene width * height píxeles y las bandas no se solapan.
-        self.pool.run(bands, &|i| unsafe {
-            let (y0, y1) = range(i);
-            (k.resolve)(pixels.get(), filtered.get(), out.get(), w, gap, y0, y1, exposure);
-        });
+/// Distingue las mallas mientras están vivas.
+fn address(mesh: &Arc<Mesh>) -> usize {
+    Arc::as_ptr(mesh).addr()
+}
+
+/// Lo que ve el trazador de un objeto. El sitio y la luz los completa el núcleo.
+fn instance(object: &Object, blas: &kernels::Blas) -> kernels::Instance {
+    let m = &object.material;
+    let map = |texture: &Option<Arc<Texture>>| {
+        texture.as_ref().map_or(kernels::Map::NONE, |texture| {
+            let (width, height, pixels) = &texture.levels[0];
+            kernels::Map { texels: pixels.as_ptr(), width: *width as u32, height: *height as u32 }
+        })
+    };
+    let average = object.average();
+    let [relief, rough_map, metal_map] = object.maps.all().map(map);
+    kernels::Instance {
+        blas,
+        look: object.look(),
+        relief,
+        rough_map,
+        metal_map,
+        relief_strength: m.relief,
+        to_local: [[0.0; 3]; 4],
+        // Lo que sale de los nodos solo dice aquí si puede haber cristal.
+        metallic: average.metallic,
+        roughness: average.roughness,
+        emission: m.emission.max(0.0),
+        glass: average.glass,
+        ior: m.ior.clamp(1.0, 4.0),
+        light_density: 0.0,
+        smooth: object.smooth as u32,
+    }
+}
+
+fn shape(object: &Object) -> Shape {
+    let (t, mesh) = (&object.transform, &object.mesh);
+    let bounds = mesh.bounds().filter(|_| !object.hidden);
+    let (lo, hi) = bounds.unwrap_or_default();
+    Shape {
+        position: t.position.to_array(),
+        rotation: t.rotation.to_array(),
+        scale: t.scale.to_array(),
+        lo: lo.to_array(),
+        hi: hi.to_array(),
+        brightness: object.material.emission.max(0.0) * luminance(object.average_color()) * object.average().glow,
+        positions: Vec3::arrays(mesh.positions()).as_ptr(),
+        triangles: mesh.triangles().as_ptr(),
+        count: if bounds.is_some() { mesh.triangles().len() } else { 0 },
     }
 }
 
@@ -467,27 +285,10 @@ fn luminance([r, g, b]: [f32; 3]) -> f32 {
     r * 0.2126 + g * 0.7152 + b * 0.0722
 }
 
-struct SceneRef(kernels::Scene);
-// SAFETY: solo se lee.
-unsafe impl Sync for SceneRef {}
-impl SceneRef {
-    fn get(&self) -> &kernels::Scene {
-        &self.0
-    }
-}
-
-struct Source<T>(*const T);
-// SAFETY: solo se lee.
-unsafe impl<T: Sync> Sync for Source<T> {}
-impl<T> Source<T> {
-    fn get(&self) -> *const T {
-        self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edilpir_kernels::render::Light;
     use edilpir_geometry::{cube, sphere, torus};
     use edilpir_math::vec3;
 
@@ -533,13 +334,12 @@ mod tests {
             ball.material.roughness = roughness;
             let mut tracer = tracer(&scene, camera(5.0, 0.1), 32, 0);
             let one = [1.0; 3];
-            tracer.light =
-                Light { sun: [0.0; 3], zenith: one, horizon: one, ground: one, ..tracer.light };
+            *tracer.render.light_mut() = Light { sun: [0.0; 3], zenith: one, horizon: one, ground: one, ..*tracer.render.light_mut() };
             while tracer.passes() < 128 {
                 tracer.advance(Duration::MAX);
             }
-            let sum: f32 = tracer.pixels.iter().map(|p| p.color[1] / p.count).sum();
-            let mean = sum / tracer.pixels.len() as f32;
+            let sum: f32 = tracer.render.pixels().iter().map(|p| p.color[1] / p.count).sum();
+            let mean = sum / tracer.render.pixels().len() as f32;
             assert!((low..high).contains(&mean), "metal {metallic}, rugosidad {roughness}: {mean}");
         }
     }
@@ -556,7 +356,7 @@ mod tests {
         }
         let image = |away: f32| {
             let t = tracer(&scene, camera(3.0 * away, 0.1 / away), 48, 96);
-            t.pixels.iter().map(|p| p.color[1] / p.count).collect::<Vec<_>>()
+            t.render.pixels().iter().map(|p| p.color[1] / p.count).collect::<Vec<_>>()
         };
         // Desde 64 y 256 veces más lejos ya no queda perspectiva que las distinga.
         let (near, far) = (image(64.0), image(256.0));
@@ -591,7 +391,7 @@ mod tests {
             scene.world.sun_elevation = 0.0;
             scene.world.sky_strength = 0.0;
             let t = tracer(&scene, camera(2.0, 0.3), 16, 64);
-            t.pixels.iter().map(|p| p.color[1] / p.count).sum::<f32>() / 256.0
+            t.render.pixels().iter().map(|p| p.color[1] / p.count).sum::<f32>() / 256.0
         };
         for mesh in [&Arc::new(flat), &mapped] {
             let base = light(mesh, None, 1.0, None);
@@ -606,10 +406,81 @@ mod tests {
         assert!((half / light(&mapped, None, 0.502, None) - 1.0).abs() < 0.01);
     }
 
+    /// Lo que sale de los nodos ilumina igual que lo mismo puesto en el panel.
+    #[test]
+    fn nodes_match_the_same_material_set_by_hand() {
+        use edilpir_scene::{Material, Node};
+        const NONE: u32 = u32::MAX;
+        let node = |op, values: &[f32]| {
+            let mut all = [0.0; 12];
+            all[..values.len()].copy_from_slice(values);
+            Node { op, mode: 0, links: [NONE; 6], values: all, at: [0.0; 2] }
+        };
+        let base = Material { color: [0.3, 0.6, 0.2], roughness: 0.4, emission: 0.8, ..Material::default() };
+        let image = |nodes: &[Node], material: Material, turn: f32| {
+            let mut scene = Scene::default();
+            let o = scene.add("Bola", Arc::new(sphere(1.0, 64, 32)), true);
+            (o.material, o.transform.rotation.z) = (material, turn);
+            o.set_nodes(nodes).unwrap();
+            let t = tracer(&scene, camera(4.0, 0.3), 24, 16);
+            t.render.pixels().iter().map(|p| p.color).collect::<Vec<_>>()
+        };
+        let plain = image(&[], base, 0.0);
+        // Una salida conectada a un color fijo.
+        let linked = |output: usize, value: [f32; 3]| {
+            let mut end = node(0, &[0.0]);
+            end.links[output] = 0;
+            image(&[node(2, &value), end], base, 0.0)
+        };
+        assert!(linked(0, base.color) == plain);
+        for (output, wanted) in [
+            (0, Material { color: [0.9, 0.1, 0.1], ..base }),
+            (1, Material { roughness: 0.75, ..base }),
+            (2, Material { metallic: 1.0, ..base }),
+            (3, Material { emission: 0.4, ..base }),
+            (4, Material { glass: 1.0, ..base }),
+        ] {
+            let value = [wanted.color, [0.75; 3], [1.0; 3], [0.5; 3], [1.0; 3]][output];
+            let (nodes, hand) = (linked(output, value), image(&[], wanted, 0.0));
+            let apart = nodes.iter().zip(&hand).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs()));
+            assert!(apart.fold(0.0, f32::max) < 0.02 && hand != plain, "salida {output}");
+        }
+        // Un relieve que sube por igual inclina la superficie entera.
+        let light = |slope: f32, mapped: bool| {
+            let mut scene = Scene::default();
+            let mut mesh = edilpir_geometry::EditMesh::from(&edilpir_geometry::plane(4.0));
+            mesh.unwrap(&[0], edilpir_geometry::Unwrap::Box);
+            let mesh = mesh.to_mesh().unwrap();
+            // Cuánto cambia U por unidad de X.
+            let (uv, at) = (mesh.uvs().unwrap()[0], mesh.triangles()[0].map(|i| mesh.positions()[i as usize].x));
+            let k = (0..3).find(|&k| at[k] != at[(k + 1) % 3]).unwrap();
+            let rate = (uv[(k + 1) % 3][0] - uv[k][0]) / (at[(k + 1) % 3] - at[k]);
+            let o = scene.add("Plano", Arc::new(mesh), false);
+            o.material.roughness = 1.0;
+            o.material.mapped = mapped;
+            o.transform.rotation.x = std::f32::consts::FRAC_PI_2;
+            // Solo cuenta X, y 0,2126 es lo que pesa el rojo.
+            let wide = if mapped { rate } else { 1.0 };
+            let mut end = node(0, &[slope]);
+            end.links[5] = 0;
+            let place = node(3, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 / 0.2126 / wide, 0.0, 0.0]);
+            o.set_nodes(&[place, end]).unwrap();
+            (scene.world.sun_azimuth, scene.world.sun_elevation) = (std::f32::consts::FRAC_PI_4, 0.0);
+            scene.world.sky_strength = 0.0;
+            let t = tracer(&scene, camera(2.0, 0.3), 16, 64);
+            t.render.pixels().iter().map(|p| p.color[1] / p.count).sum::<f32>()
+        };
+        for mapped in [false, true] {
+            let flat = light(0.0, mapped);
+            let [toward, away] = [-0.577, 0.577].map(|slope| light(slope, mapped) / flat);
+            assert!((toward - 1.366).abs() < 0.05 && (away - 0.366).abs() < 0.05, "{toward} {away}");
+        }
+    }
+
     /// Un cristal sin color no absorbe: reparte la luz, pero no se pierde.
     #[test]
     fn glass_conserves_energy_and_metal_hides_it() {
-        for (roughness, smooth) in [(0.0, true), (0.0, false), (0.4, true)] {
+        for (roughness, smooth) in [(0.0, true), (0.0, false), (0.2, true), (0.4, true), (0.8, true)] {
             let mut scene = Scene::default();
             let ball = scene.add("Bola", Arc::new(sphere(1.0, 128, 64)), smooth);
             ball.material.color = [1.0; 3];
@@ -617,15 +488,13 @@ mod tests {
             ball.material.roughness = roughness;
             let mut tracer = tracer(&scene, camera(5.0, 0.1), 32, 0);
             let one = [1.0; 3];
-            tracer.light =
-                Light { sun: [0.0; 3], zenith: one, horizon: one, ground: one, ..tracer.light };
+            *tracer.render.light_mut() = Light { sun: [0.0; 3], zenith: one, horizon: one, ground: one, ..*tracer.render.light_mut() };
             while tracer.passes() < 128 {
                 tracer.advance(Duration::MAX);
             }
-            let sum: f32 = tracer.pixels.iter().map(|p| p.color[1] / p.count).sum();
-            let mean = sum / tracer.pixels.len() as f32;
-            let low = if roughness > 0.0 { 0.93 } else { 0.98 };
-            assert!((low..1.01).contains(&mean), "rugosidad {roughness}, {smooth}: {mean}");
+            let sum: f32 = tracer.render.pixels().iter().map(|p| p.color[1] / p.count).sum();
+            let mean = sum / tracer.render.pixels().len() as f32;
+            assert!((0.98..1.01).contains(&mean), "rugosidad {roughness}, {smooth}: {mean}");
         }
     }
 
@@ -644,7 +513,7 @@ mod tests {
         }
         // La cámara está entre el cristal y la pared.
         let mut tracer = tracer(&scene, camera(0.8, 0.05), 16, 0);
-        tracer.light = Light {
+        *tracer.render.light_mut() = Light {
             sun_direction: [0.0, 0.0, 1.0],
             sun: [2.0; 3],
             zenith: [0.0; 3],
@@ -654,8 +523,8 @@ mod tests {
         while tracer.passes() < 32 {
             tracer.advance(Duration::MAX);
         }
-        let n = tracer.pixels.len() as f32;
-        [0, 1, 2].map(|c| tracer.pixels.iter().map(|p| p.color[c] / p.count).sum::<f32>() / n)
+        let n = tracer.render.pixels().len() as f32;
+        [0, 1, 2].map(|c| tracer.render.pixels().iter().map(|p| p.color[c] / p.count).sum::<f32>() / n)
     }
 
     #[test]
@@ -687,7 +556,7 @@ mod tests {
         (view.eye.x, view.eye.y) = (0.5, 0.5);
         let tracer = tracer(&scene, view, 32, 8);
         move |x, y| {
-            let p = &tracer.pixels[(y * 32.0) as usize * 32 + (x * 32.0) as usize];
+            let p = &tracer.render.pixels()[(y * 32.0) as usize * 32 + (x * 32.0) as usize];
             p.albedo.map(|a| (a / p.count * 255.0).round() as u8)
         }
     }
@@ -719,7 +588,7 @@ mod tests {
         wall.material.color = [0.0, 0.5, 0.0];
         wall.material.roughness = 1.0;
         let mut tracer = tracer(&scene, camera(4.0, 0.05), 16, 0);
-        tracer.light = Light {
+        *tracer.render.light_mut() = Light {
             sun_direction: vec3(0.0, 0.6, 0.8).to_array(),
             sun: [2.0; 3],
             zenith: [0.0; 3],
@@ -729,8 +598,8 @@ mod tests {
         while tracer.passes() < 64 {
             tracer.advance(Duration::MAX);
         }
-        let n = tracer.pixels.len() as f32;
-        let mean = |c: usize| tracer.pixels.iter().map(|p| p.color[c] / p.count).sum::<f32>() / n;
+        let n = tracer.render.pixels().len() as f32;
+        let mean = |c: usize| tracer.render.pixels().iter().map(|p| p.color[c] / p.count).sum::<f32>() / n;
         // Restar un canal negro elimina el brillo, que es igual en todos salvo F0.
         let expected = 0.5 * 0.96 * 2.0 * 0.8 / std::f32::consts::PI;
         assert!((mean(1) - mean(0) - expected).abs() < 0.01, "{} != {expected}", mean(1) - mean(0));
@@ -754,7 +623,7 @@ mod tests {
         // de rayos por el centro del píxel solo en su presencia o ausencia.
         let tracer = tracer(&scene, view, size, 1);
         let mut disagreements = 0;
-        for (i, pixel) in tracer.pixels.iter().enumerate() {
+        for (i, pixel) in tracer.render.pixels().iter().enumerate() {
             let to = |v: usize| (v as f32 + 0.5) / size as f32 * 2.0 - 1.0;
             let d = view.forward
                 + view.right * (to(i % size) * 0.5)
@@ -776,7 +645,7 @@ mod tests {
         }
         // Solo pueden diferir los píxeles de silueta, por el desplazamiento
         // aleatorio del rayo dentro del píxel.
-        assert!(disagreements < tracer.pixels.len() / 25, "{disagreements} píxeles distintos");
+        assert!(disagreements < tracer.render.pixels().len() / 25, "{disagreements} píxeles distintos");
     }
 
     #[test]
@@ -790,7 +659,7 @@ mod tests {
         while sliced.passes() < 2 {
             sliced.advance(Duration::ZERO);
         }
-        assert_eq!(whole.pixels, sliced.pixels);
+        assert_eq!(whole.render.pixels(), sliced.render.pixels());
     }
 
     #[test]
@@ -807,7 +676,7 @@ mod tests {
         t.set_scene(&scene);
         t.set_view(camera(4.0, 0.5), 48, 48);
         t.advance(Duration::MAX);
-        assert_eq!(t.pixels, direct.pixels);
+        assert_eq!(t.render.pixels(), direct.render.pixels());
     }
 
     #[test]
@@ -840,7 +709,7 @@ mod tests {
                 t.set_scene(&scene);
                 t.set_view(camera(4.0, 0.5), 64, 64);
                 (0..16).for_each(|_| assert!(t.advance(Duration::MAX)));
-                t.pixels.iter().map(|p| p.color[1] / p.count).sum::<f32>() / 4096.0
+                t.render.pixels().iter().map(|p| p.color[1] / p.count).sum::<f32>() / 4096.0
             })
             .collect();
         assert!(means.iter().all(|m| (m - means[0]).abs() < 0.005), "{means:?}");
@@ -877,13 +746,12 @@ mod tests {
             }
             let measure = |sampled: bool| {
                 let mut t = tracer(&scene, camera(3.0, 0.2), 32, 0);
-                assert!(!t.lamps.is_empty());
+                assert!(t.render.lamp_count() > 0);
                 if !sampled {
-                    t.lamps.clear();
-                    t.instances.iter_mut().for_each(|i| i.light_density = 0.0);
+                    t.render.forget_lamps();
                 }
                 let mean = |t: &PathTracer| -> Vec<f64> {
-                    t.pixels.iter().map(|p| (p.color[1] / p.count) as f64).collect()
+                    t.render.pixels().iter().map(|p| (p.color[1] / p.count) as f64).collect()
                 };
                 while t.passes() < 16 {
                     t.advance(Duration::MAX);
@@ -948,7 +816,7 @@ mod tests {
             edilpir_raster::Renderer::new(Arc::new(Pool::new(4)))
                 .render(&[instance], &view, options, &mut drawn);
             let (mut light, mut dark, mut wrong) = (0, 0, 0);
-            for (pixel, color) in traced.pixels.iter().zip(drawn.pixels()) {
+            for (pixel, color) in traced.render.pixels().iter().zip(drawn.pixels()) {
                 // Solo donde no hay un borde dentro del píxel. El fondo no es gris.
                 if color >> 16 & 255 != color & 255 {
                     continue;

@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 20, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 23, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -34,11 +34,11 @@ Edilpir es multilenguaje, con una lista cerrada: Zig, Rust, C, Fortran, ensambla
 
 | Lenguaje | Papel | Estado |
 |---|---|---|
-| Zig | **Núcleo.** Hoy: matemáticas, mallas, rasterizador, path tracing, animación, esqueletos, escultura, imágenes (PNG y JPEG), formato `.edil`, escena, historial, física, reparto entre hilos, árbol de cajas del render, sólidos, luz del cielo, OBJ, controles de la interfaz, todos los paneles y parte del editor (cámara, herramientas y selección) | En uso y creciendo |
-| Rust | Los modos del editor, ventana, glTF y entrada segura al núcleo | En uso; se irá sustituyendo |
+| Zig | **Núcleo.** Hoy: matemáticas, mallas, rasterizador, path tracing, animación, esqueletos, escultura, imágenes (PNG y JPEG), formato `.edil`, escena, historial, física, reparto entre hilos, render completo, sólidos, luz del cielo, OBJ, controles de la interfaz, todos los paneles y buena parte del editor (cámara, herramientas, selección, pinceles, huesos y contornos) | En uso y creciendo |
+| Rust | El documento abierto y el reparto de órdenes del editor, ventana, glTF y entrada segura al núcleo | En uso; se irá sustituyendo |
 | C | Reducción de ruido y conversión de color | En uso |
-| Fortran | Patrones de medida en doble precisión: el cielo (`tools/cielo.f90`) y la luz que devuelven los metales rugosos (`tools/metal.f90`) | En uso desde la revisión 20. Es opcional: para compilar Edilpir no hace falta |
-| Assembly | Suma de comprobación (CRC-32) de los PNG | En uso desde la revisión 12, en x86-64. Se añade donde gane en un benchmark |
+| Fortran | Patrones de medida en doble precisión: el cielo (`tools/cielo.f90`), la luz que devuelven los metales rugosos (`tools/metal.f90`) y la que conserva el vidrio esmerilado (`tools/vidrio.f90`), estos dos con las mismas fórmulas (`tools/microfacetas.f90`) | En uso desde la revisión 20. Es opcional: para compilar Edilpir no hace falta |
+| Assembly | Suma de comprobación (CRC-32) de los PNG y, con AVX2, la parte más repetida de la reducción de ruido | En uso desde la revisión 12, en x86-64. Se añade donde gane en un benchmark |
 | Free Pascal | Revisor de proyectos `.edil` (`tools/revisor.pas`): lee el formato por su cuenta y vigila al lector y al escritor principales | En uso desde la revisión 19. Es opcional: para compilar Edilpir no hace falta |
 
 **Excluidos:** C++, Python y TypeScript.
@@ -86,9 +86,20 @@ En la revisión 20 pasan a Zig los sólidos, que estaban en C++, y la luz del ci
 
 El lector de JSON se queda en Rust: trabaja con árboles pequeños y no ganaría nada.
 
+En la revisión 21 pasa a Zig toda la organización del render (`render.zig`): colocar los objetos, elegir qué lámparas muestrear, repartir las baldosas, acumular las pasadas y encadenar los filtros. En Rust solo queda guardar los árboles de las mallas y prepararlos en segundo plano. Las imágenes sin filtrar salieron idénticas, bit a bit, a las de antes del traslado. Lo que cambia es el método:
+
+- **Colocar los objetos y repartir la luz entre los triángulos de las lámparas** se hace entre todos los hilos.
+- **Elegir una lámpara** entre un millón de triángulos ya no exige buscar por mitades en toda la lista: una guía dice por dónde empezar.
+- **Al mover la cámara** ya no se borra la imagen anterior: la primera muestra escribe encima.
+- **Reducción de ruido.** Cada fila se convierte una vez y no veinticinco, los datos van en 16 bits con AVX2 y la suma de los 25 vecinos está en ensamblador (`taps.S`), que la mantiene entera en registros. La imagen cambia como mucho en 2 niveles de 255. En los demás procesadores hace lo mismo una versión en C.
+
 La selección del modo edición se comparó con la anterior en 7500 acciones al azar sobre cinco mallas: los mismos elementos elegidos y las mismas marcas. La física nació ya en Zig. Los paneles se compararon en 8800 acciones al azar: la misma imagen y el mismo documento, bit a bit, tras cada una.
 
 **Fronteras.** Entre lenguajes se usa la ABI de C, con datos contiguos. La entrada no se copia; las mallas nuevas se copian una vez al volver. Las llamadas se hacen por baldosas o grupos de filas, nunca por elemento. Los núcleos se compilan para x86-64 básico y para AVX2, y se elige al arrancar.
+
+En la revisión 22 pasan a Zig las pinceladas de escultura y de pesos (`stroke.zig`), que ahora comparten el mismo recorrido, y el dibujo y la selección de huesos (`rig.zig`). El pincel de arrastrar ya solo toca los vértices de su zona. Con un millón de triángulos, alternando los dos programas, cada pincel tarda entre un 5 y un 35 % menos por fotograma, según la pasada.
+
+En la revisión 23 se quita lo que estaba escrito dos veces, sin que cambie ni un píxel: la vista y el render comparten la descripción de las superficies (`look.zig`) y su color (`shader.zig`), los dos programas de medida comparten sus fórmulas, y las barras y los menús, sus acciones. Los nodos de los materiales ya nacen en Zig.
 
 ## 4. Dependencias externas
 
@@ -111,29 +122,36 @@ Estado actual: **ninguna** aparte de la biblioteca estándar de Rust y las bibli
 | `crates/kernels/native/icons.zig` | Zig | Núcleo: iconos, descritos con trazos y dibujados a cualquier tamaño |
 | `crates/kernels/native/gizmo.zig` | Zig | Núcleo: flechas, aros y cubos para transformar, y bola de ejes |
 | `crates/kernels/native/bars.zig`, `side.zig` | Zig | Núcleo: barra superior, herramientas, barra de estado y panel derecho con sus páginas |
+| `crates/kernels/native/render.zig`, `stage.zig` | Zig | Núcleo: organización del render, con la colocación de los objetos, las lámparas, las pasadas y los filtros |
 | `crates/kernels/native/bvh.zig`, `nodes.zig` | Zig | Núcleo: construcción del árbol de cajas del render, entre todos los hilos |
 | `crates/kernels/native/physics.zig`, `collide.zig` | Zig | Núcleo: telas, cuerpos rígidos, obstáculos, viento y distancia a una malla |
 | `crates/kernels/native/view.zig`, `select.zig` | Zig | Núcleo: cámara, herramientas del ratón y selección del modo edición |
-| `crates/kernels/native/crc.S` | Assembly | Núcleo: CRC-32 |
+| `crates/kernels/native/crc.S`, `taps.S` | Assembly | Núcleo: CRC-32 y suma de vecinos de la reducción de ruido |
+| `crates/kernels/native/image.c` | C | Núcleo: reducción de ruido y conversión de color |
+| `crates/kernels/native/shape.zig` | Zig | Núcleo: torcer, afinar, doblar y relieve de ruido |
 | `crates/kernels/native/skeleton.zig` | Zig | Núcleo: posturas, reparto de la malla entre huesos, pincel de pesos, deformación y cadenas que siguen a un punto |
 | `crates/kernels/native/project.zig` | Zig | Núcleo: lectura y escritura de `.edil` |
 | `crates/kernels/native/picture.zig`, `jpeg.zig`, `compress.zig` | Zig | Núcleo: PNG, JPEG, compresión, niveles de detalle y relieve |
 | `crates/kernels/native/sculpt.zig` | Zig | Núcleo: pinceles y detalle dinámico (partir, unir y girar aristas) |
+| `crates/kernels/native/stroke.zig`, `rig.zig` | Zig | Núcleo: pinceladas de escultura y de pesos, y dibujo y selección de huesos |
+| `crates/kernels/native/outline.zig` | Zig | Núcleo: contorno con líneas de las piezas que cortan a otras |
 | `crates/kernels/native/raster.zig` | Zig | Núcleo: rasterizador por baldosas, dibujos e imágenes, contorno, cuadrícula, líneas y puntos |
 | `crates/kernels/native/math.zig` | Zig | Núcleo: vectores, giros e inversas |
 | `crates/kernels/native/geometry.zig` | Zig | Núcleo: edición de polígonos, coordenadas UV, modificadores, primitivas y subdivisión (Catmull-Clark y Loop) |
 | `crates/kernels/native/solid.zig` | Zig | Núcleo: suma, resta e intersección de sólidos |
 | `crates/kernels/native/sky.zig` | Zig | Núcleo: luz del cielo y del sol a través de la atmósfera |
 | `crates/kernels/native/obj.zig`, `unique.zig` | Zig | Núcleo: lectura y escritura de OBJ, y vértices repetidos |
-| `crates/kernels/native/trace.zig` | Zig | Núcleo: trazado de caminos y materiales |
-| `tools/cielo.f90`, `metal.f90` | Fortran | Programas aparte: patrón de medida del cielo y tabla de los metales rugosos |
+| `crates/kernels/native/shader.zig`, `look.zig` | Zig | Núcleo: color y material de cada punto, con sus imágenes, dibujos y nodos; lo usan la vista y el render |
+| `crates/kernels/native/graph.zig` | Zig | Núcleo: panel de nodos y materiales hechos |
+| `crates/kernels/native/trace.zig`, `glass.zig` | Zig | Núcleo: trazado de caminos; la tabla del vidrio la escribe `tools/vidrio.f90` |
+| `tools/cielo.f90`, `microfacetas.f90`, `metal.f90`, `vidrio.f90` | Fortran | Programas aparte: patrón de medida del cielo y tablas de los metales rugosos y del vidrio esmerilado |
 | `tools/revisor.pas` | Free Pascal | Programa aparte: comprueba y resume un `.edil` sin usar nada del núcleo |
 | `crates/geometry` | Rust | Guarda las mallas y ofrece las operaciones del núcleo |
 | `crates/scene` | Rust | Entrada segura a la escena del núcleo, materiales, esqueletos y simulación en segundo plano |
 | `crates/exchange` | Rust | Importar y exportar glTF, con lector de JSON propio, y los materiales de OBJ |
 | `crates/raster` | Rust | Cámara, imagen y reparto del rasterizador entre los hilos |
-| `crates/kernels` | Zig, C y Rust | Reducción de ruido, tono y entrada segura al núcleo |
-| `crates/pathtrace` | Rust | Preparación de la escena, acumulación progresiva y muestreo de lámparas |
+| `crates/kernels/src` | Rust | Entrada segura al núcleo |
+| `crates/pathtrace` | Rust | Guarda los árboles de las mallas y los prepara en segundo plano |
 | `crates/ui` | Rust | Entrada segura a los controles del núcleo |
 | `crates/platform` | Rust | Ventana, entrada, diálogos y tipografía; hoy, Windows |
 | `crates/app` | Rust | Editor y herramienta de consola |
@@ -147,7 +165,7 @@ Son difíciles de añadir después porque afectan a todo.
 - **Deshacer y rehacer: resuelto.** Cada paso guarda la escena completa; lo que no cambia se comparte. Se conservan 200 pasos y hasta 512 MB.
 - **Identificadores estables: resuelto.** Los objetos se referencian por identificador.
 - **Formato versionado: resuelto.** `.edil` va por bloques con CRC-32, ignora los que no conoce, lee los archivos de la versión 1 y se guarda sin arriesgar el archivo anterior. Falta la carga parcial.
-- **Grafo de dependencias: pendiente.** Hará falta para los nodos y para animar propiedades que dependan de otras.
+- **Grafo de dependencias: pendiente.** Los nodos de un material no lo necesitan, porque no salen de su objeto. Hará falta para animar propiedades que dependan de otras.
 - **Automatización.** Sin Python, los usuarios necesitan otra vía. Candidato principal: extensiones WebAssembly sobre una API estable, por aislamiento y por admitir varios lenguajes. Decisión pendiente.
 - **Licencia.** Decidida: GPL, versión 3 o posterior. Quien distribuya Edilpir, o algo hecho con su código, debe ofrecer también el código fuente con la misma licencia.
 
@@ -155,7 +173,7 @@ Son difíciles de añadir después porque afectan a todo.
 
 Se busca la comodidad de los programas profesionales, con diseño propio. Todo se dibuja por CPU, incluidos los iconos: no hay ningún archivo de imagen.
 
-- **Una acción se escribe una vez.** Su nombre, su dibujo, su atajo y lo que hace están en una sola lista. De ella salen los menús, el del botón derecho y el buscador, así que no pueden contradecirse. Las barras repiten todavía unos pocos nombres.
+- **Una acción se escribe una vez.** Su nombre, su dibujo, su atajo y lo que hace están en una sola lista. De ella salen los menús, el del botón derecho y el buscador, así que no pueden contradecirse. Las barras las toman también de ahí.
 - **Con un menú abierto, lo de debajo no ve el ratón.** Pulsar fuera solo lo cierra.
 - **Las pruebas usan los controles por su nombre**, no por su posición: buscan dónde se ha dibujado «Cubo» y pulsan ahí. Se puede mover un botón sin romperlas.
 - **Todo arrastre es un solo paso de deshacer**, también el de una flecha de la vista. Agarrarla sin arrastrar cuenta como un clic normal.
@@ -172,6 +190,26 @@ Unir, restar y dejar lo común trabajan sobre las mallas, no sobre superficies e
 - El redondeo deja a veces rendijas sin anchura o láminas sin grosor, y se cierran o se funden con su vecina. Si aun así queda una arista abierta, se aparta el segundo cuerpo una distancia que no se nota y se repite, hasta cuatro veces.
 - En más de 150 000 operaciones al azar encadenadas, la mitad con cuerpos que se tocan a ras, ninguna dejó aristas abiertas ni un volumen equivocado.
 - En mallas de cientos de miles de caras puede quedar alguna arista con más de dos caras. No se nota, salvo al biselarla.
+
+**Sin aplicar: resuelto** en la revisión 22. La pieza guarda a quién corta y cómo, y no al revés: así un objeto admite muchas, y borrar, copiar o soltar una no obliga a tocar a los demás.
+
+- El documento nunca cambia. El resultado se calcula sobre la copia de la escena que se enseña, como la física, y se guarda mientras no se mueva nada de lo que lo determina.
+- Una pieza puede tener las suyas: se resuelve primero la más alejada. Si se cortan en círculo, no se aplica ninguna.
+- De una pieza solo se ven sus esquinas y su silueta, por encima de todo, y se elige pulsando en ellas.
+- En el archivo es un bloque `SOLI` que las versiones anteriores se saltan.
+- La física usa la malla sin cortar.
+
+### Nodos de los materiales
+
+Un material puede calcularse con hasta 48 nodos: ruido, celdas, ondas, ladrillos, degradados, mezclas y cuentas, conectados a color, rugosidad, metal, emisión, vidrio y relieve.
+
+- **Se guardan ya en orden.** Cada nodo solo usa los anteriores y el último es el resultado. Así no puede haber círculos, y calcularlos es recorrer la lista una vez. Al conectar, el panel la reordena.
+- **Todos dan tres números**: un color, un sitio, o tres veces la misma cantidad. Se puede conectar cualquier salida con cualquier entrada.
+- **Se calcula solo lo que hace falta.** La vista pide el color; el render, además, el resto; y el relieve, aparte, porque se mide en tres puntos.
+- **Nada absurdo llega al render.** Las salidas se limitan a su rango, y una división por cero da cero. Se prueba con miles de grafos al azar y valores extremos.
+- Un material sin nodos no pasa por nada de esto: da la misma imagen que antes y tarda lo mismo.
+- En el archivo es un bloque `NODO` que las versiones anteriores se saltan. El revisor en Pascal lo comprueba por su cuenta.
+- **Falta** agrupar nodos, animar sus valores y ver el relieve en la vista de trabajo.
 
 ### Física
 
@@ -210,7 +248,10 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 34 M muestras/s |
 | Preparar el BVH de 1 M de triángulos | Sin fijar | 0,20 a 0,26 s | 0,10 a 0,11 s |
 | Preparar el BVH de 9 M de triángulos | Sin fijar | 1,9 a 2,2 s | 1,0 a 1,1 s |
-| Reducción de ruido a 720p | Sin fijar | 56 ms | 42 a 56 ms |
+| Reducción de ruido a 720p | Sin fijar | 57 a 62 ms | 34 a 40 ms |
+| Colocar 50 000 objetos en el render | Sin fijar | 35 a 37 ms | 24 a 30 ms |
+| Preparar una lámpara de 1 M de triángulos | Sin fijar | 37 a 55 ms | 19 a 22 ms |
+| Relieve de ruido en 263 000 vértices | Sin fijar | No existía | 31 ms |
 | Recalcular el cielo al mover el sol | Sin fijar | 85 ms | 0,7 ms |
 | Recalcular el cielo al cambiar la bruma | Sin fijar | 85 ms | 15 ms |
 | Error mayor del cielo con el sol en el horizonte | Sin fijar | 22,6 % | 0,7 % |
@@ -228,6 +269,7 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Guardar un OBJ de 500 000 caras | Sin fijar | 261 ms | 93 a 96 ms |
 | Abrir un GLB de 500 000 caras | Sin fijar | 138 ms | 85 ms |
 | Luz que devuelve un metal del todo rugoso | 100 % | 31 % | Más del 98 % |
+| Luz que conserva una bola de vidrio de rugosidad 0,4 | 100 % | Más del 93 % | Más del 98 % |
 | Extruir la malla de 245 000 caras, solo la operación | Sin fijar | 501 ms | 29 ms |
 | Biselar 5000 aristas de esa malla | Sin fijar | 411 ms | 40 ms |
 | Repartir la imagen por trozos en esa malla | Sin fijar | 1413 ms | 88 ms |
@@ -254,6 +296,7 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 Cómo leer estos datos:
 
 - Las filas de escultura, esqueletos, path tracing, cielo, edición, sólidos, archivos y tamaño se han medido en la fecha indicada con la revisión 20. Las demás vienen de la revisión anterior.
+- Las cuatro filas que van desde la reducción de ruido hasta el relieve son de la revisión 21, con otro programa pesado abierto y el equipo en modo de ahorro. En las tres primeras, el antes y el ahora se midieron alternando los dos programas en esas mismas condiciones, así que sirven para compararlos entre sí, no con las demás filas.
 - La RAM es la memoria física del proceso, medida en la ventana real de 1440 × 900.
 - Los FPS son medianas y miden solo el rasterizado de un toro con color plano, sin interfaz ni copia a la ventana.
 - Una muestra es un camino completo desde un píxel, con hasta 8 rebotes.
@@ -270,13 +313,13 @@ Límites conocidos:
 - Los huesos deforman con mezcla lineal: los giros muy grandes estrechan la articulación. El reparto automático puede dejar pequeñas abolladuras en axilas e ingles, que se corrigen pintando.
 - Pintar pesos con un millón de triángulos se queda en el límite de la meta de 33 ms por fotograma.
 - La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
-- La reducción de ruido solo va 3,3 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
+- La reducción de ruido solo va entre 4 y 5 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
 
 ## 8. Calidad
 
 - `edilpir-stress` prueba escenas enormes, uso aleatorio y archivos dañados. Cada fallo que encuentra se corrige y, si es posible, queda cubierto por una prueba automática.
 - El revisor en Pascal y el lector principal se comparan con archivos a los que se cambian datos y se les rehace el CRC, para que solo se note leyendo lo que dicen. En más de 60 000 archivos coincidieron siempre en cuáles valen.
-- El cielo se compara con un patrón escrito aparte en Fortran, en doble precisión y con muchos más pasos, para ocho alturas del sol y brumas. Los metales rugosos se comprueban con una esfera dentro de un horno: tiene que devolver toda la luz que recibe.
+- El cielo se compara con un patrón escrito aparte en Fortran, en doble precisión y con muchos más pasos, para ocho alturas del sol y brumas. Los metales rugosos y el vidrio esmerilado se comprueban con una esfera dentro de un horno: tiene que devolver toda la luz que recibe. La tabla del vidrio se comparó, entre sus puntos, con la cuenta exacta: se aparta un 0,2 a un 0,6 % de media y, con índices casi iguales a 1 y mirando al ras, hasta un 9 %.
 - Las pruebas cubren sobre todo lo que falla en silencio: cobertura exacta de píxeles, recorte, concurrencia y archivos dañados.
 - Los `.glb` exportados se comprueban con un verificador propio de la especificación de glTF 2.0, independiente del importador.
 - La importación de esqueletos se comprueba contra la fórmula de la norma con un esqueleto hecho a la manera de otros programas (ejes propios, escala de 0,01, huesos sin orden). Aún no se ha probado con archivos reales de otros programas.
@@ -314,8 +357,8 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Bisel redondeado con varios segmentos
 - [x] Corte recto (cuchillo)
 - [x] Modificadores no destructivos: espejo, suavizado y repetición
-- [x] Unir, restar y cortar sólidos
-- [x] Más modificadores: redondear, dar grosor, torcer, afinar y copiar en corona
+- [x] Unir, restar y cortar sólidos, también sin aplicarlos
+- [x] Más modificadores: redondear, dar grosor, torcer, afinar, doblar, relieve y copiar en corona
 - [ ] Ventana en Linux
 
 ### 0.3: dar aspecto
@@ -335,6 +378,7 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Exportar la animación como secuencia de imágenes
 - [x] Animación de objetos en glTF
 - [x] Escultura: inflar, suavizar, arrastrar, aplanar y pellizcar, con simetría
+- [x] Pinceles de capas y de surco
 - [x] Escultura con detalle que se crea bajo el pincel
 - [x] Curvas de animación editables
 - [x] Matemáticas y geometría en el núcleo en Zig
@@ -353,11 +397,14 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Vista ortográfica
 - [x] Cuatro vistas a la vez
 - [x] Sólidos, cielo y OBJ en el núcleo en Zig
-- [ ] Modos del editor y ventana en el núcleo en Zig
+- [x] Organización del render en el núcleo en Zig
+- [x] Pinceladas, pesos y huesos en el núcleo en Zig
+- [x] Nodos de los materiales
+- [ ] Resto del editor y ventana en el núcleo en Zig
 
 ### Después
 
-El orden se decidirá según el uso real: nodos, modificador de sólidos que no se aplique hasta el final, pelo y partículas, macOS y ARM64 optimizado, extensiones, composición y vídeo.
+El orden se decidirá según el uso real: pelo y partículas, macOS y ARM64 optimizado, extensiones, composición y vídeo.
 
 El **CAD** se tratará casi como otro producto. Necesita un núcleo de sólidos exactos (B-rep) y un solucionador de restricciones, muy distintos de las mallas.
 

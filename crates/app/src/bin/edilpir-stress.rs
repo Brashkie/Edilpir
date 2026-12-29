@@ -7,7 +7,7 @@ use edilpir_geometry::{Mesh, Solid, cube, cylinder, sphere, torus};
 use edilpir_math::vec3;
 use edilpir_kernels::{sky::Air, tasks::Pool};
 use edilpir_platform::{Button, Event, Key, Modifiers, memory_use};
-use edilpir_scene::{Physics, PhysicsKind, Bone, Curves, Side, Maps, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
+use edilpir_scene::{Physics, PhysicsKind, Bone, Curves, Side, Maps, Node, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -308,13 +308,32 @@ fn big_exchange(n: u32) {
     let _ = std::fs::remove_dir_all(folder);
 }
 
-/// Modo edición: lo que tarda cada fotograma al mover y extruir toda la malla.
-fn big_edit(n: u32) {
+/// Un editor con un toro de `n * n` triángulos, elegido.
+fn big_torus(n: u32) -> Editor {
     let mut scene = Scene::default();
     let id = scene.add("Toro", Arc::new(torus(1.0, 0.4, n, n / 2)), true).id;
     let mut editor = Editor::new(scene);
     editor.document.select(Some(id));
     draw(&mut editor);
+    editor
+}
+
+/// Lo que tarda cada fotograma de una pincelada de lado a lado, sobre la parte de delante.
+fn long_stroke(editor: &mut Editor) -> f64 {
+    let (mut x, y) = (560, 560);
+    editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
+    let step = median(|| {
+        x += 12;
+        mouse(editor, x, y);
+        draw(editor);
+    });
+    editor.event(Event::MouseUp { button: Button::Left, x, y });
+    step
+}
+
+/// Modo edición: lo que tarda cada fotograma al mover y extruir toda la malla.
+fn big_edit(n: u32) {
+    let mut editor = big_torus(n);
     let start = Instant::now();
     editor.event(Event::Key(Key::Tab, Modifiers::default()));
     draw(&mut editor);
@@ -346,42 +365,23 @@ fn big_edit(n: u32) {
 
 /// Escultura: lo que tarda cada fotograma de una pincelada que no para.
 fn big_sculpt(n: u32) {
-    let mut scene = Scene::default();
-    let id = scene.add("Toro", Arc::new(torus(1.0, 0.4, n, n / 2)), true).id;
-    let mut editor = Editor::new(scene);
-    editor.document.select(Some(id));
-    draw(&mut editor);
+    let mut editor = big_torus(n);
     let start = Instant::now();
     key(&mut editor, 'E');
     let enter = start.elapsed().as_secs_f64() * 1e3;
     let mut times = Vec::new();
     for (brush, name) in [('1', "inflar"), ('2', "suavizar"), ('3', "arrastrar")] {
         key(&mut editor, brush);
-        // Sobre la parte de delante del toro.
-        let (mut x, y) = (560, 560);
         let before = editor.document.scene.objects[0].mesh.clone();
-        editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
-        let step = median(|| {
-            x += 12;
-            mouse(&mut editor, x, y);
-            draw(&mut editor);
-        });
-        editor.event(Event::MouseUp { button: Button::Left, x, y });
+        let step = long_stroke(&mut editor);
         assert!(!Arc::ptr_eq(&before, &editor.document.scene.objects[0].mesh), "{name} no ha tocado la malla");
         times.push(format!("{name} {step:.1}"));
     }
     // Con detalle dinámico, cambiando además los triángulos.
     key(&mut editor, 'D');
     key(&mut editor, '1');
-    let (mut x, y) = (560, 560);
     let before = editor.document.scene.objects[0].mesh.triangles().len();
-    editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
-    let step = median(|| {
-        x += 12;
-        mouse(&mut editor, x, y);
-        draw(&mut editor);
-    });
-    editor.event(Event::MouseUp { button: Button::Left, x, y });
+    let step = long_stroke(&mut editor);
     let more = editor.document.scene.objects[0].mesh.triangles().len() as i64 - before as i64;
     times.push(format!("dinámico {step:.1} ({more:+} triángulos)"));
     println!("esculpir {:>7} triángulos entrar {enter:>5.0} ms | fotograma: {} ms", n * n, times.join(", "));
@@ -493,6 +493,27 @@ fn physics(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     }
 }
 
+/// Hace que un objeto al azar corte a otro sin aplicarlo, y a veces lo mueve encima de él.
+fn cut(editor: &mut Editor, r: &mut Random) {
+    let count = editor.document.scene.objects.len() as u32;
+    if count < 2 {
+        return;
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    let [a, b] = [0; 2].map(|_| &editor.document.scene.objects[r.next(count) as usize]);
+    let (a, b, place) = (a.id, b.id, b.transform.position);
+    editor.document.select_all([a, b]);
+    editor.event(Event::Key(Key::Char('-'), Modifiers { ctrl: false, shift: true }));
+    if r.next(2) == 0
+        && let Some(object) = editor.document.scene.get_mut(a)
+        && object.motion.is_empty()
+    {
+        object.transform.position = place;
+    }
+}
+
 /// Usa un control por su nombre: un clic, o un arrastre de `by`. Falso si no se ve.
 fn control(editor: &mut Editor, size: (u32, u32), name: &str, nth: usize, by: (i32, i32)) -> bool {
     let draw = |editor: &mut Editor| drop(editor.draw(size.0 as usize, size.1 as usize, 1.0));
@@ -513,6 +534,37 @@ fn control(editor: &mut Editor, size: (u32, u32), name: &str, nth: usize, by: (i
     true
 }
 
+/// Material de un objeto al azar: añade nodos, los conecta como caiga y los cambia.
+fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 {
+        return false;
+    }
+    let id = editor.document.scene.objects[r.next(count) as usize].id;
+    editor.document.select(Some(id));
+    edilpir_ui::watch();
+    editor.draw(size.0 as usize, size.1 as usize, 1.0);
+    if edilpir_ui::spot("Quitar todos los nodos", 0).is_none() {
+        control(editor, size, "Nodos del material", 0, (0, 0));
+    }
+    const NAMES: [&str; 18] = [
+        "Dibujo", "Color", "Colocar", "Ruido", "Celdas", "Ondas", "Cuadros", "Ladrillos", "Degradado", "Mezclar",
+        "Cuenta", "Bordes", "Madera", "Mármol", "Óxido", "Piedra", "Quitar nodo", "Quitar todos los nodos",
+    ];
+    let mut used = false;
+    for _ in 0..2 + r.next(10) {
+        used |= control(editor, size, NAMES[r.next(18) as usize], 0, (0, 0));
+        // De una salida cualquiera a otro sitio, que a veces es una entrada.
+        let kind = ["Ruido", "Degradado", "Mezclar", "Celdas", "Cuenta", "Colocar"][r.next(6) as usize];
+        let input = ["Lugar", "Valor", "Uno", "Otro", "Escala", "Color", "Relieve", "Vidrio", "Metal"][r.next(9) as usize];
+        let spots = [format!("Sale {kind}"), format!("Entra {input}")].map(|name| edilpir_ui::spot(&name, r.next(3) as usize));
+        if let [Some(a), Some(b)] = spots {
+            control(editor, size, &format!("Sale {kind}"), 0, (b.x - a.x, b.y - a.y));
+        }
+    }
+    used
+}
+
 /// Uno cualquiera de los que se ven.
 fn any_control(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     let by = if r.next(3) == 0 { (r.next(200) as i32 - 100, r.next(60) as i32 - 30) } else { (0, 0) };
@@ -525,7 +577,7 @@ fn chaos(limit: Duration, seed: u64) {
     let mut r = Random(seed);
     let mut editor = Editor::new(chaos_scene());
     let (start, mut events, mut frames, mut peak) = (Instant::now(), 0u64, 0u64, 0);
-    let (mut size, mut boned, mut moved, mut used) = ((900, 600), 0u64, 0u64, 0u64);
+    let (mut size, mut boned, mut moved, mut used, mut cuts, mut shaded) = ((900, 600), 0u64, 0u64, 0u64, 0u64, 0u64);
     while start.elapsed() < limit {
         for _ in 0..1 + r.next(6) {
             let (x, y) = (r.next(size.0 + 40) as i32 - 20, r.next(size.1 + 40) as i32 - 20);
@@ -573,6 +625,12 @@ fn chaos(limit: Duration, seed: u64) {
             if r.next(120) == 0 {
                 physics(&mut editor, &mut r, size);
             }
+            if r.next(120) == 0 {
+                cut(&mut editor, &mut r);
+            }
+            if r.next(120) == 0 {
+                shaded += materials(&mut editor, &mut r, size) as u64;
+            }
             // El panel ocupa poco: así también se prueban sus páginas.
             if r.next(25) == 0 {
                 used += any_control(&mut editor, &mut r, size) as u64;
@@ -586,6 +644,7 @@ fn chaos(limit: Duration, seed: u64) {
         frames += 1;
         let seen = editor.display();
         moved += (seen != editor.document.scene) as u64;
+        cuts += seen.objects.iter().zip(&editor.document.scene.objects).any(|(a, b)| a.hidden && !b.hidden) as u64;
         for o in &seen.objects {
             let (t, points) = (o.transform, o.mesh.positions());
             let valid = [t.position, t.rotation].iter().chain(points).all(|v| v.is_finite());
@@ -630,7 +689,7 @@ fn chaos(limit: Duration, seed: u64) {
         assert!(editor.document.redo());
     }
     assert!(editor.document.scene == end, "rehacer no devuelve la misma escena");
-    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física), {used} controles usados, pico {} MB", mb(peak));
+    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física, {cuts} con cortes), {used} controles y {shaded} materiales usados, pico {} MB", mb(peak));
 }
 
 impl Random {
@@ -684,6 +743,10 @@ fn damaged_files(limit: Duration, seed: u64) {
     cloth.physics = Physics::new(PhysicsKind::Cloth);
     let base = cloth.base().clone();
     cloth.set_pins(&base.positions()[..5]);
+    let node = |op, link| Node { op, mode: 0, links: [link; 6], values: [0.5; 12], at: [0.0; 2] };
+    let mut end = node(0, u32::MAX);
+    end.links[0] = 0;
+    cloth.set_nodes(&[node(4, u32::MAX), end]).expect("nodos");
     scene.world.wind = 3.0;
     save(&scene, &path).expect("guardar");
     let good = std::fs::read(&path).expect("leer");

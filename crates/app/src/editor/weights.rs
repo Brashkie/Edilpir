@@ -1,19 +1,16 @@
 //! Pincel de pesos: retoca cuánto mueve cada hueso a cada parte de la malla.
 
 use super::Editor;
-use super::sculpt::{mirrored, share};
-use super::skeleton::{Joint, Skeleton, Task, same, size};
+use super::skeleton::{Joint, Skeleton, Task, mirrored, same, size};
 use edilpir_geometry::Mesh;
-use edilpir_kernels::sculpt::Sculpture;
-use edilpir_math::{Affine, Vec3};
+use edilpir_kernels::sculpt::{Path, Sculpture};
+use edilpir_math::Vec3;
 use edilpir_platform::Modifiers;
 use edilpir_raster::{Look, Paint, Picture};
 use edilpir_scene::{Bone, Object, ObjectId, Shared, Weight, WeightMode, WeightStroke};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
-/// Distancia entre pinceladas, en radios.
-const SPACING: f32 = 0.15;
 /// Lo que se puede mover el ratón sin que un clic deje de serlo.
 const STILL: f32 = 3.0;
 
@@ -22,10 +19,7 @@ pub(super) struct Stroke {
     mode: WeightMode,
     /// Articulación bajo el primer clic: si no se arrastra, la elige.
     joint: Option<Joint>,
-    start: (f32, f32),
-    last: Option<(f32, f32)>,
-    to_world: Affine,
-    to_local: Affine,
+    path: Path,
     changed: bool,
 }
 
@@ -53,7 +47,7 @@ static COLORS: LazyLock<[Picture; 1]> = LazyLock::new(|| {
 
 pub(super) fn look() -> Look<'static> {
     let one = [1.0; 3];
-    Look { paint: Paint::Image(&*COLORS), color: one, second: one, scale: 1.0, mapped: true, average: [0.5; 3] }
+    Look { paint: Paint::Image(&*COLORS), color: one, second: one, scale: 1.0, mapped: true, average: [0.5; 3], nodes: &[] }
 }
 
 fn part(w: &Weight, bone: usize) -> f32 {
@@ -126,29 +120,14 @@ impl Editor {
         Some((id, mesh))
     }
 
-    /// Punto de la malla en reposo bajo el ratón, y el radio del pincel en ella.
-    fn weight_hit(&self, (x, y): (f32, f32), to_world: &Affine, to_local: &Affine) -> Option<(Vec3, f32)> {
-        let (skeleton, _) = self.painted()?;
-        let camera = self.orbit.camera();
-        let (w, h) = (self.area.w as f32, self.area.h as f32);
-        let unit = 2.0 * camera.tan_half_fov / h;
-        let ray = camera.forward + camera.right * ((x - w * 0.5) * unit) - camera.up * ((y - h * 0.5) * unit);
-        let (origin, direction) = (to_local.point(camera.eye), to_local.vector(ray));
-        let shape = &skeleton.view.as_ref()?.shape;
-        let (depth, _) = shape.pick(origin.to_array(), direction.to_array())?;
-        let radius = self.brush.size * unit * depth / to_world.determinant().abs().cbrt();
-        let center = origin + direction * depth;
-        (radius > 0.0 && radius.is_finite() && center.is_finite()).then_some((center, radius))
-    }
-
     /// Empieza a pintar, o a elegir la articulación que hay bajo el ratón.
     pub(super) fn start_painting(&mut self, at: (i32, i32), modifiers: Modifiers) -> bool {
         let Some((_, object)) = self.painted() else { return false };
-        let to_world = object.transform.matrix();
-        let Some(to_local) = to_world.inverse() else { return false };
+        let Some(pen) = self.pen(object) else { return false };
         let joint = self.joint_at(at).map(|(j, _)| j);
         let start = self.in_area(at);
-        let hit = self.weight_hit(start, &to_world, &to_local).is_some();
+        let view = self.skeleton.as_ref().and_then(|s| s.view.as_ref());
+        let hit = view.is_some_and(|v| v.shape.is_under(&pen, start, self.brush.size));
         if joint.is_none() && (!hit || self.painted_bone().is_none()) {
             if hit {
                 self.message = "Elige antes un hueso: pulsa en una articulación".into();
@@ -165,26 +144,24 @@ impl Editor {
         self.message.clear();
         self.document.checkpoint();
         if let Some(skeleton) = &mut self.skeleton {
-            skeleton.stroke = Some(Stroke { mode, joint, start, last: None, to_world, to_local, changed: false });
+            skeleton.stroke = Some(Stroke { mode, joint, path: Path::new(start), changed: false });
         }
         true
     }
 
     /// Lleva el pincel hasta donde está el ratón.
     pub(super) fn paint_on(&mut self) {
-        if self.area.w <= 0 || self.area.h <= 0 {
-            return;
-        }
         let Some(mut stroke) = self.skeleton.as_mut().and_then(|s| s.stroke.take()) else { return };
         let mouse = self.in_area(self.input.mouse());
-        let away = (mouse.0 - stroke.start.0).abs().max((mouse.1 - stroke.start.1).abs());
+        let [x, y] = stroke.path.start;
+        let away = (mouse[0] - x).abs().max((mouse[1] - y).abs());
         if away > STILL {
             stroke.joint = None;
         }
         if stroke.joint.is_none()
             && let Some(bone) = self.painted_bone()
         {
-            let strokes = self.touches(&mut stroke, mouse, bone);
+            let strokes = self.touches(&mut stroke, mouse, bone).unwrap_or_default();
             let id = self.skeleton.as_ref().map(|s| s.id);
             if !strokes.is_empty()
                 && let Some(object) = id.and_then(|id| self.document.scene.get_mut(id))
@@ -198,39 +175,21 @@ impl Editor {
     }
 
     /// Toques desde el último hasta el ratón.
-    fn touches(&self, stroke: &mut Stroke, mouse: (f32, f32), bone: usize) -> Vec<WeightStroke> {
-        let Some((_, object)) = self.painted() else { return Vec::new() };
-        let mut places = Vec::new();
-        let last = *stroke.last.get_or_insert_with(|| {
-            places.push(stroke.start);
-            stroke.start
-        });
-        let (dx, dy) = (mouse.0 - last.0, mouse.1 - last.1);
-        let length = dx.hypot(dy);
-        // Buscar el punto bajo el pincel recorre toda la malla.
-        let triangles = object.base().triangles().len();
-        let most = (4_000_000 / triangles.max(1)).clamp(4, 64) as f32;
-        let step = (self.brush.size * SPACING).max(1.0).max(length / most);
-        for i in 1..=(length / step + 1e-3) as usize {
-            let t = i as f32 * step / length;
-            let at = (last.0 + dx * t, last.1 + dy * t);
-            places.push(at);
-            stroke.last = Some(at);
-        }
+    fn touches(&self, stroke: &mut Stroke, mouse: [f32; 2], bone: usize) -> Option<Vec<WeightStroke>> {
+        let (skeleton, object) = self.painted()?;
         let mirror = self.joints.mirror;
         let other = twin(object.bones(), bone, size(object));
+        let shape = &skeleton.view.as_ref()?.shape;
         let mut all = Vec::new();
-        for (center, radius) in
-            places.into_iter().filter_map(|at| self.weight_hit(at, &stroke.to_world, &stroke.to_local))
-        {
-            let amount = 0.5 * self.joints.strength * share(mirror, center, radius);
-            let touch = WeightStroke { center, radius, bone, amount, mode: stroke.mode };
-            all.push(touch);
+        for touch in shape.touches(&self.pen(object)?, &mut stroke.path, mouse, self.brush.size, mirror) {
+            let (center, radius) = (Vec3::from_array(touch.center), touch.radius);
+            let amount = 0.5 * self.joints.strength * touch.share;
+            all.push(WeightStroke { center, radius, bone, amount, mode: stroke.mode });
             if mirror {
-                all.push(WeightStroke { center: mirrored(center), bone: other, ..touch });
+                all.push(WeightStroke { center: mirrored(center), radius, bone: other, amount, mode: stroke.mode });
             }
         }
-        all
+        Some(all)
     }
 
     pub(super) fn end_painting(&mut self, keep: bool) {

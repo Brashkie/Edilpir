@@ -53,10 +53,6 @@ unsafe extern "C" {
     fn edilpir_bones_release(bones: *mut Raw<Bone>);
     fn edilpir_bones_own(bones: *mut Raw<Bone>);
 
-    fn edilpir_points(from: *const Vec3, count: usize) -> Raw<Vec3>;
-    fn edilpir_points_retain(points: *const Raw<Vec3>) -> Raw<Vec3>;
-    fn edilpir_points_release(points: *mut Raw<Vec3>);
-
     fn edilpir_track_retain(track: *const RawTrack) -> RawTrack;
     fn edilpir_track_release(track: *mut RawTrack);
     pub(crate) fn edilpir_track_view(track: *const RawTrack, out: *mut Keys);
@@ -186,14 +182,76 @@ impl<T> Raw<T> {
     }
 }
 
-/// Nombre.
+/// Lista que no cambia, de elementos sin dueños.
 #[repr(transparent)]
-pub struct Text(Raw<u8>);
+pub(crate) struct Plain<T: Copy>(Raw<T>);
+
+pub(crate) type Points = Plain<Vec3>;
+pub(crate) type Nodes = Plain<edilpir_kernels::shader::Node>;
+
+impl<T: Copy> Plain<T> {
+    /// Los mismos bytes: el núcleo solo necesita saber cuántos son.
+    fn bytes(&self) -> Raw<u8> {
+        Raw { items: self.0.items.cast(), len: self.0.len * size_of::<T>() }
+    }
+}
+
+impl<T: Copy> From<&[T]> for Plain<T> {
+    fn from(list: &[T]) -> Plain<T> {
+        const { assert!(align_of::<T>() <= 16) };
+        // SAFETY: se copian; el núcleo alinea a 16.
+        let raw = unsafe { edilpir_text(list.as_ptr().cast(), size_of_val(list)) };
+        Plain(Raw { items: raw.items.cast(), len: list.len() })
+    }
+}
+
+impl<T: Copy> Default for Plain<T> {
+    fn default() -> Self {
+        Plain(Raw { items: null_mut(), len: 0 })
+    }
+}
+
+impl<T: Copy> Deref for Plain<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.0.slice()
+    }
+}
+
+impl<T: Copy> Clone for Plain<T> {
+    fn clone(&self) -> Plain<T> {
+        // SAFETY: es una lista viva.
+        unsafe { edilpir_text_retain(&self.bytes()) };
+        Plain(self.0)
+    }
+}
+
+impl<T: Copy> Drop for Plain<T> {
+    fn drop(&mut self) {
+        // SAFETY: suelta nuestra referencia, una vez.
+        unsafe { edilpir_text_release(&mut self.bytes()) };
+    }
+}
+
+impl<T: Copy + fmt::Debug> fmt::Debug for Plain<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+// SAFETY: la cuenta de dueños es atómica y nadie cambia lo compartido.
+unsafe impl<T: Copy + Send + Sync> Send for Plain<T> {}
+unsafe impl<T: Copy + Send + Sync> Sync for Plain<T> {}
+
+/// Nombre.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct Text(Plain<u8>);
 
 impl From<&str> for Text {
     fn from(text: &str) -> Text {
-        // SAFETY: se copian sus bytes.
-        Text(unsafe { edilpir_text(text.as_ptr(), text.len()) })
+        Text(text.as_bytes().into())
     }
 }
 
@@ -201,7 +259,7 @@ impl Text {
     pub fn as_str(&self) -> &str {
         // SAFETY: el núcleo solo guarda bytes que han venido de un `str` o los corta
         // y alarga en caracteres ASCII.
-        unsafe { std::str::from_utf8_unchecked(self.0.slice()) }
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 }
 
@@ -210,20 +268,6 @@ impl Deref for Text {
 
     fn deref(&self) -> &str {
         self.as_str()
-    }
-}
-
-impl Clone for Text {
-    fn clone(&self) -> Text {
-        // SAFETY: es una lista viva.
-        Text(unsafe { edilpir_text_retain(&self.0) })
-    }
-}
-
-impl Drop for Text {
-    fn drop(&mut self) {
-        // SAFETY: suelta nuestra referencia, una vez.
-        unsafe { edilpir_text_release(&mut self.0) };
     }
 }
 
@@ -244,59 +288,6 @@ impl fmt::Display for Text {
         f.write_str(self)
     }
 }
-
-// SAFETY: la cuenta de dueños es atómica y nadie cambia lo compartido.
-unsafe impl Send for Text {}
-unsafe impl Sync for Text {}
-
-/// Lista de puntos que no cambia.
-#[repr(transparent)]
-pub(crate) struct Points(Raw<Vec3>);
-
-impl From<&[Vec3]> for Points {
-    fn from(points: &[Vec3]) -> Points {
-        // SAFETY: se copian.
-        Points(unsafe { edilpir_points(points.as_ptr(), points.len()) })
-    }
-}
-
-impl Default for Points {
-    fn default() -> Self {
-        Points(Raw { items: null_mut(), len: 0 })
-    }
-}
-
-impl Deref for Points {
-    type Target = [Vec3];
-
-    fn deref(&self) -> &[Vec3] {
-        self.0.slice()
-    }
-}
-
-impl Clone for Points {
-    fn clone(&self) -> Points {
-        // SAFETY: es una lista viva.
-        Points(unsafe { edilpir_points_retain(&self.0) })
-    }
-}
-
-impl Drop for Points {
-    fn drop(&mut self) {
-        // SAFETY: suelta nuestra referencia, una vez.
-        unsafe { edilpir_points_release(&mut self.0) };
-    }
-}
-
-impl fmt::Debug for Points {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        (**self).fmt(f)
-    }
-}
-
-// SAFETY: como en `Text`.
-unsafe impl Send for Points {}
-unsafe impl Sync for Points {}
 
 /// Claves de `N` valores, en orden y sin fotogramas repetidos.
 #[repr(transparent)]

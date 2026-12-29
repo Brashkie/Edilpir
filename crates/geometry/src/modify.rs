@@ -27,6 +27,12 @@ pub struct Modifiers {
     /// Copias en corona alrededor del eje Y, y a qué distancia.
     pub ring: u32,
     pub radius: f32,
+    /// Ángulo que se dobla a lo largo de `axis`, y hacia qué lado, en radianes.
+    pub bend: f32,
+    pub lean: f32,
+    /// Alto del relieve de ruido y ancho de sus bultos.
+    pub bumps: f32,
+    pub grain: f32,
 }
 
 
@@ -45,6 +51,10 @@ impl Default for Modifiers {
             taper: 0.0,
             ring: 1,
             radius: 2.0,
+            bend: 0.0,
+            lean: 0.0,
+            bumps: 0.0,
+            grain: 0.5,
         }
 
     }
@@ -58,7 +68,9 @@ impl Modifiers {
 
     /// Si usa algo más que espejo, suavizado y copias en fila.
     pub fn has_more(&self) -> bool {
-        self.round > 0.0 || self.thick != 0.0 || self.twist != 0.0 || self.taper != 0.0 || self.ring > 1
+        self.round > 0.0
+            || self.ring > 1
+            || [self.thick, self.twist, self.taper, self.bend, self.bumps].iter().any(|v| *v != 0.0)
     }
 
 }
@@ -73,7 +85,7 @@ impl Mesh {
         let [x, y, z] = m.mirror.map(u32::from);
         let [dx, dy, dz] = m.offset.to_array();
         let list = [m.steps, m.axis, m.ring];
-        let values = [m.round, m.thick, m.twist, m.taper, m.radius];
+        let values = [m.round, m.thick, m.twist, m.taper, m.radius, m.bend, m.lean, m.bumps, m.grain];
         let input = Input {
             list: &list,
             values: &values,
@@ -180,5 +192,36 @@ mod tests {
         assert!((volume(&ring) - 6.0).abs() < 1e-3 && (ring.bounds().unwrap().1.x - 3.5).abs() < 1e-5);
         assert!(c.modified(&Modifiers { ring: u32::MAX, ..Default::default() }).is_err());
         assert!(c.modified(&Modifiers { twist: f32::NAN, ..Default::default() }).is_err());
+    }
+
+    /// Un cilindro largo doblado hasta cerrar la vuelta es un anillo con el mismo volumen.
+    #[test]
+    fn bending_keeps_length_and_volume() {
+        let bar = crate::cube(1.0).modified(&Modifiers { smooth: 3, ..Default::default() }).unwrap();
+        let mut long = EditMesh::from(&bar);
+        long.positions.iter_mut().for_each(|p| p.y *= 8.0);
+        let long = long.to_mesh().unwrap();
+        for (bend, lean) in [(0.001, 0.0), (1.0, 0.0), (-1.5, 1.0), (2.0, 4.0)] {
+            let bent = long.modified(&Modifiers { bend, lean, ..Default::default() }).unwrap();
+            assert_closed(&EditMesh::from(&bent));
+            assert!((volume(&bent) / volume(&long) - 1.0).abs() < 0.02, "{bend}: {}", volume(&bent));
+        }
+        let (low, high) = long.modified(&Modifiers { bend: 1.0, ..Default::default() }).unwrap().bounds().unwrap();
+        assert!(high.y - low.y < 8.0 * 0.99);
+        assert!(long.modified(&Modifiers { bend: f32::INFINITY, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn bumps_stay_within_their_height_and_keep_bodies_closed() {
+        let ball = sphere(1.0, 64, 32);
+        let rough = ball.modified(&Modifiers { bumps: 0.2, ..Default::default() }).unwrap();
+        assert_closed(&EditMesh::from(&rough));
+        let (mut low, mut high) = (f32::MAX, 0.0f32);
+        for (p, q) in rough.positions().iter().zip(ball.positions()) {
+            let moved = (*p - *q).length();
+            assert!(moved <= 0.2001);
+            (low, high) = (low.min(p.length()), high.max(p.length()));
+        }
+        assert!(low < 0.95 && high > 1.05, "{low} {high}");
     }
 }

@@ -182,7 +182,7 @@ impl Editor {
     }
 
     pub(super) fn toggle_playback(&mut self) {
-        self.strip.open = true;
+        (self.strip.open, self.graph.open) = (true, false);
         if self.strip.playing.take().is_some() {
             return;
         }
@@ -240,7 +240,7 @@ impl Editor {
             chosen(&mut scene.objects, &ids).for_each(|o| if bones { o.key_bones(frame) } else { o.set_key(frame) });
             self.message = format!("Clave en el fotograma {frame}");
         }
-        self.strip.open = true;
+        (self.strip.open, self.graph.open) = (true, false);
     }
 
     fn remove_key(&mut self) {

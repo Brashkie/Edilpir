@@ -8,10 +8,12 @@
 //! Las caras existentes conservan su índice y las nuevas se añaden al final.
 
 const std = @import("std");
+const Slice = @import("buffer.zig").Slice;
 const m = @import("math.zig");
 const Plane = @import("plane.zig").Plane;
 const memory = @import("memory.zig");
 const tasks = @import("tasks.zig");
+const shape = @import("shape.zig");
 
 const V = m.V;
 const P = m.P;
@@ -34,20 +36,6 @@ const none: u32 = std.math.maxInt(u32);
 const tau = 2.0 * std.math.pi;
 
 // ------------------------------------------------------------------ frontera
-
-fn Slice(comptime T: type) type {
-    return extern struct {
-        ptr: [*]const T,
-        len: usize,
-
-        fn of(items: []const T) @This() {
-            return .{ .ptr = items.ptr, .len = items.len };
-        }
-        fn get(s: @This()) []const T {
-            return s.ptr[0..s.len];
-        }
-    };
-}
 
 /// Debe coincidir con `Op` en `src/geometry.rs`.
 const Op = enum(u32) {
@@ -2356,15 +2344,29 @@ const limit = 4_000_000;
 const weld = 1e-5;
 
 /// Lo que va en `list` y en `values`: tramos del redondeo, eje y copias en corona;
-/// ancho del redondeo, grosor, giro, afinado y radio de la corona.
-const More = struct { steps: u32 = 1, axis: u32 = 1, ring: u32 = 1, round: f32 = 0, thick: f32 = 0, twist: f32 = 0, taper: f32 = 0, radius: f32 = 0 };
+/// ancho del redondeo, grosor, giro, afinado, radio de la corona, ángulo que se dobla y
+/// hacia dónde, y alto y ancho del relieve.
+const More = struct {
+    steps: u32 = 1,
+    axis: u32 = 1,
+    ring: u32 = 1,
+    round: f32 = 0,
+    thick: f32 = 0,
+    twist: f32 = 0,
+    taper: f32 = 0,
+    radius: f32 = 0,
+    bend: f32 = 0,
+    lean: f32 = 0,
+    bumps: f32 = 0,
+    grain: f32 = 1,
+};
 
-/// Espejos en X, Y y Z, redondeo, niveles de suavizado, grosor, torsión y afinado,
-/// copias en fila y en corona, en ese orden. Falla, sin gastar memoria, si el resultado
+/// Espejos en X, Y y Z, redondeo, niveles de suavizado, relieve, grosor, torsión, afinado
+/// y doblado, copias en fila y en corona, en ese orden. Falla, sin gastar memoria, si el resultado
 /// sería demasiado grande.
 fn modify(w: *Work, start: View, counts: [5]u32, offset: V, list: []const u32, values: []const f32) Error!View {
     var more: More = .{};
-    if (list.len == 3 and values.len == 5) {
+    if (list.len == 3 and values.len == 9) {
         for (values) |v| if (!std.math.isFinite(v)) return w.fail("los valores no son válidos");
         more = .{
             .steps = std.math.clamp(list[0], 1, 16),
@@ -2375,6 +2377,10 @@ fn modify(w: *Work, start: View, counts: [5]u32, offset: V, list: []const u32, v
             .twist = values[2],
             .taper = std.math.clamp(values[3], -0.99, 0.99),
             .radius = values[4],
+            .bend = values[5],
+            .lean = values[6],
+            .bumps = values[7],
+            .grain = @max(values[8], 1e-6),
         };
     }
 
@@ -2391,11 +2397,12 @@ fn modify(w: *Work, start: View, counts: [5]u32, offset: V, list: []const u32, v
         // Sin caras, subdividir más veces no cambia nada.
         if (mesh.ends.len == 0) break;
     }
+    if (more.bumps != 0) mesh = try bumpy(w, mesh, more.bumps, more.grain);
     if (more.thick != 0) {
         try room(w, mesh, 4);
         mesh = try thickened(w, mesh, more.thick);
     }
-    if (more.twist != 0 or more.taper != 0) mesh = try bent(w, mesh, more.axis, more.twist, more.taper);
+    if (more.twist != 0 or more.taper != 0 or more.bend != 0) mesh = try bent(w, mesh, more);
     if (counts[4] > 1) {
         try room(w, mesh, counts[4]);
         mesh = try repeated(w, mesh, counts[4], offset);
@@ -2600,24 +2607,32 @@ fn thickened(w: *Work, mesh: View, amount: f32) Error!View {
     return view;
 }
 
-/// Tuerce y afina a lo largo de un eje. En medio todo se queda como está.
-fn bent(w: *Work, mesh: View, axis: u32, twist: f32, taper: f32) Error!View {
+/// Levanta relieve de ruido por la normal de cada vértice.
+fn bumpy(w: *Work, mesh: View, height: f32, size: f32) Error!View {
+    const ways = try w.a.alloc(P, mesh.positions.len);
+    @memset(ways, .{ 0, 0, 0 });
+    for (0..mesh.ends.len) |f| {
+        const n = normalize(mesh.normal(f));
+        for (mesh.face(f)) |v| ways[v] = @as(V, ways[v]) + n;
+    }
+    for (ways) |*way| way.* = normalize(way.*);
+    const new = try w.a.dupe(P, mesh.positions);
+    shape.bumps(new, ways, height, size);
+    var view = mesh;
+    view.positions = new;
+    return view;
+}
+
+/// Tuerce, afina y dobla a lo largo de un eje.
+fn bent(w: *Work, mesh: View, more: More) Error!View {
+    const axis = more.axis;
     var low: P = undefined;
     var high: P = undefined;
     if (extent(mesh.positions, &low, &high) < mesh.positions.len) return w.fail("hay vértices no finitos");
     if (mesh.positions.len == 0 or !(high[axis] > low[axis])) return mesh;
-    const u = (axis + 1) % 3;
-    const v = (axis + 2) % 3;
     const new = try w.a.dupe(P, mesh.positions);
-    for (new) |*p| {
-        const at = (p[axis] - low[axis]) / (high[axis] - low[axis]) - 0.5;
-        const size = 1 - taper * at * 2;
-        const c = @cos(twist * at) * size;
-        const s = @sin(twist * at) * size;
-        const x = p[u];
-        p[u] = x * c - p[v] * s;
-        p[v] = x * s + p[v] * c;
-    }
+    if (more.twist != 0 or more.taper != 0) shape.twist(new, axis, low[axis], high[axis], more.twist, more.taper);
+    if (more.bend != 0) shape.bend(new, axis, low[axis], high[axis], more.bend, more.lean);
     var view = mesh;
     view.positions = new;
     return view;

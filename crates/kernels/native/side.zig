@@ -83,6 +83,8 @@ const Section = enum(u5) {
     thick,
     bend,
     ring,
+    bumps,
+    solids,
 
     fn words(s: Section) []const u8 {
         return switch (s) {
@@ -107,8 +109,10 @@ const Section = enum(u5) {
             .spread => "Repartir la imagen",
             .round => "Redondear esquinas",
             .thick => "Grosor",
-            .bend => "Torcer y afinar",
+            .bend => "Torcer, afinar y doblar",
             .ring => "Corona",
+            .bumps => "Relieve",
+            .solids => "Sólidos",
         };
     }
 };
@@ -121,6 +125,8 @@ const Known = extern struct {
     vertices: usize,
     triangles: usize,
     shown: usize,
+    /// Piezas que lo cortan sin aplicar.
+    cutters: usize,
     /// Nombres de las imágenes de relieve, rugosidad y metal.
     maps: [3]bars.Text,
     /// Vértices que sujetan una tela.
@@ -542,6 +548,19 @@ const Panel = struct {
     fn modifiers(p: *Panel, o: *const Object) void {
         const e = p.edit;
         const m = &e.modifiers;
+        if (p.g.document.scene.find(o.link.with)) |i| {
+            if (p.section(.solids)) {
+                var room: [96]u8 = undefined;
+                p.title(print(&room, "Pieza de «{s}»", .{p.g.document.scene.objects.slice()[i].name.slice()}));
+                if (p.choice(3, .{ "Unir", "Restar", "Común" }, o.link.how)) |how| e.act.ask(.relink, how);
+                p.ask("Soltar", .unlink, 0);
+            }
+        }
+        if (p.known.cutters > 0 and p.section(.solids)) {
+            var room: [64]u8 = undefined;
+            p.title(print(&room, "Piezas que lo cambian: {d}", .{p.known.cutters}));
+            p.ask("Aplicar los sólidos", .apply_links, 0);
+        }
         if (p.section(.mirror)) for (p.rows.split(3), axes, &m.mirror) |r, name, *on| if (p.u.button(r, name, on.*)) {
             on.* = !on.*;
         };
@@ -554,12 +573,20 @@ const Panel = struct {
             m.smooth = level;
             e.smooth = e.smooth or level > 0;
         };
+        if (p.section(.bumps)) {
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Alto", &m.bumps, 0.005, .{ -1000, 1000 }, false);
+            _ = p.u.number(r[1], "Ancho", &m.grain, 0.01, .{ 0.001, 1000 }, false);
+        }
         if (p.section(.thick)) _ = p.u.number(p.rows.next(), "Hacia dentro", &m.thick, 0.005, .{ -1000, 1000 }, false);
         if (p.section(.bend)) {
             if (p.choice(3, axes, m.axis)) |axis| m.axis = axis;
             const r = p.rows.split(2);
             _ = p.angle(r[0], "Giro", &m.twist, 1, .{ -3600, 3600 });
             _ = p.u.number(r[1], "Afinar", &m.taper, 0.01, .{ -0.99, 0.99 }, false);
+            const s = p.rows.split(2);
+            _ = p.angle(s[0], "Doblar", &m.bend, 1, .{ -3600, 3600 });
+            _ = p.angle(s[1], "Hacia", &m.lean, 1, .{ -360, 360 });
         }
         if (p.section(.copies)) {
             _ = p.u.whole(p.rows.next(), "Ejemplares", &m.count, .{ 1, 50 }, 0);

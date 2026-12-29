@@ -56,12 +56,12 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 
 | Area | What you can do |
 |---|---|
-| **Modeling** | Vertices, edges and faces; extrude, inset, bevel, loop cut, knife; join, subtract and intersect solids |
-| **Modifiers** | Mirror, round corners, smooth, thickness, twist and taper, array, ring |
-| **Sculpting** | Inflate, smooth, grab, flatten and pinch, with symmetry and dynamic detail |
+| **Modeling** | Vertices, edges and faces; extrude, inset, bevel, loop cut, knife; join, subtract and intersect solids, for good or keeping every piece movable |
+| **Modifiers** | Mirror, round corners, smooth, thickness, twist, taper and bend, noise relief, array, ring |
+| **Sculpting** | Inflate, smooth, grab, flatten, pinch, add layers and carve creases, with symmetry and dynamic detail |
 | **Animation** | Keys for objects, camera and bones; editable curves; export as an image sequence |
 | **Physics** | Cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind |
-| **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; UV editor |
+| **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; nodes, with ready-made wood, marble, rust, brick, stone and leather; UV editor |
 | **Rendering** | Path tracing with area lights, a physically based sky and noise removal |
 | **Working comfort** | Undo history of 200 steps, search for any action with F3, exact values everywhere |
 
@@ -178,14 +178,12 @@ The [user guide](docs/GUIDE.md) covers everything else. The interface is current
 
 Version 0.2, in development. It already covers the whole path from an empty scene to a rendered animation, but expect rough edges.
 
-- [x] Modeling, solids and modifiers
+- [x] Modeling, non-destructive solids and modifiers
 - [x] Sculpting with dynamic detail
-- [x] Materials, UVs, sky and path tracing
+- [x] Materials, material nodes, UVs, sky and path tracing
 - [x] Animation, skeletons and physics
 - [x] glTF and OBJ exchange
 - [ ] Window on Linux
-- [ ] Material nodes
-- [ ] Non-destructive solids
 - [ ] Hair and particles
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
@@ -206,7 +204,7 @@ tools/revisor scene.edil
 
 If Free Pascal is installed in its usual folder, or `EDILPIR_FPC` holds the path of its compiler, `edilpir-stress archivos` also compares the two readers.
 
-`tools/cielo.f90` is a slow, double-precision version of the sky, written separately. `edilpir-stress cielo` compiles it and measures how far the editor's sky is from it. It needs a 64-bit gfortran, found through `EDILPIR_FORTRAN` or in the usual MSYS2 folder. `tools/metal.f90` computes the table that keeps rough metals from losing light. Neither is needed to build Edilpir.
+`tools/cielo.f90` is a slow, double-precision version of the sky, written separately. `edilpir-stress cielo` compiles it and measures how far the editor's sky is from it. It needs a 64-bit gfortran, found through `EDILPIR_FORTRAN` or in the usual MSYS2 folder. `tools/metal.f90` and `tools/vidrio.f90` compute the tables that keep rough metals and frosted glass from losing light. Neither is needed to build Edilpir.
 
 ## License
 
