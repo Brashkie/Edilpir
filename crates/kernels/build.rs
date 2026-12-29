@@ -64,6 +64,11 @@ fn main() {
         let object = out.join("crc.o").display().to_string();
         jobs.push(owned(&["cc", "-c", "native/crc.S", "-o", &object, "-target", &target]));
         archive.push(object);
+        if os == "linux" {
+            let object = out.join("probe.o").display().to_string();
+            jobs.push(owned(&["cc", "-c", "native/probe.S", "-o", &object, "-target", &target]));
+            archive.push(object);
+        }
         for name in ["taps", "drift"] {
             let object = out.join(format!("{name}.o")).display().to_string();
             jobs.push(owned(&["cc", "-c", &format!("native/{name}.S"), "-o", &object, "-target", &target, "-mcpu=x86_64_v3"]));
