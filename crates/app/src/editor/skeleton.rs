@@ -235,7 +235,7 @@ impl Editor {
         // Los huesos giran dentro del objeto: estirado, doblarían mal.
         let stretched = scale.x.abs() != scale.y.abs() || scale.y.abs() != scale.z.abs();
         self.skeleton = Some(Skeleton { id, task, chosen: None, start: None, drag: None, stroke: None, view: None });
-        (self.edit, self.sculpt, self.knife) = (None, None, None);
+        (self.edit, self.sculpt, self.knife, self.combing) = (None, None, None, None);
         self.message.clear();
         if stretched && task == Task::Pose {
             self.message = "El objeto está estirado y doblará mal: sal y pulsa Ctrl + A".into();

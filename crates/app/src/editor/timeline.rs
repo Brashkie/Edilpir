@@ -55,9 +55,10 @@ pub(super) struct Panel {
     zoomed: bool,
     view: [f32; 2],
     grab: Grab,
-    size: u32,
+    pub size: u32,
     /// Por píxel, de las imágenes que se exportan.
     pub samples: u32,
+    pub format: u32,
     pub graph: Graph,
 }
 
@@ -248,7 +249,7 @@ impl Editor {
         self.document.checkpoint();
         let scene = &mut self.document.scene;
         let removed = if ids.is_empty() {
-            scene.timeline.camera.remove(frame)
+            scene.timeline.camera.remove(frame) | scene.timeline.weather.remove(frame)
         } else {
             // Sin atajos: hay que quitarla de todos.
             chosen(&mut scene.objects, &ids).fold(false, |any, o| o.remove_key(frame) | any)
@@ -267,7 +268,7 @@ impl Editor {
         let scene = &self.document.scene;
         let frame = self.now();
         let found = match self.document.selection() {
-            None => scene.timeline.camera.ease_at(frame),
+            None => scene.timeline.camera.ease_at(frame).or_else(|| scene.timeline.weather.ease_at(frame)),
             Some(id) => scene.get(id)?.ease_at(frame),
         };
         found.map(|(_, ease)| ease)
@@ -295,6 +296,8 @@ impl Editor {
         let scene = &self.document.scene;
         let busy = if camera {
             scene.timeline.camera.has(to)
+        } else if ids.is_empty() {
+            scene.timeline.weather.has(to)
         } else {
             let mut objects = scene.objects.iter().filter(|o| ids.contains(&o.id));
             objects.any(|o| o.has_key(from) && o.has_key(to))
@@ -308,6 +311,9 @@ impl Editor {
             scene.timeline.camera.shift(from, to);
             self.go_to(self.now());
         } else {
+            if ids.is_empty() {
+                scene.timeline.weather.shift(from, to);
+            }
             chosen(&mut scene.objects, &ids).for_each(|o| o.shift_key(from, to));
             self.document.set_frame(self.document.frame());
         }
@@ -351,7 +357,10 @@ impl Editor {
         let ids = self.document.selected();
         let scene = &self.document.scene;
         let objects = scene.objects.iter().filter(|o| ids.contains(&o.id));
-        let keys: BTreeSet<u32> = objects.flat_map(|o| o.key_frames()).collect();
+        let mut keys: BTreeSet<u32> = objects.flat_map(|o| o.key_frames()).collect();
+        if ids.is_empty() {
+            keys.extend(scene.timeline.weather.frames());
+        }
         let keys: Vec<u32> = keys.into_iter().collect();
         let name = match (ids.len(), self.document.selection()) {
             (0, _) | (_, None) => "Cámara".into(),

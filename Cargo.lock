@@ -60,6 +60,9 @@ dependencies = [
 [[package]]
 name = "edilpir-platform"
 version = "0.1.0"
+dependencies = [
+ "edilpir-kernels",
+]
 
 [[package]]
 name = "edilpir-raster"

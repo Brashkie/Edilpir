@@ -73,6 +73,10 @@ type
     procedure ReadWeights(var R: TReader);
     procedure ReadPhysics(var R: TReader);
     procedure ReadNodes(var R: TReader);
+    procedure ReadHair(var R: TReader);
+    procedure ReadComb(var R: TReader);
+    procedure ReadSwarm(var R: TReader);
+    procedure ReadOwn(var R: TReader; Before, Reals, After: Integer; const Name: AnsiString);
     procedure Block(const Tag: AnsiString; var R: TReader);
     procedure CheckMesh(Index: Integer);
     procedure Check(Data: PByte; Size: Int64);
@@ -435,7 +439,7 @@ begin
   for I := 0 to High(Objects) do
   begin
     Kind := R.Whole;
-    if Kind > 3 then Bad('física desconocida');
+    if Kind > 4 then Bad('física desconocida');
     Objects[I].Physical := Kind > 0;
     R.Numbers(8);
     R.Numbers(Int64(R.Whole) * 3);
@@ -468,6 +472,66 @@ begin
       end;
       R.Within(14, 1e9);
     end;
+  end;
+end;
+
+{ Pelos, tramos y quince números; después, los puntos entre los que crece. }
+procedure TChecker.ReadHair(var R: TReader);
+var
+  I: Integer;
+  Count: LongWord;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Count := R.Whole;
+    if Count > 2 then Bad('pelo desconocido');
+    if Count = 0 then Continue;
+    R.Whole;
+    R.Whole;
+    { Desde la versión 2 lleva también el vaivén. }
+    R.Numbers(14 + Count);
+    R.Numbers(Int64(R.Whole) * 3);
+  end;
+end;
+
+{ Guías del peinado: sitio, normal, inclinación, largo y alcance. }
+procedure TChecker.ReadComb(var R: TReader);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Objects) do R.Numbers(Int64(R.Whole) * 11);
+end;
+
+{ Cuántas, forma, objeto, suelo y si se ve el que las echa; después, veinte números. }
+procedure TChecker.ReadSwarm(var R: TReader);
+var
+  I, K: Integer;
+  Count: LongWord;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Count := R.Whole;
+    if Count > 1 then Bad('partículas desconocidas');
+    if Count = 0 then Continue;
+    for K := 1 to 5 do R.Whole;
+    R.Numbers(20);
+  end;
+end;
+
+{ Un ajuste que cada objeto puede tener o no: enteros, números y más enteros. }
+procedure TChecker.ReadOwn(var R: TReader; Before, Reals, After: Integer; const Name: AnsiString);
+var
+  I, K: Integer;
+  Count: LongWord;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Count := R.Whole;
+    if Count > 1 then Bad(Name + ' desconocidos');
+    if Count = 0 then Continue;
+    for K := 1 to Before do R.Whole;
+    R.Numbers(Reals);
+    for K := 1 to After do R.Whole;
   end;
 end;
 
@@ -540,10 +604,20 @@ begin
       end;
     'ANIM': ReadMotion(R);
     'CURV': ReadSlopes(R);
+    'TINT':
+      { El mundo y cada material: fotograma, paso y trece valores por clave. }
+      for I := 0 to Length(Objects) do
+        for K := 1 to R.Whole do
+        begin
+          R.Whole;
+          R.Whole;
+          R.Numbers(13);
+        end;
     'HUES': ReadBones(R);
     'PESO': ReadWeights(R);
     'MUND': R.Numbers(4);
     'AIRE': R.Numbers(1);
+    'LENT': R.Numbers(8);
     'FISI': ReadPhysics(R);
     'SOLI':
       for I := 0 to High(Objects) do
@@ -552,6 +626,19 @@ begin
         if R.Whole > 2 then Bad('sólido desconocido');
       end;
     'NODO': ReadNodes(R);
+    'PELO': ReadHair(R);
+    'PEIN': ReadComb(R);
+    'PART': ReadSwarm(R);
+    'CLON': ReadOwn(R, 8, 30, 0, 'clones');
+    'TEXT': ReadOwn(R, 0, 4, 1, 'textos');
+    'LINE': ReadOwn(R, 2, 5, 2, 'curvas');
+    'NUDO':
+      for I := 0 to High(Objects) do
+        for K := 1 to R.Whole do
+        begin
+          R.Numbers(4);
+          R.Whole;
+        end;
     'FIN ': ;
   else
     Note('bloque desconocido «' + Trim(Tag) + '»');

@@ -56,12 +56,17 @@ impl Sculpt {
 
 impl Editor {
     pub(super) fn is_stroking(&self) -> bool {
-        self.sculpt.as_ref().is_some_and(|s| s.stroking) || self.is_moving_joint()
+        self.sculpt.as_ref().is_some_and(|s| s.stroking) || self.is_moving_joint() || self.is_moving_knot() || self.is_combing()
+    }
+
+    /// Si el ratón lleva un pincel, sea de lo que sea.
+    pub(super) fn has_brush(&self) -> bool {
+        self.sculpt.is_some() || self.combing.is_some() || self.is_painting()
     }
 
     /// Radio del círculo que acompaña al ratón, si hay que dibujarlo.
     pub(super) fn brush_radius(&self) -> Option<f32> {
-        let shown = (self.sculpt.is_some() || self.is_painting()) && self.area.contains(self.input.mouse());
+        let shown = self.has_brush() && self.area.contains(self.input.mouse());
         shown.then_some(self.brush.size)
     }
 
@@ -89,7 +94,7 @@ impl Editor {
                     String::new()
                 };
                 self.sculpt = Some(sculpt);
-                (self.edit, self.skeleton) = (None, None);
+                (self.edit, self.skeleton, self.combing) = (None, None, None);
                 self.knife = None;
             }
             Err(error) => self.message = error,
@@ -185,7 +190,9 @@ impl Editor {
     /// Termina lo que se esté haciendo sobre la vista.
     pub(super) fn end_stroke(&mut self, keep: bool) {
         self.drop_joint(keep);
+        self.drop_knot(keep);
         self.end_painting(keep);
+        self.end_combing(keep);
         if !self.is_stroking() {
             return;
         }

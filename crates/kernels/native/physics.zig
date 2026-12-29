@@ -25,7 +25,15 @@ const splat = m.splat;
 const Allocator = std.mem.Allocator;
 const List = std.ArrayListUnmanaged;
 
-const Kind = enum(u32) { none, cloth, solid, wall };
+const Kind = enum(u32) {
+    none,
+    cloth,
+    solid,
+    wall,
+    /// Un cuerpo rígido que no se mueve hasta que algo le da o se queda sin apoyo. Por
+    /// dentro es `solid`, dormido y con `held`.
+    held,
+};
 
 pub const Body = extern struct {
     kind: Kind,
@@ -65,6 +73,10 @@ pub const Settings = extern struct {
     steps: u32,
 };
 
+/// A qué velocidad hay que darle a lo que aguanta para soltarlo, en metros por segundo.
+const hard = 0.8;
+/// Más despacio, en metros por segundo, algo apoyado no resbala: se arrastra por error.
+const creep = 0.15;
 /// Cada cuántos pasos se vuelven a buscar los choques.
 const every = 5;
 const Q = @Vector(4, f32);
@@ -132,6 +144,10 @@ const Collider = struct {
     start: V = m.zero,
     calm: f32 = 0,
     asleep: bool = false,
+    /// Aguanta en el aire hasta que le dan.
+    held: bool = false,
+    /// Había algo debajo al empezar.
+    propped: bool = false,
     safe: struct { at: V, turn: Q } = .{ .at = m.zero, .turn = .{ 0, 0, 0, 1 } },
 
     // Solo de los obstáculos: dónde están los puntos al empezar y acabar el fotograma.
@@ -150,6 +166,15 @@ const Collider = struct {
     fn free(c: *const Collider) bool {
         return c.solid() and !c.asleep;
     }
+    /// Si va contra `c` lo bastante deprisa para soltarlo.
+    fn strikes(o: *const Collider, c: *const Collider) bool {
+        if (o.moving) return o.rush > hard;
+        if (!o.free()) return false;
+        const middle = (c.low + c.high) * splat(0.5);
+        const way = m.normalize(@min(@max(o.at, c.low), c.high) - o.at);
+        const straight = if (dot(way, way) > 0) way else m.normalize(middle - o.at);
+        return dot(o.speed, straight) > hard;
+    }
     /// Lo más deprisa que va alguno de sus puntos.
     fn pace(c: *const Collider) f32 {
         return m.length(c.speed) + m.length(c.spin) * c.radius;
@@ -161,6 +186,7 @@ const Collider = struct {
     }
     fn wake(c: *Collider) void {
         c.asleep = false;
+        c.held = false;
         c.calm = 0;
     }
     fn push(c: *Collider, arm: V, p: V) void {
@@ -216,6 +242,8 @@ const Contact = struct {
     /// Velocidad con la que deben separarse, e impulso que ya se ha dado.
     goal: f32 = 0,
     given: f32 = 0,
+    /// Lo que ha frenado ya el rozamiento.
+    rubbed: f32 = 0,
 };
 
 const Pair = struct { a: u32, b: u32, gap: f32 };
@@ -335,6 +363,8 @@ pub const World = struct {
     colliders: List(Collider) = .{},
     cloths: List(Cloth) = .{},
     time: f32 = 0,
+    /// Hay cuerpos que aguantan y aún no se ha mirado en qué se apoyan.
+    unproven: bool = false,
 
     // Partículas de todas las telas.
     at: List(V) = .{},
@@ -374,9 +404,11 @@ pub const World = struct {
 
     // -------------------------------------------------------------- montaje
 
-    fn add(w: *World, body: Body, positions: []const P, triangles: []const [3]u32, pins: []const u32) Allocator.Error!bool {
+    fn add(w: *World, wanted: Body, positions: []const P, triangles: []const [3]u32, pins: []const u32) Allocator.Error!bool {
         const a = w.arena.allocator();
         if (positions.len == 0 or triangles.len == 0) return false;
+        var body = wanted;
+        if (body.kind == .held) body.kind = .solid;
         if (body.kind == .cloth) return w.addCloth(body, positions, triangles, pins);
         const shape = try Shape.init(a, positions, triangles);
         if (shape.triangles.len == 0) return false;
@@ -386,6 +418,9 @@ pub const World = struct {
         for (c.samples, c.spots) |s, *spot| spot.* = shape.blend(s.triangle, s.parts);
         if (body.kind == .solid) {
             if (!balance(&c)) return false;
+            c.held = wanted.kind == .held;
+            c.asleep = c.held;
+            w.unproven = w.unproven or c.held;
         } else {
             c.radius = m.length(shape.high - shape.low) * 0.5;
             c.from = try a.dupe(V, shape.points);
@@ -513,6 +548,13 @@ pub const World = struct {
             c.rush = c.pace() + w.wallPace(c);
         }
         const all = w.colliders.items;
+        if (w.unproven) {
+            for (all) |*c| if (c.held) {
+                c.propped = w.rests(c);
+            };
+            w.unproven = false;
+        }
+        var woken = false;
         for (all, 0..) |*x, i| for (all[i + 1 ..], i + 1..) |*y, j| {
             if (!x.solid() and !y.solid()) continue;
             if (!x.free() and !y.free() and !x.moving and !y.moving) continue;
@@ -520,11 +562,25 @@ pub const World = struct {
             if (!meet(x.low, x.high, y.low, y.high, reach)) continue;
             // Lo que duerme se despierta si algo se le acerca deprisa.
             const lively = 4 * fall;
-            if (x.asleep and (y.pace() > lively or y.moving)) x.wake();
-            if (y.asleep and (x.pace() > lively or x.moving)) y.wake();
+            if (x.asleep and if (x.held) y.strikes(x) else y.pace() > lively or y.moving) {
+                woken = woken or x.held;
+                x.wake();
+            }
+            if (y.asleep and if (y.held) x.strikes(y) else x.pace() > lively or x.moving) {
+                woken = woken or y.held;
+                y.wake();
+            }
             if (!x.free() and !y.free()) continue;
             try w.close.append(a, .{ .a = @intCast(i), .b = @intCast(j), .reach = reach });
         };
+        // Al caer uno pueden quedarse sin apoyo los de encima, y así hasta arriba.
+        while (woken) {
+            woken = false;
+            for (all) |*c| if (c.held and c.propped and !w.rests(c)) {
+                c.wake();
+                woken = true;
+            };
+        }
         tasks.split(w.pool, w.close.items.len, 2, w, probeAll);
         try w.gather(&w.solids);
 
@@ -546,6 +602,21 @@ pub const World = struct {
         try w.solids.arrange(a, w.used.items, .same);
         try w.drapes.arrange(a, w.used.items, .same);
         try w.neighbors(span, fall);
+    }
+
+    /// Si debajo de un cuerpo hay algo quieto que lo aguanta.
+    fn rests(w: *const World, c: *const Collider) bool {
+        const near = c.radius * 0.05 + 0.01;
+        for (w.colliders.items) |*o| {
+            if (o == c or o.free() or !meet(c.low, c.high, o.low, o.high, near)) continue;
+            const top = if (o.solid()) (o.low[1] + o.high[1]) * 0.5 else o.high[1];
+            // De lado no aguanta: tiene que estar más abajo, y debajo de él.
+            const middle = (c.low + c.high) * splat(0.5);
+            if (top > middle[1] - (c.high[1] - c.low[1]) * 0.25) continue;
+            const wide = @min(c.high, o.high) - @max(c.low, o.low);
+            if (wide[0] > 0 and wide[2] > 0 or !o.solid()) return true;
+        }
+        return false;
     }
 
     /// Junta lo que ha encontrado cada trozo, y despierta lo que se ha tocado.
@@ -903,6 +974,7 @@ pub const World = struct {
     fn solve(w: *World, c: *Contact, since: f32) void {
         const h = w.step();
         c.force = 0;
+        c.rubbed = 0;
         var now = w.apart(c, since);
         if (now.distance >= 0) return;
         if (-now.distance > 0.5 * c.gap) {
@@ -938,6 +1010,7 @@ pub const World = struct {
         const hold = @min(length / loose, c.friction * c.force);
         w.push(c.a, x, way * splat(-hold));
         w.push(c.b, y, way * splat(hold));
+        c.rubbed = hold / h;
     }
 
     /// Con qué velocidad deben separarse después de tocarse.
@@ -966,6 +1039,34 @@ pub const World = struct {
         c.given = total;
         w.kick(c.a, now.a, by);
         w.kick(c.b, now.b, -by);
+    }
+
+    /// Si al corregir las posiciones ha sobrado rozamiento entre dos cuerpos, frena lo que
+    /// aún resbalan: en una pila, el peso de arriba no llega abajo en una sola pasada. Lo
+    /// que sobra se cuenta entre todos sus puntos, que se reparten el peso como pueden.
+    fn brake(w: *World, patch: []Contact, since: f32) void {
+        var spare: f32 = 0;
+        for (patch) |*c| if (c.touching) {
+            spare += c.friction * c.given - c.rubbed;
+        };
+        for (patch) |*c| {
+            if (spare <= 0) return;
+            if (!c.touching) continue;
+            const now = w.apart(c, since);
+            const v = w.speedOf(c.a, now.a, false) - w.speedOf(c.b, now.b, false);
+            const side = v - now.normal * splat(dot(v, now.normal));
+            const fast = m.length(side);
+            // Lo que resbala de verdad ya lo frena `solve`, con la fuerza justa.
+            if (fast < 1e-6 or fast > creep) continue;
+            const way = side / splat(fast);
+            const loose = w.weightless(c.a, now.a, way) + w.weightless(c.b, now.b, way);
+            if (!(loose > 0)) continue;
+            const hold = @min(fast / loose, spare, c.friction * c.given);
+            spare -= hold;
+            c.rubbed += hold;
+            w.kick(c.a, now.a, way * splat(-hold));
+            w.kick(c.b, now.b, way * splat(hold));
+        }
     }
 
     fn pullLink(w: *World, l: Link, inverse_square: f32) void {
@@ -1111,6 +1212,7 @@ pub const World = struct {
                         const patch = patches[if (backwards) patches.len - 1 - i else i];
                         const all = n.w.contacts.items[patch.first..][0..patch.count];
                         for (0..all.len) |k| one(n.w, &all[if (backwards) all.len - 1 - k else k], n.since);
+                        if (one == settle and all.len > 0 and all[0].a.who == .collider) n.w.brake(all, n.since);
                     }
                 }
             }.each;
@@ -1213,7 +1315,7 @@ pub const World = struct {
                 c.safe = .{ .at = c.at, .turn = c.turn };
                 // Lo que lleva un rato quieto deja de calcularse, y no tiembla.
                 c.calm = if (c.pace() < slow) c.calm + w.settings.frame else 0;
-                if (c.calm > 0.5) {
+                if (c.calm > 0.5 and !c.asleep) {
                     c.asleep = true;
                     c.speed = m.zero;
                     c.spin = m.zero;

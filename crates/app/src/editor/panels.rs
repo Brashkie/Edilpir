@@ -11,8 +11,8 @@ use edilpir_geometry::{Mesh, Modifiers, Solid, Unwrap, cone, cube, cylinder, pla
 use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{MotionKind, Tool};
 use edilpir_math::Vec3;
-use edilpir_scene::{
-    Document, Material, Object, ObjectId, Pattern, Physics, Scene, Shared, Transform, WeightMode, World,
+use edilpir_scene::{Breaking, Clones, Curve, Hair, Knot, Letters, Swarm, SwarmShape,
+    Document, Material, Object, ObjectId, Pattern, Physics, PhysicsKind, Scene, Shared, Transform, WeightMode, World,
 };
 use edilpir_platform::{Key, Pointer};
 use edilpir_ui::{Rect, Ui, Words};
@@ -21,7 +21,7 @@ use std::ffi::c_void;
 use std::ptr::null;
 
 /// Que no hay ninguno.
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 
 /// Lo que se ha pedido con un botón. El orden es el del núcleo.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -92,6 +92,34 @@ enum Order {
     Unlink,
     ApplyLinks,
     Nodes,
+    GrowHair,
+    Shave,
+    HairAll,
+    HairChosen,
+    Comb,
+    Uncomb,
+    GrowSwarm,
+    StopSwarm,
+    SwarmPiece,
+    GrowClones,
+    StopClones,
+    CloneOnto,
+    CloneField,
+    FreeClones,
+    Letters,
+    FocusOn,
+    Shatter,
+    AddCurve,
+    AddKnot,
+    RemoveKnot,
+    RoundKnots,
+    Ride,
+    RideCamera,
+    KeyMaterial,
+    StopMaterial,
+    KeyWorld,
+    StopWorld,
+    CloneAlong,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,7 +151,7 @@ impl From<&str> for Text {
 struct Given {
     document: *const Document,
     gap: i32,
-    /// Objetos, edición, escultura o esqueleto.
+    /// Objetos, edición, escultura, esqueleto o peinado.
     mode: u32,
     element: u32,
     tool: u32,
@@ -148,6 +176,9 @@ pub(super) enum Tab {
     Object,
     Material,
     Modifiers,
+    Clones,
+    Hair,
+    Particles,
     Physics,
     World,
 }
@@ -296,9 +327,14 @@ pub(super) struct Side {
     list: f32,
     offset: f32,
     tall: f32,
-    closed: u32,
+    closed: u64,
     last: u32,
     named: u32,
+    pub breaking: Breaking,
+    /// Los pedazos aguantan hasta que algo les da.
+    pub held: bool,
+    /// Punto elegido de una curva, o `NONE`.
+    pub knot: u32,
 }
 
 impl Default for Side {
@@ -316,6 +352,9 @@ impl Default for Side {
             closed: 0,
             last: NONE,
             named: NONE,
+            breaking: Breaking::default(),
+            held: true,
+            knot: NONE,
         }
     }
 }
@@ -334,6 +373,8 @@ struct Known {
     vertices: usize,
     triangles: usize,
     shown: usize,
+    /// Lo que hay que separar las copias para que no se toquen.
+    span: f32,
     /// Piezas que lo cortan sin aplicar.
     cutters: usize,
     maps: [Text; 3],
@@ -370,6 +411,23 @@ struct Edit {
 
     modify: bool,
     modifiers: Modifiers,
+
+    comb: bool,
+    hair: Hair,
+
+    flow: bool,
+    swarm: Swarm,
+
+    crowd: bool,
+    clones: Clones,
+
+    write: bool,
+    letters: Letters,
+
+    trace: bool,
+    curve: Curve,
+    /// El punto elegido, si lo hay.
+    knot: Knot,
 
     sky: bool,
     world: World,
@@ -438,6 +496,14 @@ unsafe extern "C" {
         joints: *mut skeleton::Settings,
         edit: *mut Edit,
     );
+    fn edilpir_spread_material(old: *const Material, new: *const Material, to: *mut Material);
+    fn edilpir_spread_physics(old: *const Physics, new: *const Physics, to: *mut Physics);
+    fn edilpir_spread_modifiers(old: *const Modifiers, new: *const Modifiers, to: *mut Modifiers);
+    fn edilpir_spread_hair(old: *const Hair, new: *const Hair, to: *mut Hair);
+    fn edilpir_spread_swarm(old: *const Swarm, new: *const Swarm, to: *mut Swarm);
+    fn edilpir_spread_clones(old: *const Clones, new: *const Clones, to: *mut Clones);
+    fn edilpir_spread_letters(old: *const Letters, new: *const Letters, to: *mut Letters);
+    fn edilpir_spread_curve(old: *const Curve, new: *const Curve, to: *mut Curve);
     fn edilpir_status_bar(ui: *mut c_void, r: *const Rect, given: *const Given, status: *const Status);
 }
 
@@ -451,6 +517,7 @@ impl Editor {
                 (Some(_), ..) => 1,
                 (_, Some(_), _) => 2,
                 (.., Some(_)) => 3,
+                _ if self.combing.is_some() => 4,
                 _ => 0,
             },
             element: self.edit.as_ref().map_or(0, |e| e.mode as u32),
@@ -583,6 +650,7 @@ impl Editor {
             vertices: 0,
             triangles: 0,
             shown: 0,
+            span: 1.0,
             cutters: 0,
             maps: [Text::NONE; 3],
             pinned: 0,
@@ -600,11 +668,12 @@ impl Editor {
         };
         // Lo que sigue tiene que vivir hasta después de la llamada. La página puede
         // cambiar en ella, y entonces lo suyo se ve en el fotograma siguiente.
-        let (mut wrong, mut levels, mut faces, mut lines) = (None, Vec::new(), Vec::new(), Vec::new());
+        let (mut wrong, mut levels, mut lines) = (None, Vec::new(), Vec::new());
         if let Some(o) = &object {
             let base = o.base();
             (known.vertices, known.triangles) = (base.positions().len(), base.triangles().len());
             known.shown = o.mesh.triangles().len();
+            known.span = span(o);
             known.cutters = self.document.scene.cutters(o.id).len();
             known.maps = o.maps.all().map(|m| m.as_ref().map_or(Text::NONE, |t| t.name.as_str().into()));
             if self.side.tab == Tab::Physics {
@@ -616,14 +685,11 @@ impl Editor {
                 && let Some(edit) = &self.edit
             {
                 known.has_uvs = edit.mesh.has_uvs();
-                faces = edit.faces();
-                known.faces = faces.len();
-                if faces.is_empty() {
-                    faces = (0..edit.mesh.faces.len()).collect();
-                }
+                known.faces = edit.faces().len();
                 if known.has_uvs {
-                    (known.low, known.high) = uv::bounds(&edit.mesh, &faces);
-                    lines = uv::outlines(&edit.mesh, &faces);
+                    let faces = edit.faces_or_all();
+                    (known.low, known.high) = uv::bounds(&edit.mesh, faces);
+                    lines = uv::outlines(&edit.mesh, faces);
                 }
                 if let Some(image) = o.texture.as_ref().filter(|_| o.material.pattern == Pattern::Image) {
                     let level = |l: &(usize, usize, Vec<u32>)| Level { width: l.0, height: l.1, pixels: l.2.as_ptr() };
@@ -644,7 +710,7 @@ impl Editor {
         // SAFETY: `None` es el nulo de todos los tipos que contiene, y el núcleo ha
         // escrito lo demás: sin objeto, los valores de ninguno, que no se leen.
         let edit = unsafe { edit.assume_init() };
-        self.apply_side(&edit, object, &faces)
+        self.apply_side(&edit, object)
     }
 
     /// Cómo va la simulación: qué se enseña de ella, cuántos fotogramas hay y el fallo.
@@ -658,7 +724,7 @@ impl Editor {
     }
 
     /// Aplica al documento lo que se ha hecho en el panel.
-    fn apply_side(&mut self, edit: &Edit, object: Option<Shared>, faces: &[usize]) -> Option<Request> {
+    fn apply_side(&mut self, edit: &Edit, object: Option<Shared>) -> Option<Request> {
         if edit.pick && edit.add {
             self.document.toggle(ObjectId(edit.picked));
         } else if edit.pick {
@@ -674,13 +740,23 @@ impl Editor {
                 | Order::PinChosen
                 | Order::Unpin
                 | Order::KeepPhysics
+                | Order::Shave
+                | Order::HairAll
+                | Order::HairChosen
+                | Order::Uncomb
+                | Order::StopSwarm
+                | Order::SwarmPiece
+                | Order::StopClones
+                | Order::CloneOnto
+                | Order::CloneAlong
+                | Order::CloneField
         );
         if let Some(mut own) = object
-            && (edit.object || edit.modify || edit.turn || edit.place || changes || edit.act.order == Order::CreateUvs)
+            && (edit.values() || edit.turn || edit.place || changes || edit.act.order == Order::CreateUvs)
         {
-            let id = own.id;
+            let (id, old) = (own.id, own.clone());
             let target = Shared::make_mut(&mut own);
-            if (edit.object || edit.modify || changes) && self.change(target, edit) {
+            if (edit.values() || changes) && self.change(target, edit) {
                 let mut edited = self.document.scene.clone();
                 if let Some(old) = edited.objects.iter_mut().find(|o| o.id == id) {
                     if old.transform != target.transform {
@@ -688,12 +764,17 @@ impl Editor {
                     }
                     *old = own;
                 }
+                // Lo que ha cambiado en uno cambia también en los demás elegidos.
+                let ids = self.document.selected();
+                for other in edited.objects.iter_mut().filter(|o| o.id != id && ids.contains(&o.id)) {
+                    self.follow(&old, edit, Shared::make_mut(other));
+                }
                 scene = Some(edited);
             } else if edit.turn {
                 self.turn_bone(id, edit.turned);
             } else {
                 if edit.place {
-                    self.edit_uvs(|mesh| uv::place(mesh, faces, &edit.placing));
+                    self.edit_uvs(|mesh, faces| uv::place(mesh, faces, &edit.placing));
                 }
                 if edit.act.order == Order::CreateUvs {
                     self.create_uvs(id);
@@ -701,34 +782,99 @@ impl Editor {
             }
         }
         if edit.sky {
-            scene.get_or_insert_with(|| self.document.scene.clone()).world = edit.world;
+            let now = self.now();
+            scene.get_or_insert_with(|| self.document.scene.clone()).set_world(edit.world, now);
         }
         if let Some(scene) = scene {
             self.begin_change();
             self.document.scene = scene;
         }
         match edit.act.order {
-            Order::Unwrap => self.edit_uvs(|mesh| mesh.unwrap(faces, UNWRAPS[edit.act.value as usize])),
+            Order::Unwrap => self.edit_uvs(|mesh, faces| mesh.unwrap(faces, UNWRAPS[edit.act.value as usize])),
             // Al llegar al panel se ha pasado por otras vistas.
-            Order::UvsFromView => self.in_main(|e| e.project_uvs(faces)),
-            Order::FitUvs => self.edit_uvs(|mesh| uv::fit(mesh, faces)),
+            Order::UvsFromView => self.in_main(Editor::project_uvs),
+            Order::FitUvs => self.edit_uvs(uv::fit),
             _ => return self.obey(edit.act),
         }
         None
+    }
+
+    /// Lleva a otro objeto elegido lo que el panel ha cambiado en `old`.
+    fn follow(&mut self, old: &Object, edit: &Edit, to: &mut Object) {
+        // SAFETY: son las mismas estructuras en los dos lados, y solo se escribe en la última.
+        unsafe {
+            if edit.object {
+                let mut material = to.material;
+                edilpir_spread_material(&old.material, &edit.material, &mut material);
+                if material != to.material {
+                    to.paint(material, self.now());
+                }
+                edilpir_spread_physics(&old.physics, &edit.physics, &mut to.physics);
+            }
+            if edit.modify {
+                let mut new = *to.modifiers();
+                edilpir_spread_modifiers(old.modifiers(), &edit.modifiers, &mut new);
+                if let Err(error) = to.set_modifiers(new) {
+                    self.message = error;
+                }
+            }
+            if let (true, Some(old), Some(mut new)) = (edit.comb, old.hair(), to.hair().copied()) {
+                edilpir_spread_hair(old, &edit.hair, &mut new);
+                to.set_hair(Some(new));
+            }
+            if let (true, Some(old), Some(mut new)) = (edit.flow, old.swarm(), to.swarm().copied()) {
+                edilpir_spread_swarm(old, &edit.swarm, &mut new);
+                to.set_swarm(Some(new));
+            }
+            if let (true, Some(old), Some(mut new)) = (edit.crowd, old.clones(), to.clones().copied()) {
+                edilpir_spread_clones(old, &edit.clones, &mut new);
+                to.set_clones(Some(new));
+            }
+            if let (true, Some(old), Some(mut new)) = (edit.write, old.letters(), to.letters().copied()) {
+                edilpir_spread_letters(old, &edit.letters, &mut new);
+                self.write(to, new);
+            }
+            if let (true, Some((old, _)), Some((new, knots))) = (edit.trace, old.curve(), to.curve()) {
+                let (mut new, knots) = (*new, knots.to_vec());
+                edilpir_spread_curve(old, &edit.curve, &mut new);
+                if let Err(error) = to.set_curve(new, knots) {
+                    self.message = error;
+                }
+            }
+        }
+        if (edit.object || edit.modify) && old.smooth != edit.smooth {
+            to.smooth = edit.smooth;
+        }
+        if edit.object {
+            unmap(to, edit.remove);
+        }
+        if edit.act.order == Order::KeepPhysics && to.physics.kind != PhysicsKind::None {
+            self.keep_physics(to);
+        }
+    }
+
+    /// Rehace un texto. Devuelve si se ha podido.
+    pub(super) fn write(&mut self, object: &mut Object, letters: Letters) -> bool {
+        let font = edilpir_platform::font_file().ok_or_else(|| "no hay ninguna letra TrueType instalada".to_owned());
+        match font.and_then(|font| object.set_letters(font, letters)) {
+            Ok(()) => true,
+            Err(error) => {
+                self.message = error;
+                false
+            }
+        }
     }
 
     /// Cambia un objeto como diga el panel. Devuelve si ha quedado distinto.
     fn change(&mut self, object: &mut Object, edit: &Edit) -> bool {
         let mut changed = edit.object;
         if edit.object {
-            (object.transform, object.material) = (edit.transform, edit.material);
-            (object.physics, object.smooth) = (edit.physics, edit.smooth);
-            match edit.remove {
-                0 => object.maps.relief = None,
-                1 => object.maps.roughness = None,
-                2 => object.maps.metallic = None,
-                _ => {}
+            object.transform = edit.transform;
+            if object.material != edit.material {
+                object.paint(edit.material, self.now());
             }
+            (object.physics, object.smooth) = (edit.physics, edit.smooth);
+            unmap(object, edit.remove);
         }
         if edit.modify {
             match object.set_modifiers(edit.modifiers) {
@@ -736,7 +882,94 @@ impl Editor {
                 Err(error) => self.message = error,
             }
         }
+        if edit.comb {
+            object.set_hair(Some(edit.hair));
+            changed = true;
+        }
+        if edit.flow {
+            object.set_swarm(Some(edit.swarm));
+            changed = true;
+        }
+        if edit.crowd {
+            object.set_clones(Some(edit.clones));
+            changed = true;
+        }
+        if edit.write {
+            changed |= self.write(object, edit.letters);
+        }
+        if edit.trace && let Some((_, knots)) = object.curve() {
+            let mut knots = knots.to_vec();
+            if let Some(knot) = knots.get_mut(self.side.knot as usize) {
+                *knot = edit.knot;
+            }
+            match object.set_curve(edit.curve, knots) {
+                Ok(()) => changed = true,
+                Err(error) => self.message = error,
+            }
+        }
         match edit.act.order {
+            Order::Shave => {
+                object.set_hair(None);
+                changed = true;
+            }
+            Order::Uncomb if !object.is_combed() => self.message = "No hay nada peinado a mano".into(),
+            Order::Uncomb => {
+                object.uncomb();
+                changed = true;
+            }
+            Order::StopSwarm => {
+                object.set_swarm(None);
+                changed = true;
+            }
+            Order::SwarmPiece => {
+                let other = self.document.selected().into_iter().filter(|&id| id != object.id).min();
+                if let (Some(other), Some(swarm)) = (other, object.swarm()) {
+                    object.set_swarm(Some(swarm.with_shape(SwarmShape::Piece, other.0)));
+                    changed = true;
+                } else {
+                    self.message = "Elige primero el objeto que se repite y, con Mayús, este; y vuelve a pulsar Objeto".into();
+                }
+            }
+            Order::StopClones => {
+                object.set_clones(None);
+                changed = true;
+            }
+            Order::CloneOnto | Order::CloneAlong | Order::CloneField => {
+                let other = self.document.selected().into_iter().filter(|&id| id != object.id).min();
+                let (Some(other), Some(old)) = (other, object.clones().copied()) else {
+                    self.message = "Elige primero el otro objeto y, con Mayús, este; y vuelve a pulsar".into();
+                    return changed;
+                };
+                let curved = |id| self.document.scene.get(id).is_some_and(|o| o.curve().is_some());
+                if edit.act.order == Order::CloneAlong && !curved(other) {
+                    self.message = "Lo otro que has elegido no es una curva: añade una con Mayús + A".into();
+                    return changed;
+                }
+                let new = if edit.act.order == Order::CloneAlong {
+                    let count = if old.way == Clones::ALONG { old.total() } else { 20 };
+                    Clones { way: Clones::ALONG, onto: other.0, counts: [count as u32, 1, 1], gap: [old.gap[0], 0.0, old.gap[2]], laps: 0.0, ..old }
+                } else if edit.act.order == Order::CloneOnto {
+                    // Pegadas a él, y no a la altura de antes.
+                    Clones { way: Clones::SURFACE, onto: other.0, counts: [old.total().max(100) as u32, 1, 1], gap: [old.gap[0], 0.0, old.gap[2]], ..old }
+                } else {
+                    // Que se note algo sin tener que tocar nada más.
+                    let still = old.push == 0.0 && old.size == 1.0 && old.twist == 0.0;
+                    let (size, reach) = if still { (0.0, span(object) * 3.0) } else { (old.size, old.reach) };
+                    Clones { field: other.0, size, reach, ..old }
+                };
+                object.set_clones(Some(new));
+                changed = true;
+            }
+            Order::HairAll => {
+                object.set_scalp(&[]);
+                changed = true;
+            }
+            Order::HairChosen => {
+                if let Some(points) = self.chosen_points("Pulsa Tab, elige las caras en las que crece y vuelve a pulsar Selección") {
+                    object.set_scalp(&points);
+                    changed = true;
+                }
+            }
             Order::MapByUv | Order::UnwrapObject => {
                 let how = (edit.act.order == Order::UnwrapObject).then(|| UNWRAPS[edit.act.value as usize]);
                 match uv::map_object(object, how) {
@@ -763,20 +996,175 @@ impl Editor {
 
     /// Los puntos por los que se quiere sujetar una tela.
     fn pins(&mut self, object: &Object, order: Order) -> Option<Vec<Vec3>> {
-        match (order, &self.edit) {
-            (Order::PinTop, _) => Some(super::physics::upper(object)),
-            (Order::Unpin, _) => Some(Vec::new()),
-            (_, Some(edit)) => {
-                Some(edit.vertices().into_iter().map(|v| edit.mesh.positions[v as usize]).collect())
+        match order {
+            Order::PinTop => Some(super::physics::upper(object)),
+            Order::Unpin => Some(Vec::new()),
+            _ => self.chosen_points("Pulsa Tab, elige los vértices que la sujetan y vuelve a pulsar Selección"),
+        }
+    }
+
+    /// Los vértices elegidos en la malla que se edita. Si no hay, lo dice con `help`.
+    fn chosen_points(&mut self, help: &str) -> Option<Vec<Vec3>> {
+        let points = self.edit.as_ref().map(|e| e.vertices().iter().map(|&v| e.mesh.positions[v as usize]).collect());
+        let points = points.filter(|p: &Vec<Vec3>| !p.is_empty());
+        if points.is_none() {
+            self.message = help.into();
+        }
+        points
+    }
+
+    /// Le pone pelo al objeto elegido y enseña sus ajustes.
+    fn grow_hair(&mut self) {
+        let Some(id) = self.document.selection() else {
+            self.message = "Elige antes un objeto".into();
+            return;
+        };
+        self.side.tab = Tab::Hair;
+        if self.document.scene.get(id).is_some_and(|o| o.hair().is_some()) {
+            return;
+        }
+        self.document.checkpoint();
+        if let Some(object) = self.document.scene.get_mut(id) {
+            object.set_hair(Some(object.fitting_hair()));
+        }
+    }
+
+    /// Hace que el objeto elegido eche partículas y enseña sus ajustes.
+    fn grow_swarm(&mut self) {
+        let Some(id) = self.document.selection() else {
+            self.message = "Elige antes un objeto".into();
+            return;
+        };
+        self.side.tab = Tab::Particles;
+        if self.document.scene.get(id).is_some_and(|o| o.swarm().is_some()) {
+            return;
+        }
+        self.document.checkpoint();
+        let to = self.document.scene.timeline.end.max(1) as f32;
+        if let Some(object) = self.document.scene.get_mut(id) {
+            object.set_swarm(Some(Swarm { to, ..Swarm::default() }));
+        }
+        self.message = "Pulsa Espacio para verlas moverse".into();
+    }
+
+    /// Repite el objeto elegido y enseña sus ajustes.
+    fn grow_clones(&mut self) {
+        let Some(id) = self.document.selection() else {
+            self.message = "Elige antes un objeto".into();
+            return;
+        };
+        self.side.tab = Tab::Clones;
+        let Some(object) = self.document.scene.get(id).filter(|o| o.clones().is_none()) else { return };
+        let gap = span(object);
+        self.document.checkpoint();
+        if let Some(object) = self.document.scene.get_mut(id) {
+            object.set_clones(Some(Clones { gap: [gap; 3], radius: gap * 3.0, long: gap * 5.0, ..Clones::default() }));
+        }
+    }
+
+    /// Cambia las copias por objetos sueltos, tal como se ven.
+    fn free_clones(&mut self) {
+        let Some(id) = self.document.selection() else { return };
+        let count = self.document.scene.get(id).and_then(|o| o.clones()).map_or(0, |c| c.total());
+        if count > MOST_FREE {
+            self.message = format!("Son {count} copias; como objetos sueltos caben hasta {MOST_FREE}");
+            return;
+        }
+        self.document.checkpoint();
+        let new = self.document.scene.bake_clones(self.document.frame(), Some(id));
+        self.message = format!("Objetos nuevos: {}", new.len());
+        self.document.select_all(new);
+    }
+
+    /// Añade un texto, y se escribe a continuación.
+    fn add_letters(&mut self) {
+        let Some(font) = edilpir_platform::font_file() else {
+            self.message = "No hay ninguna letra TrueType instalada".into();
+            return;
+        };
+        self.document.checkpoint();
+        match self.document.scene.add_letters(font, Letters::default(), "Texto") {
+            Ok(id) => {
+                self.document.select(Some(id));
+                self.side.tab = Tab::Object;
+                self.shell.name(Some((id, "")));
+                self.message = "Escribe el texto y pulsa Intro".into();
             }
-            _ => {
-                self.message = "Pulsa Tab, elige los vértices que la sujetan y vuelve a pulsar Selección".into();
-                None
+            Err(error) => {
+                self.document.rollback();
+                self.message = error;
             }
         }
     }
 
-    /// Pasa a objetos, edición, escultura o esqueleto.
+    /// Cambia lo elegido por sus pedazos, como diga el panel.
+    fn shatter(&mut self) {
+        let ids = self.document.selected();
+        if ids.is_empty() {
+            self.message = "Elige antes un objeto".into();
+            return;
+        }
+        self.side.tab = Tab::Physics;
+        let start = std::time::Instant::now();
+        let eye = self.main_orbit().camera().eye;
+        self.document.checkpoint();
+        let mut new = Vec::new();
+        for id in ids {
+            let scene = &mut self.document.scene;
+            let from = scene.get(id).and_then(|o| o.transform.matrix().inverse()).map_or(Vec3::ZERO, |m| m.point(eye));
+            let how = Breaking { from: from.to_array(), ..self.side.breaking };
+            match scene.shatter(id, &how, self.side.held, &self.pool) {
+                Ok(pieces) => new.extend(pieces),
+                Err(error) => {
+                    self.document.rollback();
+                    self.message = error;
+                    return;
+                }
+            }
+        }
+        self.message = format!("{} pedazos en {:.0} ms. Pulsa Espacio para ver cómo se mueven", new.len(), start.elapsed().as_secs_f64() * 1e3);
+        self.document.select_all(new);
+    }
+
+    /// Enfoca la cámara en el objeto elegido, esté donde esté en la imagen.
+    fn focus_on(&mut self) {
+        let camera = self.main_orbit().camera();
+        let object = self.document.selection().and_then(|id| self.document.scene.get(id));
+        let bounds = object.and_then(|o| Scene::bounds(self.document.scene.objects.iter().filter(|x| x.id == o.id)));
+        let Some((low, high)) = bounds else {
+            self.message = "Elige antes el objeto que tiene que salir nítido".into();
+            return;
+        };
+        let away = ((low + high) * 0.5 - camera.eye).dot(camera.forward);
+        if away <= 0.0 {
+            self.message = "Ese objeto está detrás de la cámara".into();
+            return;
+        }
+        self.document.checkpoint();
+        let mut world = self.document.scene.world;
+        world.lens.focus = away;
+        self.document.scene.set_world(world, self.now());
+    }
+
+    /// Pone una clave con el material de lo elegido, o le quita todas.
+    fn animate_material(&mut self, on: bool) {
+        let (ids, frame) = (self.document.selected(), self.now());
+        self.document.checkpoint();
+        for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id)) {
+            let object = Shared::make_mut(object);
+            if on { object.key_material(frame) } else { object.tints = Default::default() }
+        }
+        if on {
+            self.message = format!("Clave del material en el fotograma {frame}. Ve a otro y cambia lo que quieras");
+        }
+        self.show_strip();
+    }
+
+    fn show_strip(&mut self) {
+        (self.strip.open, self.graph.open) = (true, false);
+    }
+
+    /// Pasa a objetos, edición, escultura, esqueleto o peinado.
     fn set_mode(&mut self, mode: u32) {
         let now = self.given(0).mode;
         match if mode == 0 { now } else { mode } {
@@ -784,6 +1172,7 @@ impl Editor {
             1 => self.toggle_edit(),
             2 => self.toggle_sculpt(),
             3 => self.toggle_skeleton(),
+            4 => self.toggle_comb(),
             _ => {}
         }
     }
@@ -814,6 +1203,31 @@ impl Editor {
                 self.graph.open = false;
             }
             Order::Nodes => self.toggle_nodes(),
+            Order::GrowHair => self.grow_hair(),
+            Order::GrowSwarm => self.grow_swarm(),
+            Order::GrowClones => self.grow_clones(),
+            Order::FreeClones => self.free_clones(),
+            Order::Letters => self.add_letters(),
+            Order::FocusOn => self.focus_on(),
+            Order::Shatter => self.shatter(),
+            Order::AddCurve => self.add_curve(act.value as usize),
+            Order::AddKnot => self.add_knot(),
+            Order::RemoveKnot => self.remove_knot(),
+            Order::RoundKnots => self.round_knots(act.value),
+            Order::Ride => self.ride(),
+            Order::RideCamera => self.ride_camera(),
+            Order::KeyMaterial | Order::StopMaterial => self.animate_material(act.order == Order::KeyMaterial),
+            Order::KeyWorld | Order::StopWorld => {
+                let frame = self.now();
+                self.document.checkpoint();
+                if act.order == Order::KeyWorld {
+                    self.document.scene.key_world(frame);
+                    self.message = format!("Clave del mundo en el fotograma {frame}. Ve a otro y cambia lo que quieras");
+                } else {
+                    self.document.scene.timeline.weather = Default::default();
+                }
+                self.show_strip();
+            }
             Order::Box => self.box_armed = !self.box_armed,
             Order::Key => {
                 self.edit_key(edilpir_ui::key(act.value));
@@ -872,6 +1286,7 @@ impl Editor {
             Order::Play => self.toggle_playback(),
             Order::InsertKey => self.insert_key(),
             Order::Brush => self.brush.kind = act.value,
+            Order::Comb => self.brush.comb = act.value,
             Order::Paint => {
                 self.joints.mode = [WeightMode::Add, WeightMode::Remove, WeightMode::Even][act.value as usize];
             }
@@ -932,7 +1347,7 @@ impl Editor {
         } else if self.is_live {
             (6, two(self.live.passes() as usize, MAX_PASSES as usize))
         } else {
-            (7, two(scene.objects.iter().map(|o| o.mesh.triangles().len()).sum(), 0))
+            (7, two(scene.objects.iter().map(|o| o.mesh.triangles().len() * o.clones().map_or(1, Clones::total)).sum(), 0))
         }
     }
 
@@ -945,6 +1360,33 @@ impl Editor {
             None => 1.0,
         }
     }
+}
+
+impl Edit {
+    /// Si trae valores del objeto elegido.
+    fn values(&self) -> bool {
+        self.object || self.modify || self.comb || self.flow || self.crowd || self.write || self.trace
+    }
+}
+
+/// Más copias, como objetos sueltos, harían lento todo lo demás.
+const MOST_FREE: usize = 2000;
+
+/// Quita la imagen de relieve, de rugosidad o de metal.
+fn unmap(object: &mut Object, which: u32) {
+    match which {
+        0 => object.maps.relief = None,
+        1 => object.maps.roughness = None,
+        2 => object.maps.metallic = None,
+        _ => {}
+    }
+}
+
+/// Lo que hay que separar sus copias para que no se toquen.
+fn span(object: &Object) -> f32 {
+    let (low, high) = object.base().bounds().unwrap_or_default();
+    let size = high - low;
+    (size.x.max(size.y).max(size.z) * 1.25).max(0.01)
 }
 
 /// Giro e inclinación desde los que se mira de frente a un eje.

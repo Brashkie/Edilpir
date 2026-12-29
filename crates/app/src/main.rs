@@ -3,6 +3,8 @@
 
 use edilpir::{Editor, Request, demo_scene, is_project, load_scene, new_scene, save_png};
 use edilpir_platform::{Answer, Event, FileKind, Window, run};
+#[cfg(not(windows))]
+use edilpir::dialogs::{Chooser, Dialog, Host, Question};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +13,11 @@ const OPENABLE: FileKind =
     FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj"] };
 const MODEL: FileKind = FileKind { name: "Modelo glTF (.glb) u OBJ", extensions: &["glb", "obj"] };
 const PNG: FileKind = FileKind { name: "Imagen PNG", extensions: &["png"] };
-const SEQUENCE: FileKind = FileKind { name: "Secuencia de imágenes PNG", extensions: &["png"] };
+const FILMS: [FileKind; 3] = [
+    FileKind { name: "Secuencia de imágenes PNG", extensions: &["png"] },
+    FileKind { name: "Vídeo AVI", extensions: &["avi"] },
+    FileKind { name: "Animación GIF", extensions: &["gif"] },
+];
 const IMAGE: FileKind =
     FileKind { name: "Imagen PNG o JPEG", extensions: &["png", "jpg", "jpeg"] };
 
@@ -54,7 +60,7 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
             }
         }
         Request::Open => {
-            if let Some(path) = window.open_file(OPENABLE) {
+            if let Some(path) = choose(editor, window, OPENABLE, false) {
                 open(editor, window, path);
             }
         }
@@ -66,7 +72,7 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
             save(editor, window, true);
         }
         Request::ExportImage => {
-            if let Some(path) = window.save_file(PNG) {
+            if let Some(path) = choose(editor, window, PNG, true) {
                 editor.message = match save_png(&path, editor.view()) {
                     Ok(()) => format!("Imagen guardada: {}", path.display()),
                     Err(error) => error,
@@ -74,7 +80,7 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
             }
         }
         Request::ExportModel => {
-            if let Some(path) = window.save_file(MODEL) {
+            if let Some(path) = choose(editor, window, MODEL, true) {
                 editor.message = match editor.document.scene.flattened().and_then(|s| edilpir_exchange::export(&s, &path)) {
                     Ok(()) => format!("Modelo guardado: {}", path.display()),
                     Err(error) => error,
@@ -82,12 +88,12 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
             }
         }
         Request::ExportSequence => {
-            if let Some(path) = window.save_file(SEQUENCE) {
+            if let Some(path) = choose(editor, window, FILMS[editor.film_format()], true) {
                 editor.export_sequence(&path);
             }
         }
         Request::OpenTexture(slot) => {
-            if let Some(path) = window.open_file(IMAGE) {
+            if let Some(path) = choose(editor, window, IMAGE, false) {
                 editor.set_texture(&path, slot);
             }
         }
@@ -120,7 +126,7 @@ fn open(editor: &mut Editor, window: &Window, path: PathBuf) {
 /// Devuelve true si se ha guardado.
 fn save(editor: &mut Editor, window: &Window, ask_path: bool) -> bool {
     let known = editor.path.clone().filter(|_| !ask_path);
-    let Some(path) = known.or_else(|| window.save_file(PROJECT)) else { return false };
+    let Some(path) = known.or_else(|| choose(editor, window, PROJECT, true)) else { return false };
     match edilpir_scene::save(&editor.document.scene, &path) {
         Ok(()) => {
             editor.message = format!("Guardado: {}", path.display());
@@ -140,10 +146,68 @@ fn may_discard(editor: &mut Editor, window: &Window) -> bool {
     if !editor.document.has_unsaved_changes() {
         return true;
     }
-    match window.ask("Hay cambios sin guardar. ¿Quieres guardarlos?") {
+    match ask(editor, window, "Hay cambios sin guardar. ¿Quieres guardarlos?") {
         Answer::Yes => save(editor, window, false),
         Answer::No => true,
         Answer::Cancel => false,
+    }
+}
+
+// Windows trae sus diálogos. En los demás sistemas cada escritorio tiene los suyos, así
+// que se dibujan aquí.
+#[cfg(windows)]
+fn choose(_: &mut Editor, window: &Window, kind: FileKind, saving: bool) -> Option<PathBuf> {
+    if saving { window.save_file(kind) } else { window.open_file(kind) }
+}
+
+#[cfg(windows)]
+fn ask(_: &mut Editor, window: &Window, question: &str) -> Answer {
+    window.ask(question)
+}
+
+#[cfg(not(windows))]
+fn choose(editor: &mut Editor, window: &Window, kind: FileKind, saving: bool) -> Option<PathBuf> {
+    let dialog = Chooser::new(kind, saving, editor.path.as_deref());
+    converse(editor, window, dialog).flatten()
+}
+
+#[cfg(not(windows))]
+fn ask(editor: &mut Editor, window: &Window, question: &str) -> Answer {
+    converse(editor, window, Question::new(question)).unwrap_or(Answer::Cancel)
+}
+
+/// Atiende un diálogo hasta que se decide algo. `None` si se pierde la ventana.
+#[cfg(not(windows))]
+fn converse<D: Dialog>(editor: &mut Editor, window: &Window, mut dialog: D) -> Option<D::Result> {
+    let mut host = Host::new(editor.frame(), window.size().0);
+    let mut pressed = false;
+    window.set_pointer(Default::default());
+    window.request_redraw();
+    loop {
+        let event = window.next_event().ok()??;
+        pressed |= matches!(event, Event::MouseDown { .. });
+        if matches!(event, Event::MouseUp { .. }) && !pressed {
+            // Suelta lo que se pulsó antes de abrir el diálogo: es del editor.
+            editor.event(event);
+            continue;
+        }
+        if let Some(result) = host.event(&mut dialog, &event) {
+            return Some(result);
+        }
+        // Una pulsación se atiende en el acto; lo demás, cuando no quede nada por leer.
+        if !matches!(event, Event::Redraw | Event::MouseDown { .. } | Event::MouseUp { .. }) {
+            window.request_redraw();
+            continue;
+        }
+        let (width, height) = window.size();
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let (pixels, result) = host.draw(&mut dialog, (width, height), window.scale());
+        window.present(pixels, width, height);
+        if result.is_some() {
+            return result;
+        }
     }
 }
 

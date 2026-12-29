@@ -104,6 +104,7 @@ unsafe extern "C" {
         count: usize,
         out: *mut Point,
     ) -> bool;
+    fn edilpir_center(to_world: *const [Point; 4], positions: *const Point, chosen: *const u32, count: usize, out: *mut Point);
     safe fn edilpir_valid_scale(s: f32) -> f32;
 }
 
@@ -175,22 +176,34 @@ impl Motion {
         unsafe { edilpir_drag_object(self, &pivot, from, &mut out) }.then_some(out)
     }
 
-    /// Dónde quedan algunos vértices de un objeto. `None` si alguno se va al infinito.
+    /// Mueve algunos vértices de un objeto, en orden y sin repetir, desde `positions` hasta
+    /// `out`, que tiene los mismos. Falso si alguno se va al infinito.
     pub fn points(
         &self,
         pivot: Point,
         [to_world, to_local]: [&[Point; 4]; 2],
         positions: &[Point],
         chosen: &[u32],
-    ) -> Option<Vec<Point>> {
-        assert!(chosen.iter().all(|&v| (v as usize) < positions.len()));
-        let mut out = vec![[0.0; 3]; chosen.len()];
+        out: &mut [Point],
+    ) -> bool {
+        assert!(positions.len() == out.len() && chosen.is_sorted_by(|a, b| a < b));
+        assert!(chosen.last().is_none_or(|&v| (v as usize) < positions.len()));
         let (from, to, count) = (positions.as_ptr(), out.as_mut_ptr(), chosen.len());
-        // SAFETY: índices comprobados y sitio para todos.
-        let good =
-            unsafe { edilpir_drag_points(self, &pivot, to_world, to_local, from, chosen.as_ptr(), count, to) };
-        good.then_some(out)
+        // SAFETY: índices comprobados, y como no se repiten cada sitio lo escribe un hilo.
+        unsafe { edilpir_drag_points(self, &pivot, to_world, to_local, from, chosen.as_ptr(), count, to) }
     }
+}
+
+/// Centro en el mundo de algunos vértices de un objeto, si hay alguno.
+pub fn center(to_world: &[Point; 4], positions: &[Point], chosen: &[u32]) -> Option<Point> {
+    assert!(chosen.iter().all(|&v| (v as usize) < positions.len()));
+    let mut out = [0.0; 3];
+    if chosen.is_empty() {
+        return None;
+    }
+    // SAFETY: índices comprobados.
+    unsafe { edilpir_center(to_world, positions.as_ptr(), chosen.as_ptr(), chosen.len(), &mut out) };
+    Some(out)
 }
 
 /// Evita escalas nulas, que no se pueden invertir, sin perder el signo.

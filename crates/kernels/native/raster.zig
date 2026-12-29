@@ -5,6 +5,7 @@
 //! 3. Baldosas: cada una se rellena en un búfer local que cabe en caché y se
 //!    copia a la imagen. Al ser disjuntas no hay bloqueos, y el resultado no
 //!    depende del número de hilos.
+//! 4. Alambre de la malla que se edita, directo sobre la imagen acabada.
 //!
 //! La cobertura usa aristas enteras exactas con la regla superior-izquierda: dos
 //! triángulos que comparten arista no dejan huecos ni pintan dos veces.
@@ -84,6 +85,20 @@ const Shape = extern struct {
 /// Línea o punto sobre la imagen.
 const Mark = extern struct { from: P, to: P, color: u32, width: u8 };
 
+/// Las aristas de una malla y, si se eligen vértices, también ellos, encima de lo
+/// dibujado. Debe coincidir con `RawWires` en `src/raster.rs`.
+const Wires = extern struct {
+    positions: [*]const P,
+    count: usize,
+    edges: [*]const [2]u32,
+    edge_count: usize,
+    /// Por arista, si está elegida.
+    edges_on: [*]const bool,
+    /// Por vértice, o nulo si no se dibujan.
+    points_on: ?[*]const bool,
+    to_world: m.Affine,
+};
+
 const PaintFn = *const fn (*const Span, [*]const f32, u32, [*]u32) callconv(.c) void;
 
 const Frame = extern struct {
@@ -93,6 +108,8 @@ const Frame = extern struct {
     mark_count: usize,
     /// Por marca: 1 si se ve algún píxel suyo.
     seen: [*]u8,
+    /// Con `ids` no cuenta.
+    wires: ?*const Wires,
     pixels: [*]u32,
     paint: PaintFn,
     eye: P,
@@ -111,7 +128,16 @@ const Frame = extern struct {
 };
 
 /// Cuántos trabajos tiene cada fase; el contorno se hace en dos.
-const Plan = extern struct { vertices: usize, triangles: usize, marks: usize, tiles: usize, outline: usize };
+const Plan = extern struct {
+    vertices: usize,
+    triangles: usize,
+    marks: usize,
+    tiles: usize,
+    spots: usize,
+    /// Los de cada clase de alambre, que van una detrás de otra.
+    wires: [wire_kinds.len]usize,
+    outline: usize,
+};
 
 const Table = extern struct {
     create: *const fn () callconv(.c) ?*Raster,
@@ -122,6 +148,8 @@ const Table = extern struct {
     triangles: *const fn (*Raster, usize) callconv(.c) void,
     marks: *const fn (*Raster, usize) callconv(.c) void,
     tile: *const fn (*Raster, usize) callconv(.c) void,
+    spots: *const fn (*Raster, usize) callconv(.c) void,
+    wires: *const fn (*Raster, usize, usize) callconv(.c) void,
     find_outline: *const fn (*Raster, usize) callconv(.c) void,
     draw_outline: *const fn (*Raster, usize) callconv(.c) void,
     /// Triángulos que han sobrevivido al descarte.
@@ -136,6 +164,8 @@ const table: Table = .{
     .triangles = fillChunk,
     .marks = fillMarks,
     .tile = drawTile,
+    .spots = placeSpots,
+    .wires = drawWires,
     .find_outline = findOutline,
     .draw_outline = drawOutline,
     .drawn = drawn,
@@ -227,6 +257,14 @@ const Raster = struct {
     places: Buffer(Place) = .{},
     /// Un bit por píxel, por filas de palabras completas.
     outline: Buffer(u64) = .{},
+    /// Solo con alambre: la profundidad de la imagen, y la más lejana de cada celda.
+    depth: Buffer(f32) = .{},
+    farthest: Buffer(f32) = .{},
+    spots: Buffer(P) = .{},
+
+    fn wires(r: *const Raster) ?*const Wires {
+        return if (r.frame.ids == 0) r.frame.wires else null;
+    }
 
     fn shape(r: *const Raster, i: u32) *const Shape {
         return &r.frame.shapes[i];
@@ -267,6 +305,9 @@ fn destroy(r: *Raster) callconv(.c) void {
     r.mark_chunks.free();
     r.places.free();
     r.outline.free();
+    r.depth.free();
+    r.farthest.free();
+    r.spots.free();
     page.destroy(r);
 }
 
@@ -320,11 +361,24 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     const has_outline = outlined and frame.ids == 0;
     const words = (@as(usize, frame.width) + 63) / 64;
     if (has_outline) try r.outline.resize(words * frame.height);
+    var kinds: [wire_kinds.len]usize = @splat(0);
+    var spots: usize = 0;
+    if (r.wires()) |w| {
+        try r.depth.resize(@as(usize, frame.width) * frame.height);
+        try r.farthest.resize(cells(frame.width) * cells(frame.height));
+        try r.spots.resize(w.count);
+        spots = batches(w.count);
+        for (&kinds, wire_kinds) |*k, kind| {
+            k.* = if (!kind.points) batches(w.edge_count) else if (w.points_on != null) spots else 0;
+        }
+    }
     plan.* = .{
         .vertices = (vertices + batch_size - 1) / batch_size,
         .triangles = count,
         .marks = r.mark_chunks.items.len,
         .tiles = r.columns * r.rows,
+        .spots = spots,
+        .wires = kinds,
         .outline = if (has_outline) (frame.height + outline_rows - 1) / outline_rows else 0,
     };
 }
@@ -463,20 +517,43 @@ const View = struct {
         return @sqrt(0.12 + 0.88 * diffuse) * 255.0;
     }
 
-    /// Segmento recortado a la vista, con extremos (x, y, profundidad) en píxeles.
-    fn segment(s: *const View, from: P, to: P) ?[2]P {
-        const D = @Vector(3, f64);
+    const D = @Vector(3, f64);
+
+    /// Un punto del mundo, visto desde la cámara.
+    inline fn from(s: *const View, p: V) D {
+        const d = p - s.eye;
+        return .{ dot(d, s.right), dot(d, s.up), dot(d, s.forward) };
+    }
+
+    /// Distancias a los cinco planos: el cercano y los cuatro lados.
+    inline fn sides(s: *const View, a: D) [5]f64 {
+        return .{ a[2] - s.near, a[2] - a[0], a[2] + a[0], a[2] - a[1], a[2] + a[1] };
+    }
+
+    /// Si está dentro de la vista.
+    inline fn holds(s: *const View, a: D) bool {
+        var good = true;
+        for (s.sides(a)) |x| good = good and x >= 0;
+        return good;
+    }
+
+    /// Dónde cae en la imagen: x, y y profundidad.
+    inline fn place(s: *const View, p: D) P {
         const near: f64 = s.near;
-        var ends: [2]D = undefined;
-        for (&ends, [2]P{ from, to }) |*e, p| {
-            const d = @as(V, p) - s.eye;
-            e.* = .{ dot(d, s.right), dot(d, s.up), dot(d, s.forward) };
-        }
-        const a = ends[0];
-        const b = ends[1];
-        // Distancias a los cinco planos: el cercano y los cuatro lados.
-        const da = [5]f64{ a[2] - near, a[2] - a[0], a[2] + a[0], a[2] - a[1], a[2] + a[1] };
-        const db = [5]f64{ b[2] - near, b[2] - b[0], b[2] + b[0], b[2] - b[1], b[2] + b[1] };
+        const inv = 1.0 / @max(p[2], near);
+        return .{
+            @floatCast((0.5 + 0.5 * p[0] * inv) * @as(f64, @floatFromInt(s.camera.width))),
+            @floatCast((0.5 - 0.5 * p[1] * inv) * @as(f64, @floatFromInt(s.camera.height))),
+            @floatCast(near * inv),
+        };
+    }
+
+    /// Segmento recortado a la vista, con extremos (x, y, profundidad) en píxeles.
+    fn segment(s: *const View, start: P, end: P) ?[2]P {
+        const a = s.from(start);
+        const b = s.from(end);
+        const da = s.sides(a);
+        const db = s.sides(b);
         var t0: f64 = 0;
         var t1: f64 = 1;
         for (da, db) |p, q| {
@@ -486,18 +563,8 @@ const View = struct {
             if (p >= 0) t1 = @min(t1, t) else t0 = @max(t0, t);
         }
         if (t0 > t1) return null;
-        const width: f64 = @floatFromInt(s.camera.width);
-        const height: f64 = @floatFromInt(s.camera.height);
         var out: [2]P = undefined;
-        for (&out, [2]f64{ t0, t1 }) |*o, t| {
-            const p = a + (b - a) * @as(D, @splat(t));
-            const inv = 1.0 / @max(p[2], near);
-            o.* = .{
-                @floatCast((0.5 + 0.5 * p[0] * inv) * width),
-                @floatCast((0.5 - 0.5 * p[1] * inv) * height),
-                @floatCast(near * inv),
-            };
-        }
+        for (&out, [2]f64{ t0, t1 }) |*o, t| o.* = s.place(a + (b - a) * @as(D, @splat(t)));
         return out;
     }
 };
@@ -826,7 +893,7 @@ fn fillMarks(r: *Raster, job: usize) callconv(.c) void {
 fn placeMarks(r: *Raster, chunk: *MarkChunk, job: usize) Error!void {
     const first = job * mark_batch;
     const end = @min(first + mark_batch, r.frame.mark_count);
-    const closer = 1 + bias * m.narrowing(r.frame.tan_half_fov);
+    const closer = closeness(r);
     for (r.frame.marks[first..end], first..) |mark, index| {
         var from, var to = r.view.segment(mark.from, mark.to) orelse continue;
         from[2] *= closer;
@@ -848,14 +915,23 @@ fn placeMarks(r: *Raster, chunk: *MarkChunk, job: usize) Error!void {
     try chunk.bins.sort(r.columns, r.columns * r.rows);
 }
 
+/// Donde se dibujan las marcas: una baldosa o la imagen entera.
+const Canvas = struct {
+    color: [*]u32,
+    depth: [*]const f32,
+    stride: usize,
+    origin: [2]i32,
+    size: [2]i32,
+};
+
 /// Avanza píxel a píxel por el eje más largo y evalúa en el centro de cada uno,
 /// así que el redondeo no puede dejar huecos. Devuelve si algo queda a la vista.
-fn drawMark(tile: *Tile, mark: *const ScreenMark) bool {
+inline fn drawMark(canvas: *const Canvas, mark: *const ScreenMark) bool {
     const far = 1 << 20;
     const delta = [2]f32{ mark.to[0] - mark.from[0], mark.to[1] - mark.from[1] };
     const long: usize = @intFromBool(@abs(delta[1]) > @abs(delta[0]));
-    const origin = [2]i32{ @intCast(tile.ox), @intCast(tile.oy) };
-    const size = [2]i32{ @intCast(tile.w), @intCast(tile.h) };
+    const origin = canvas.origin;
+    const size = canvas.size;
     const width = mark.width;
     const a = whole(@min(mark.from[long], mark.to[long]), -far, far);
     const b = whole(@max(mark.from[long], mark.to[long]), -far, far);
@@ -876,14 +952,141 @@ fn drawMark(tile: *Tile, mark: *const ScreenMark) bool {
         while (row < @min(y + width, size[1])) : (row += 1) {
             var column = @max(x, 0);
             while (column < @min(x + width, size[0])) : (column += 1) {
-                const color = &tile.color[@intCast(row)][@intCast(column)];
-                if (!(z >= tile.depth[@intCast(row)][@intCast(column)])) continue;
+                const spot = @as(usize, @intCast(row)) * canvas.stride + @as(usize, @intCast(column));
+                if (!(z >= canvas.depth[spot])) continue;
                 seen = true;
-                color.* = color.* & 0xFF00_0000 | mark.color;
+                // En el alambre varios hilos pueden poner aquí lo mismo a la vez.
+                const old = @atomicLoad(u32, &canvas.color[spot], .monotonic);
+                const new = old & 0xFF00_0000 | mark.color;
+                if (new != old) @atomicStore(u32, &canvas.color[spot], new, .monotonic);
             }
         }
     }
     return seen;
+}
+
+// ------------------------------------------------------------------ alambre
+
+/// Las aristas de una malla densa son millones, pero solo de dos colores. Se dibujan por
+/// clases, y dentro de una el orden da igual: no hace falta repartirlas en baldosas ni
+/// guardarlas, y varios hilos pueden pintar a la vez con el mismo resultado siempre.
+const Kind = struct { points: bool, chosen: bool, color: u32, width: i32 };
+
+/// Lo elegido va encima, y los vértices, encima de las aristas.
+const wire_kinds = [_]Kind{
+    .{ .points = false, .chosen = false, .color = 0x14161A, .width = 1 },
+    .{ .points = false, .chosen = true, .color = 0xFFA028, .width = 2 },
+    .{ .points = true, .chosen = false, .color = 0x14161A, .width = 5 },
+    .{ .points = true, .chosen = true, .color = 0xFFA028, .width = 7 },
+};
+
+fn batches(count: usize) usize {
+    return (count + mark_batch - 1) / mark_batch;
+}
+
+/// Lado en píxeles de las celdas de `farthest`. Divide al de una baldosa.
+const patch = 8;
+
+fn cells(pixels: usize) usize {
+    return (pixels + patch - 1) / patch;
+}
+
+/// Guarda la profundidad de una baldosa y la más lejana de cada celda.
+fn keepDepth(r: *Raster, tile: *const Tile) void {
+    const width: usize = r.frame.width;
+    for (tile.depth[0..tile.h], tile.oy..) |*row, y| {
+        @memcpy(r.depth.items[y * width + tile.ox ..][0..tile.w], row[0..tile.w]);
+    }
+    var y: usize = 0;
+    while (y < tile.h) : (y += patch) {
+        const out = r.farthest.items[(tile.oy + y) / patch * cells(width) + tile.ox / patch ..];
+        var x: usize = 0;
+        while (x < tile.w) : (x += patch) {
+            var far = std.math.inf(f32);
+            for (tile.depth[y..@min(y + patch, tile.h)]) |*row| {
+                for (row[x..@min(x + patch, tile.w)]) |z| far = @min(far, z);
+            }
+            out[x / patch] = far;
+        }
+    }
+}
+
+/// Lo que se acercan las marcas.
+fn closeness(r: *const Raster) f32 {
+    return 1 + bias * m.narrowing(r.frame.tan_half_fov);
+}
+
+/// Dónde cae cada vértice, con profundidad negativa si está fuera de la vista.
+fn placeSpots(r: *Raster, job: usize) callconv(.c) void {
+    const w = r.frame.wires.?;
+    const from = job * mark_batch;
+    const to = @min(from + mark_batch, w.count);
+    const transform = w.to_world;
+    const view = r.view;
+    const closer = closeness(r);
+    for (r.spots.items[from..to], w.positions[from..to]) |*o, p| {
+        const at = view.from(m.point(&transform, p));
+        o.* = if (view.holds(at)) view.place(at) else .{ 0, 0, -1 };
+        o[2] *= closer;
+    }
+}
+
+/// Si algo tapa seguro todo lo que hay entre dos sitios de la imagen.
+inline fn buried(r: *const Raster, from: P, to: P, width: i32) bool {
+    const Q = @Vector(4, f32);
+    const margin: f32 = @floatFromInt(width);
+    const right: f32 = @floatFromInt(r.frame.width - 1);
+    const bottom: f32 = @floatFromInt(r.frame.height - 1);
+    // Izquierda, arriba, derecha y abajo, con las dos últimas en negativo.
+    const a: Q = .{ from[0], from[1], -from[0], -from[1] };
+    const b: Q = .{ to[0], to[1], -to[0], -to[1] };
+    const box = @min(@max(@min(a, b) - @as(Q, @splat(margin)), Q{ 0, 0, -right, -bottom }), Q{ right, bottom, 0, 0 });
+    const pixels: @Vector(4, u32) = @intFromFloat(@abs(box));
+    const x0, const y0, const x1, const y1 = pixels / @as(@Vector(4, u32), @splat(patch));
+    // Una línea larga tiene de todo a los lados: no merece la pena mirarlo.
+    if (x1 - x0 > 3 or y1 - y0 > 3) return false;
+    const top = @max(from[2], to[2]) * (1 + 1e-5);
+    const columns = cells(r.frame.width);
+    for (y0..y1 + 1) |y| {
+        for (r.farthest.items[y * columns ..][x0 .. x1 + 1]) |far| if (!(top < far)) return false;
+    }
+    return true;
+}
+
+fn drawWires(r: *Raster, which: usize, job: usize) callconv(.c) void {
+    switch (which) {
+        inline 0...wire_kinds.len - 1 => |i| drawKind(r, wire_kinds[i], job),
+        else => unreachable,
+    }
+}
+
+fn drawKind(r: *Raster, comptime kind: Kind, job: usize) void {
+    const w = r.frame.wires.?;
+    const canvas: Canvas = .{
+        .color = r.frame.pixels,
+        .depth = r.depth.items.ptr,
+        .stride = r.frame.width,
+        .origin = .{ 0, 0 },
+        .size = .{ @intCast(r.frame.width), @intCast(r.frame.height) },
+    };
+    const on = if (kind.points) w.points_on.? else w.edges_on;
+    const from = job * mark_batch;
+    const to = @min(from + mark_batch, if (kind.points) w.count else w.edge_count);
+    const spots = r.spots.items;
+    for (on[from..to], from..) |chosen, i| {
+        if (chosen != kind.chosen) continue;
+        const ends: [2]u32 = if (kind.points) @splat(@intCast(i)) else w.edges[i];
+        var a = spots[ends[0]];
+        var b = spots[ends[1]];
+        if (a[2] < 0 or b[2] < 0) {
+            if (kind.points) continue;
+            a, b = r.view.segment(m.point(&w.to_world, w.positions[ends[0]]), m.point(&w.to_world, w.positions[ends[1]])) orelse continue;
+            a[2] *= closeness(r);
+            b[2] *= closeness(r);
+        }
+        if (buried(r, a, b, kind.width)) continue;
+        _ = drawMark(&canvas, &.{ .from = a, .to = b, .color = kind.color, .width = kind.width, .index = 0 });
+    }
 }
 
 // ------------------------------------------------------------------ baldosas
@@ -919,12 +1122,20 @@ fn drawTile(r: *Raster, index: usize) callconv(.c) void {
         }
     };
     if (f.grid != 0 and f.ids == 0) drawGrid(&tile, &r.view);
+    if (r.wires() != null) keepDepth(r, &tile);
+    const canvas: Canvas = .{
+        .color = @ptrCast(&tile.color),
+        .depth = @ptrCast(&tile.depth),
+        .stride = tile_size,
+        .origin = .{ @intCast(tile.ox), @intCast(tile.oy) },
+        .size = .{ @intCast(tile.w), @intCast(tile.h) },
+    };
     for (r.mark_chunks.items) |*chunk| {
         if (!chunk.ready) continue;
         for (chunk.bins.of(index)) |i| {
             const mark = &chunk.marks.items[i];
             // Varias baldosas pueden ver la misma marca a la vez.
-            if (drawMark(&tile, mark)) @atomicStore(u8, &f.seen[mark.index], 1, .monotonic);
+            if (drawMark(&canvas, mark)) @atomicStore(u8, &f.seen[mark.index], 1, .monotonic);
         }
     }
     for (tile.color[0..tile.h], tile.oy..) |*row, y| {

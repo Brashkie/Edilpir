@@ -20,6 +20,7 @@ const colors = [3]u32{ 0xE8606A, 0x7CC850, 0x5C90F5 };
 /// De las claves de los objetos y de la cámara.
 const key_colors = [2]u32{ 0xFFA028, 0x6CC04A };
 const sizes = [3][]const u8{ "1280x720", "1920x1080", "640x360" };
+const formats = [3][]const u8{ "Imágenes", "Vídeo AVI", "GIF" };
 
 /// Menos fotogramas a la vista no ayudan.
 const closest = 4.0;
@@ -62,6 +63,8 @@ const Panel = extern struct {
     /// De las imágenes que se exportan: cuál de `sizes`, y muestras por píxel.
     size: u32 = 0,
     samples: u32 = 32,
+    /// Cuál de `formats`.
+    format: u32 = 0,
     graph: Graph = .{},
 };
 
@@ -253,7 +256,8 @@ export fn edilpir_timeline(u: *Ui, p: *Panel, g: *const Given, act: *Act) void {
     act.timing = u.whole(top.cell(text * 6), "Final", &act.end, .{ 1, max_frame }, 0.25);
     act.timing = u.whole(top.cell(text * 7), "Por segundo", &act.fps, .{ 1, 240 }, 0.1) or act.timing;
     if (act.timing) now = @min(now, act.end);
-    act.send = u.button(top.fit("Exportar secuencia"), "Exportar secuencia", false) and !g.exporting;
+    act.send = u.button(top.fit("Exportar"), "Exportar", false) and !g.exporting;
+    if (u.button(top.fit("Vídeo AVI"), formats[p.format % 3], false)) p.format = (p.format + 1) % 3;
     if (u.button(top.fit("1920x1080"), sizes[p.size % 3], false)) p.size = (p.size + 1) % 3;
     _ = u.whole(top.cell(text * 8), "Muestras", &p.samples, .{ 1, 512 }, 0);
 
@@ -339,7 +343,7 @@ const Strip = struct {
             const w = font.width(number);
             s.u.label(.{ .x = @min(x + 3, ruler.x + ruler.w - w), .y = ruler.y, .w = w, .h = text }, number, interface.dim);
         }
-        for ([_][]const u8{ "Objetos", "Cámara" }, key_colors, 0..) |name, color, i| {
+        for ([_][]const u8{ if (s.g.camera_only) "Mundo" else "Objetos", "Cámara" }, key_colors, 0..) |name, color, i| {
             const own = s.line(@intCast(i));
             c.fill(own, back);
             s.u.label(.{ .x = s.g.r.x + gap, .y = own.y, .w = text * 4 - gap, .h = own.h }, name, interface.dim);

@@ -11,7 +11,7 @@ use edilpir_kernels::render::{self, Render, Shape};
 use edilpir_kernels::{self as kernels, Kernels, bvh::Bvh, tasks::Pool};
 use edilpir_math::Vec3;
 use edilpir_raster::{Camera, Image, Look, Paint};
-use edilpir_scene::{Object, Pattern, Scene, Sky, Texture};
+use edilpir_scene::{Lens, Object, Pattern, Scene, Sky, Texture};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -200,11 +200,18 @@ impl PathTracer {
             sky: (w.sky == Sky::Air) as u32,
             haze: w.haze,
             rest: [0.0; 3],
+            lens: w.lens,
         };
         // SAFETY: `meshes` y `scene` mantienen vivo lo que señalan hasta la próxima escena,
         // y las mallas, sus árboles y las imágenes no cambian una vez hechos.
         unsafe { self.render.set_scene(instances, &shapes, &world) };
         self.shapes = shapes;
+    }
+
+    /// Cambia el acabado sin descartar lo acumulado; la abertura y el enfoque, no.
+    pub fn set_finish(&mut self, lens: &Lens) {
+        self.scene.world.lens = *lens;
+        self.render.set_finish(lens);
     }
 
     /// Cambia la vista y descarta lo acumulado.
@@ -341,6 +348,67 @@ mod tests {
             let sum: f32 = tracer.render.pixels().iter().map(|p| p.color[1] / p.count).sum();
             let mean = sum / tracer.render.pixels().len() as f32;
             assert!((low..high).contains(&mean), "metal {metallic}, rugosidad {roughness}: {mean}");
+        }
+    }
+
+    /// Lo que está a la distancia enfocada sale igual con la lente que sin ella, y lo demás
+    /// se extiende; sin distancia se enfoca lo del centro.
+    #[test]
+    fn the_lens_blurs_only_what_is_out_of_focus() {
+        let mut scene = Scene::default();
+        scene.world.sky_strength = 0.0;
+        scene.world.sun_strength = 0.0;
+        let ball = scene.add("Bola", Arc::new(sphere(0.2, 32, 16)), true);
+        ball.material.emission = 5.0;
+        let mut lit = |aperture, focus| {
+            (scene.world.lens.aperture, scene.world.lens.focus) = (aperture, focus);
+            let t = tracer(&scene, camera(3.0, 0.3), 48, 48);
+            t.render.pixels().iter().filter(|p| p.color[1] > 0.1).count() as f32
+        };
+        let sharp = lit(0.0, 0.0);
+        // La superficie de delante, que es lo que hay en el centro, está a 2,8.
+        for focus in [2.9, 0.0] {
+            let same = lit(0.15, focus);
+            assert!((same / sharp - 1.0).abs() < 0.15, "{sharp} {same}");
+        }
+        let (near, far) = (lit(0.15, 1.5), lit(0.15, 9.0));
+        assert!(near > sharp * 1.8 && far > sharp * 1.3, "{sharp} {near} {far}");
+    }
+
+    /// El acabado pasa por otro camino, que sin cambios da la misma imagen, y no descarta
+    /// lo acumulado.
+    #[test]
+    fn finishing_keeps_the_render() {
+        let mut scene = Scene::default();
+        scene.add("Bola", Arc::new(sphere(1.0, 32, 16)), true).material.color = [0.8, 0.3, 0.1];
+        for kernels in kernels::supported() {
+            let mut t = PathTracer::with_kernels(Arc::new(Pool::new(4)), kernels);
+            t.set_scene(&scene);
+            t.set_view(camera(4.0, 0.4), 61, 37);
+            while t.passes() < 8 {
+                t.advance(Duration::MAX);
+            }
+            for denoise in [false, true] {
+                let mut image = |lens| {
+                    t.set_finish(&lens);
+                    let mut image = Image::new(1, 1);
+                    t.resolve(denoise, 1.0, &mut image);
+                    image.pixels().to_vec()
+                };
+                let plain = image(Lens::default());
+                let near = image(Lens { saturation: 1e-6, ..Lens::default() });
+                for (a, b) in plain.iter().zip(&near) {
+                    for shift in [0, 8, 16] {
+                        assert!((a >> shift & 255).abs_diff(b >> shift & 255) <= 1, "{a:x} {b:x}");
+                    }
+                }
+                let gray = image(Lens { saturation: -1.0, ..Lens::default() });
+                assert!(gray.iter().all(|p| (p & 255).abs_diff(p >> 16 & 255) <= 1));
+                let sum = |list: &[u32]| list.iter().map(|p| (p >> 8 & 255) as u64).sum::<u64>();
+                assert!(sum(&image(Lens { exposure: 1.0, ..Lens::default() })) > sum(&plain));
+                assert_eq!(image(Lens::default()), plain);
+            }
+            assert_eq!(t.passes(), 8);
         }
     }
 

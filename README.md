@@ -10,25 +10,31 @@
 
 [Get started](#get-started) · [User guide](docs/GUIDE.md) · [Performance](#performance) · [Roadmap](#status-and-roadmap) · [License](#license)
 
-<img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset" width="100%">
+<img src="docs/imagenes/video-portada.gif" alt="Video: the word EDILPIR in orange letters over a rippling sea of 3,750 blue cubes, circled by chrome balls" width="100%">
 
-<sub>Rendered with Edilpir at 1920×860 in about two minutes, using only the processor.</sub>
+<sub>3,750 cubes, one text and one camera move. Modeled, animated, rendered and saved as this video by Edilpir, using only the processor.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/imagenes/cifras-oscuro.svg">
-  <img src="docs/imagenes/cifras-claro.svg" alt="2.8 MB program, 29 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
+  <img src="docs/imagenes/cifras-claro.svg" alt="3.4 MB program, 29 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
 </picture>
 
 </div>
+
+## From an empty scene to this, in 20 seconds
+
+<img src="docs/imagenes/video-editor.gif" alt="Video of the editor: a cube is repeated 400 times in a wave, turned into a helix and back, a 3D text is typed, colored and rendered live" width="100%">
+
+Add a cube, repeat it in a wave, type a text, press V. Everything stays editable.
 
 ## Why Edilpir
 
 Most 3D software expects a powerful graphics card. Edilpir is designed for the computer you already have.
 
 - **Runs on modest hardware.** Everything is computed by the processor, using all its cores. An office PC with integrated graphics is enough.
-- **Light.** One 2.8 MB file, with nothing to install. It uses 29 MB of RAM with the sample scene open and practically no processor time when idle.
+- **Light.** One 3.4 MB file, with nothing to install. It uses 29 MB of RAM with the sample scene open and practically no processor time when idle.
 - **Complete in one place.** Model, sculpt, pose, simulate, animate and render without switching programs.
-- **Its own work, end to end.** The renderer, the physics, the interface, the icons and the file readers are all written from scratch.
+- **Its own work, end to end.** The renderer, the physics, the interface, the icons, the file readers and even the video encoder are written from scratch.
 - **Free.** Open source under the GPL.
 
 ## See it in action
@@ -47,8 +53,28 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 <td><img src="docs/imagenes/esqueleto.png" alt="A body bent by four bones"><br><b>Skeletons</b><br>Click to place bones, drag to pose. Weights are automatic, and you can paint over them.</td>
 </tr>
 <tr>
-<td><img src="docs/imagenes/tela.png" alt="Animation: a cloth falls over a golden ring"><br><b>Physics</b><br>Cloth, rigid bodies, wind and moving obstacles. This animation was simulated and rendered in Edilpir.</td>
+<td><img src="docs/imagenes/video-fisica.gif" alt="Video: a red cloth falls over a chrome ball, and colored cubes, balls and rings drop onto it"><br><b>Physics</b><br>Cloth, rigid bodies, wind and moving obstacles. Simulated, rendered and saved as video in Edilpir.</td>
 <td><img src="docs/imagenes/cuatro-vistas.png" alt="Top, front, right and perspective views at once"><br><b>Four views</b><br>Press Q to work from every side at once.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/video-muro.gif" alt="Video: a chrome ball flies through a brick wall, which breaks apart around the hole"><br><b>Break anything</b><br>Turn a solid into bricks, chunks or splinters that hold until something hits them.</td>
+<td><img src="docs/imagenes/curvas.png" alt="An orange tube, a white vase, a golden star and a blue ribbon, with the background slightly out of focus"><br><b>Curves and camera focus</b><br>Tubes, ribbons, vases and signs from a few points you drag, seen through a lens that blurs the distance.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/nodos.png" alt="Node panel that builds a worn paint material on a sphere"><br><b>Material nodes</b><br>Build wood, marble or worn paint by connecting boxes. Six recipes to start from.</td>
+<td><img src="docs/imagenes/cortes.png" alt="A solid with cuts that can still be moved"><br><b>Movable cuts</b><br>Drag a hole after making it; the solid updates as you move.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/pelo.png" alt="Three balls with straight hair, curls and hedgehog spines"><br><b>Hair</b><br>Fur, curls or spines on any object, with weight, clumps and color from root to tip. It swings when the object moves.</td>
+<td><img src="docs/imagenes/peinado.png" alt="A ball of fur with a parting made with the brush"><br><b>Combing</b><br>Comb, cut, lengthen and lift hair with a brush, on both sides at once.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/particulas.png" alt="A campfire with sparks, confetti and dice"><br><b>Particles</b><br>Fire, smoke, rain, snow or copies of any object. Jump to any frame with nothing to compute first.</td>
+<td><img src="docs/imagenes/choques.png" alt="Snow resting on a cube and a ring, next to a ball of fur in the wind"><br><b>Collisions and wind</b><br>Particles land on your objects, even moving ones, and hair bends with the wind.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/buscador.png" alt="Search box with matching actions"><br><b>Find any action</b><br>Press F3 and type what you want to do.</td>
+<td><img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset"><br><b>Realistic light</b><br>Area lamps, metal, glass and a physical sky. Rendered at 1920×860 in about two minutes.</td>
 </tr>
 </table>
 
@@ -58,11 +84,16 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 |---|---|
 | **Modeling** | Vertices, edges and faces; extrude, inset, bevel, loop cut, knife; join, subtract and intersect solids, for good or keeping every piece movable |
 | **Modifiers** | Mirror, round corners, smooth, thickness, twist, taper and bend, noise relief, array, ring |
+| **Clones** | Up to 20,000 copies of any object in a grid, a ring, a spiral, along a curve or over another object; step, random, wave, appearance and field effects, all animated without keys |
+| **Curves** | Tubes, ribbons, lathed vases and thick profiles from points you drag; send any object, the camera or a row of clones along them |
+| **3D text** | Solid letters from a font in your system, with thickness, bevel and spacing; the text stays editable |
 | **Sculpting** | Inflate, smooth, grab, flatten, pinch, add layers and carve creases, with symmetry and dynamic detail |
-| **Animation** | Keys for objects, camera and bones; editable curves; export as an image sequence |
-| **Physics** | Cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind |
+| **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves; export as video (`.avi`), animated `.gif` or an image sequence |
+| **Physics** | Break any solid into bricks, chunks or splinters that hold until something hits them; cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind |
 | **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; nodes, with ready-made wood, marble, rust, brick, stone and leather; UV editor |
-| **Rendering** | Path tracing with area lights, a physically based sky and noise removal |
+| **Hair** | Up to 200,000 hairs per object, on all of it or on chosen faces; weight, clumps, curls, sway and wind, root and tip colors; brushes to comb, cut, lengthen and lift |
+| **Particles** | Fire, smoke, sparks, rain, snow, confetti or copies of any object; wind, swirl, bounce, collisions with still or moving objects, glow that lights the scene |
+| **Rendering** | Path tracing with area lights, a physically based sky and noise removal; depth of field, and image finish with exposure, contrast, glow and vignette |
 | **Working comfort** | Undo history of 200 steps, search for any action with F3, exact values everywhere |
 
 **File formats**
@@ -75,6 +106,7 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | `.obj` with materials | ✓ | ✓ |
 | `.png` image | ✓ | ✓ |
 | `.jpg` image | ✓ | |
+| `.avi` and `.gif` video | | ✓ |
 
 ## Performance
 
@@ -92,10 +124,10 @@ All figures were measured on a 2020 mid-range PC: Intel Core i5-10400 (6 cores),
 
 | Open scene | Editing | Live render on |
 |---|---:|---:|
-| Sample scene, 46,000 triangles | 29 MB | 113 MB |
-| 100,000 triangles | 35 MB | 122 MB |
-| 1 million triangles | 80 MB | 225 MB |
-| 4 million triangles | 200 MB | 539 MB |
+| Sample scene, 46,000 triangles | 29 MB | 94 MB |
+| 100,000 triangles | 35 MB | 103 MB |
+| 1 million triangles | 80 MB | 206 MB |
+| 4 million triangles | 200 MB | 519 MB |
 
 Physical memory (working set) of the real window at 1440×900, with a single object in the last three rows. Editing: 3 seconds after opening. Live render: 5 seconds after pressing V.
 
@@ -117,11 +149,12 @@ The undo history can add up to 512 MB in long sessions with large meshes, and a 
 |---|---:|
 | Draw 1 million triangles at 1080p | 10 ms |
 | Sculpt a mesh of 1 million triangles | 15 ms |
-| Pose 20 bones on 1 million triangles | 19 ms |
-| Move one object among 50,000 | 20 ms |
-| Move 245,000 selected faces | 33 ms |
-| Paint weights on 1 million triangles | 35 ms |
-| Inset 245,000 selected faces | 101 ms |
+| Pose 20 bones on 1 million triangles | 14 ms |
+| Move one object among 50,000 | 22 ms |
+| Paint weights on 1 million triangles | 32 ms |
+| Move 245,000 selected faces | 16 ms |
+| Move 980,000 selected faces | 38 ms |
+| Inset 245,000 selected faces | 60 ms |
 
 | One-off tasks | Time |
 |---|---:|
@@ -131,7 +164,7 @@ The undo history can add up to 512 MB in long sessions with large meshes, and a 
 | Open an `.obj` with 500,000 faces | 0.08 s |
 | Prepare 1 million triangles for rendering | 0.10 s |
 
-The renderer traces about 34 million light paths per second. Results vary by up to 15 % between runs.
+The renderer traces about 37 million light paths per second. Results vary by up to 15 % between runs.
 
 </details>
 
@@ -141,11 +174,12 @@ You can repeat the measurements on your computer with the [benchmarks](docs/GUID
 
 **You need**
 
-- 64-bit Windows; Edilpir is developed and tested on Windows 11. On other systems, only the command line works for now.
+- 64-bit Windows; Edilpir is developed and tested on Windows 11.
+- Or 64-bit Linux, as an early preview: it builds, and its window code passes its tests against a simulated display, but it has not run on a real Linux desktop yet. It needs X11, or Wayland with XWayland, and at least one TrueType font installed. Reports are welcome.
 - Any 64-bit Intel or AMD processor. If it supports AVX2, Edilpir uses it automatically.
 - No graphics card.
 
-There is no installer yet, so you build it yourself. With a recent Rust and Zig 0.14 in your `PATH` (or its path in the `ZIG` variable):
+There is no installer yet, so you build it yourself. It takes two free compilers and a few minutes; [BUILDING.txt](docs/BUILDING.txt) says which ones and where to get them. Then:
 
 ```
 git clone https://github.com/Brashkie/Edilpir.git
@@ -168,7 +202,7 @@ You can also drag projects, models and images onto the window.
 | Drag, wheel | Orbit and zoom |
 | Shift + A | Add an object |
 | G, R, S | Move, rotate, scale |
-| Tab, E, H | Edit mode, sculpt mode, skeleton mode |
+| Tab, E, H, P | Edit mode, sculpt mode, skeleton mode, combing mode |
 | V | Live render |
 | F3 | Search for any action by name |
 
@@ -180,11 +214,18 @@ Version 0.2, in development. It already covers the whole path from an empty scen
 
 - [x] Modeling, non-destructive solids and modifiers
 - [x] Sculpting with dynamic detail
+- [x] Hair with weight, clumps and curls, and brushes to comb it
+- [x] Particles that collide with objects
+- [x] Hair that sways and follows the wind
 - [x] Materials, material nodes, UVs, sky and path tracing
 - [x] Animation, skeletons and physics
+- [x] Clones with effects, and 3D text
+- [x] Curves, and objects that break into pieces
+- [x] Depth of field, image finish and animated materials
+- [x] Video export
 - [x] glTF and OBJ exchange
-- [ ] Window on Linux
-- [ ] Hair and particles
+- [x] Window on Linux (early preview)
+- [ ] Linux tested on real desktops
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
 
@@ -195,16 +236,10 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-`tools/revisor.pas` checks and summarizes `.edil` files without sharing any code with the editor. It is optional and needs Free Pascal 3.2:
+Every push is set up to be built and tested on Windows and Linux. On Linux, the tests also open the real window on a virtual display and keep a screenshot of it.
 
-```
-fpc -O3 tools/revisor.pas
-tools/revisor scene.edil
-```
-
-If Free Pascal is installed in its usual folder, or `EDILPIR_FPC` holds the path of its compiler, `edilpir-stress archivos` also compares the two readers.
-
-`tools/cielo.f90` is a slow, double-precision version of the sky, written separately. `edilpir-stress cielo` compiles it and measures how far the editor's sky is from it. It needs a 64-bit gfortran, found through `EDILPIR_FORTRAN` or in the usual MSYS2 folder. `tools/metal.f90` and `tools/vidrio.f90` compute the tables that keep rough metals and frosted glass from losing light. Neither is needed to build Edilpir.
+- [BUILDING.txt](docs/BUILDING.txt): what you need to build Edilpir, and the optional checking tools.
+- [EDILPIR.md](docs/EDILPIR.md): design decisions and plan, in Spanish.
 
 ## License
 

@@ -6,8 +6,11 @@
 mod cut;
 mod edit;
 mod faces;
+mod hair;
+mod swarm;
 mod modify;
 mod primitives;
+mod shatter;
 mod solid;
 mod uv;
 
@@ -18,6 +21,7 @@ pub use modify::Modifiers;
 pub use primitives::{cone, cube, cylinder, plane, sphere, torus};
 pub use solid::Solid;
 pub use uv::{Unwrap, Uv};
+pub use edilpir_kernels::shatter::{BreakKind, Breaking};
 
 use edilpir_kernels::geometry::{self as native, Input, Op, Output};
 use edilpir_math::Vec3;

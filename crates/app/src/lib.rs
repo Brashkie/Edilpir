@@ -1,6 +1,8 @@
 //! Piezas compartidas por el editor (`edilpir`) y la consola (`edilpir-cli`).
 
+pub mod dialogs;
 mod editor;
+pub mod film;
 mod modeling;
 mod orbit;
 mod png;

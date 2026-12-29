@@ -4,10 +4,11 @@
 
 use edilpir::{Editor, demo_scene};
 use edilpir_geometry::{Mesh, Solid, cube, cylinder, sphere, torus};
-use edilpir_math::vec3;
+use edilpir_math::{Vec3, vec3};
 use edilpir_kernels::{sky::Air, tasks::Pool};
 use edilpir_platform::{Button, Event, Key, Modifiers, memory_use};
-use edilpir_scene::{Physics, PhysicsKind, Bone, Curves, Side, Maps, Node, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
+use edilpir_kernels::hair::{Comb, Dab};
+use edilpir_scene::{Curve, CurveKind, starting, Clones, Letters, Hair, Swarm, Physics, PhysicsKind, Bone, Curves, Side, Maps, Node, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -453,15 +454,16 @@ fn bones(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     std::thread::sleep(Duration::from_millis(200));
     editor.draw(size.0 as usize, size.1 as usize, 1.0);
     key(editor, 'H');
-    let near = |r: &mut Random, size: u32| (size / 2 + r.next(200)) as i32 - 100;
+    let middle = editor.view_center();
+    let near = |r: &mut Random, middle: i32| middle + r.next(200) as i32 - 100;
     for task in ['1', '2', '3'] {
         key(editor, task);
         for _ in 0..r.next(8) {
-            let (x, y) = (near(r, size.0), near(r, size.1));
+            let (x, y) = (near(r, middle.0), near(r, middle.1));
             let modifiers = Modifiers { ctrl: r.next(4) == 0, shift: r.next(4) == 0 };
             editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
             if r.next(2) == 0 {
-                editor.event(Event::MouseMove { x: near(r, size.0), y: near(r, size.1), modifiers });
+                editor.event(Event::MouseMove { x: near(r, middle.0), y: near(r, middle.1), modifiers });
                 editor.draw(size.0 as usize, size.1 as usize, 1.0);
             }
             editor.event(Event::MouseUp { button: Button::Left, x, y });
@@ -490,6 +492,130 @@ fn physics(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     // A veces sus ajustes, o quedarse con el resultado.
     for _ in 0..r.next(3) {
         any_control(editor, r, size);
+    }
+}
+
+/// Le pone pelo a un objeto al azar y le cambia unos cuantos ajustes.
+fn hair(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    let count = editor.document.scene.objects.len();
+    if count == 0 || size.0 < 400 {
+        return;
+    }
+    editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    let id = editor.document.scene.objects[r.next(count as u32) as usize].id;
+    editor.document.select(Some(id));
+    control(editor, size, "Pelo", 0, (0, 0));
+    control(editor, size, "Poner pelo", 0, (0, 0));
+    const NAMES: [&str; 15] = [
+        "Vaivén", "Pelos", "Tramos", "Largo", "Grosor (mm)", "Desorden", "Peso", "Mechones", "Rizo", "Vueltas", "Variar",
+        "Selección", "En todo", "R2", "Quitar el pelo",
+    ];
+    for _ in 0..r.next(6) {
+        let by = (r.next(300) as i32 - 150, 0);
+        control(editor, size, NAMES[r.next(15) as usize], 0, by);
+    }
+}
+
+/// Peina un objeto al azar con unos cuantos trazos.
+fn comb(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 || size.0 < 400 {
+        return;
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    let id = editor.document.scene.objects[r.next(count) as usize].id;
+    editor.document.select(Some(id));
+    key(editor, 'F');
+    // La cámara tarda un poco en llegar.
+    std::thread::sleep(Duration::from_millis(200));
+    editor.draw(size.0 as usize, size.1 as usize, 1.0);
+    key(editor, 'P');
+    let middle = editor.view_center();
+    for _ in 0..r.next(8) {
+        let place = |r: &mut Random| (middle.0 + r.next(200) as i32 - 100, middle.1 + r.next(200) as i32 - 100);
+        let ((x, y), to) = (place(r), place(r));
+        let modifiers = Modifiers { ctrl: r.next(4) == 0, shift: r.next(4) == 0 };
+        editor.event(Event::Key(Key::Char((b'1' + r.next(5) as u8) as char), Modifiers::default()));
+        editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
+        editor.draw(size.0 as usize, size.1 as usize, 1.0);
+        editor.event(Event::MouseMove { x: to.0, y: to.1, modifiers });
+        editor.draw(size.0 as usize, size.1 as usize, 1.0);
+        editor.event(match r.next(5) {
+            0 => Event::Key(Key::Escape, modifiers),
+            _ => Event::MouseUp { button: Button::Left, x: to.0, y: to.1 },
+        });
+    }
+    if r.next(2) == 0 {
+        editor.event(Event::Key(Key::Char('P'), Modifiers::default()));
+    }
+}
+
+/// Hace que un objeto al azar eche partículas y le cambia unos cuantos ajustes.
+fn swarm(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 || size.0 < 400 {
+        return;
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    let [a, b] = [0; 2].map(|_| editor.document.scene.objects[r.next(count) as usize].id);
+    editor.document.select_all([a, b]);
+    // A veces chocan con otro, y a veces hace viento.
+    if r.next(2) == 0 {
+        let other = editor.document.scene.objects[r.next(count) as usize].id;
+        editor.document.scene.get_mut(other).unwrap().physics.kind = PhysicsKind::Wall;
+        editor.document.scene.world.wind = r.next(12) as f32;
+    }
+    control(editor, size, "Partículas", 0, (0, 0));
+    control(editor, size, "Echar partículas", 0, (0, 0));
+    const NAMES: [&str; 24] = [
+        "Fuego", "Humo", "Chispas", "Lluvia", "Nieve", "Confeti", "Cuántas", "Vida (s)", "Desde", "Hasta", "Rapidez", "Abrirse",
+        "Variar", "Peso", "Aire", "Remolino", "Rebote", "Chocan con el suelo", "Bola", "Objeto", "Tamaño", "Mengua",
+        "Esconder el objeto", "Quitar las partículas",
+    ];
+    for _ in 0..r.next(6) {
+        let by = (r.next(300) as i32 - 150, 0);
+        control(editor, size, NAMES[r.next(24) as usize], 0, by);
+    }
+}
+
+/// Repite un objeto al azar, o añade un texto, y le cambia unos cuantos ajustes.
+fn clones(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 || size.0 < 400 {
+        return;
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    if r.next(3) == 0 {
+        editor.event(Event::Key(Key::F3, Modifiers::default()));
+        "texto".chars().for_each(|c| drop(editor.event(Event::Text(c))));
+        editor.event(Event::Key(Key::Enter, Modifiers::default()));
+        editor.draw(size.0 as usize, size.1 as usize, 1.0);
+        (0..r.next(5)).for_each(|_| drop(editor.event(Event::Text(char::from(b' ' + r.next(95) as u8)))));
+        editor.event(Event::Key(Key::Enter, Modifiers::default()));
+        for _ in 0..r.next(4) {
+            let name = ["Letra", "Grosor", "Separar", "Bisel", "Finura de las curvas"][r.next(5) as usize];
+            control(editor, size, name, 0, (r.next(200) as i32 - 100, 0));
+        }
+    } else {
+        let [a, b] = [0; 2].map(|_| editor.document.scene.objects[r.next(count) as usize].id);
+        editor.document.select_all([a, b]);
+    }
+    control(editor, size, "Clones", 0, (0, 0));
+    control(editor, size, "Repetir", 0, (0, 0));
+    const NAMES: [&str; 32] = [
+        "Muro", "Ola", "Hélice", "Nube", "Torre", "Corro", "Reja", "Corona", "Espiral", "Encima", "X", "Y", "Z", "Radio", "Alto",
+        "Copias", "Vueltas", "Otro azar", "Tamaño de la última", "Girar", "Encoger", "Subir", "Crecer", "Largo", "Desde", "Hasta",
+        "Usar otro objeto", "Alcance", "Apartar", "Azar", "Convertir en objetos", "No repetir",
+    ];
+    for _ in 0..r.next(8) {
+        let by = (r.next(120) as i32 - 60, 0);
+        control(editor, size, NAMES[r.next(32) as usize], 0, by);
     }
 }
 
@@ -565,6 +691,80 @@ fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     used
 }
 
+/// Una curva al azar: sus puntos, su clase, algo que la recorre y copias a lo largo.
+fn curves(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    let size = (size.0.max(700), size.1.max(1400));
+    let first = editor.document.scene.objects.first().map(|o| o.id);
+    editor.document.select(None);
+    control(editor, size, ["Tubo", "Cinta", "Torno", "Perfil con grosor"][r.next(4) as usize], 0, (0, 0));
+    let Some(id) = editor.document.selection().filter(|&id| editor.document.scene.get(id).is_some_and(|o| o.curve().is_some())) else {
+        return false;
+    };
+    const NAMES: [&str; 14] = [
+        "Tubo", "Cinta", "Torno", "Perfil", "Cerrada", "Añadir", "Quitar", "Hace esquina", "Todo suave", "Todo esquinas",
+        "Radio", "Tramos entre puntos", "Ancho aquí", "Vueltas sobre sí misma",
+    ];
+    for _ in 0..3 + r.next(12) {
+        let by = (r.next(200) as i32 - 100, 0);
+        control(editor, size, NAMES[r.next(14) as usize], r.next(2) as usize, by);
+        // Un punto cualquiera, con el ratón.
+        let place = editor.document.scene.get(id).and_then(|o| {
+            let (_, knots) = o.curve()?;
+            Some(o.transform.matrix().point(Vec3::from_array(knots[r.next(knots.len() as u32) as usize].at)))
+        });
+        if let Some((x, y)) = place.and_then(|p| editor.spot_of(p)) {
+            let modifiers = Modifiers::default();
+            editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
+            let to = (x + r.next(300) as i32 - 150, y + r.next(200) as i32 - 100);
+            editor.event(Event::MouseMove { x: to.0, y: to.1, modifiers: Modifiers { shift: r.next(3) == 0, ctrl: false } });
+            editor.draw(size.0 as usize, size.1 as usize, 1.0);
+            editor.event(Event::MouseUp { button: Button::Left, x: to.0, y: to.1 });
+        }
+    }
+    if r.next(3) == 0 {
+        control(editor, size, "Llevar la cámara", 0, (0, 0));
+    }
+    if let Some(first) = first.filter(|&f| f != id && r.next(2) == 0) {
+        editor.document.select(Some(first));
+        editor.document.toggle(id);
+        control(editor, size, "Llevar lo elegido", 0, (0, 0));
+        editor.document.select(Some(id));
+        editor.document.toggle(first);
+        control(editor, size, "Clones", 0, (0, 0));
+        control(editor, size, "Repetir", 0, (0, 0));
+        control(editor, size, "Por una curva", 0, (0, 0));
+        control(editor, size, "Avanzan (m/s)", 0, (r.next(100) as i32 - 50, 0));
+    }
+    true
+}
+
+/// Rompe un objeto y anima un material y la luz.
+fn breaking(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 {
+        return false;
+    }
+    // Alta, para que se vea la página entera.
+    let size = (size.0.max(700), 2200);
+    editor.document.select(Some(editor.document.scene.objects[r.next(count) as usize].id));
+    control(editor, size, "Material", 0, (0, 0));
+    for name in ["Clave del material", "Emisión", "Metal", "Quitar todas"] {
+        if r.next(3) > 0 {
+            control(editor, size, name, 0, (r.next(100) as i32, 0));
+        }
+    }
+    control(editor, size, "Mundo y cámara", 0, (0, 0));
+    for name in ["Clave de luz y cámara", "Altura del sol", "Exposición", "Desenfoque", "Quitar todas"] {
+        if r.next(3) > 0 {
+            control(editor, size, name, 0, (r.next(100) as i32, 0));
+        }
+    }
+    control(editor, size, "Física", 0, (0, 0));
+    control(editor, size, ["Trozos", "Golpe", "Astillas", "Ladrillos"][r.next(4) as usize], 0, (0, 0));
+    control(editor, size, "Romper", 0, (0, 0));
+    editor.document.selected().len() > 1
+}
+
 /// Uno cualquiera de los que se ven.
 fn any_control(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     let by = if r.next(3) == 0 { (r.next(200) as i32 - 100, r.next(60) as i32 - 30) } else { (0, 0) };
@@ -577,13 +777,15 @@ fn chaos(limit: Duration, seed: u64) {
     let mut r = Random(seed);
     let mut editor = Editor::new(chaos_scene());
     let (start, mut events, mut frames, mut peak) = (Instant::now(), 0u64, 0u64, 0);
-    let (mut size, mut boned, mut moved, mut used, mut cuts, mut shaded) = ((900, 600), 0u64, 0u64, 0u64, 0u64, 0u64);
+    // Triángulos a la vista en el pico, con el pelo y las copias.
+    let mut most = 0;
+    let (mut size, mut boned, mut moved, mut used, mut cuts, mut shaded, mut haired, mut flying, mut combed, mut copied, mut written, mut curved, mut broken) = ((900, 600), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     while start.elapsed() < limit {
         for _ in 0..1 + r.next(6) {
             let (x, y) = (r.next(size.0 + 40) as i32 - 20, r.next(size.1 + 40) as i32 - 20);
             let modifiers = Modifiers { ctrl: r.next(6) == 0, shift: r.next(4) == 0 };
             let button = [Button::Left, Button::Left, Button::Middle, Button::Right][r.next(4) as usize];
-            let keys = b"GRSXYZGRSXYZVFDNOSZY123AEIBKFMEIB123CACLTLTLTIIIEE12345E0123456789.-H12HXR3H3QQ+-+-";
+            let keys = b"GRSXYZGRSXYZVFDNOSZY123AEIBKFMEIB123CACLTLTLTIIIEE12345E0123456789.-H12HXR3H3QQ+-+-P";
             let event = match r.next(13) {
                 0 if r.next(4) == 0 => {
                     let keys = [Key::F2, Key::F3, Key::Up, Key::Down, Key::Left, Key::Right, Key::Pad('1'), Key::Pad('7'), Key::Pad('5'), Key::Pad('.')];
@@ -628,8 +830,26 @@ fn chaos(limit: Duration, seed: u64) {
             if r.next(120) == 0 {
                 cut(&mut editor, &mut r);
             }
+            if r.next(150) == 0 {
+                hair(&mut editor, &mut r, size);
+            }
+            if r.next(120) == 0 {
+                comb(&mut editor, &mut r, size);
+            }
+            if r.next(150) == 0 {
+                swarm(&mut editor, &mut r, size);
+            }
+            if r.next(120) == 0 {
+                clones(&mut editor, &mut r, size);
+            }
             if r.next(120) == 0 {
                 shaded += materials(&mut editor, &mut r, size) as u64;
+            }
+            if r.next(150) == 0 {
+                curved += curves(&mut editor, &mut r, size) as u64;
+            }
+            if r.next(120) == 0 {
+                broken += breaking(&mut editor, &mut r, size) as u64;
             }
             // El panel ocupa poco: así también se prueban sus páginas.
             if r.next(25) == 0 {
@@ -643,7 +863,14 @@ fn chaos(limit: Duration, seed: u64) {
         assert_eq!(editor.draw(w, h, 1.0).0.len(), w * h);
         frames += 1;
         let seen = editor.display();
-        moved += (seen != editor.document.scene) as u64;
+        let own = editor.document.scene.objects.len();
+        haired += seen.objects.iter().any(|o| editor.document.scene.get(o.id.owner()).is_some_and(|w| o.id == w.id.hair())) as u64;
+        flying += seen.objects.iter().any(|o| editor.document.scene.get(o.id.owner()).is_some_and(|w| o.id == w.id.cloud())) as u64;
+        copied += seen.objects.iter().any(|o| editor.document.scene.get(o.id.owner()).is_some_and(|w| o.id == w.id.copy())) as u64;
+        written += editor.document.scene.objects.iter().any(|o| o.letters().is_some()) as u64;
+        combed += editor.document.scene.objects.iter().any(|o| o.is_combed()) as u64;
+        let bodies = seen.objects.iter().take(own).zip(&editor.document.scene.objects);
+        moved += bodies.clone().any(|(a, b)| a != b) as u64;
         cuts += seen.objects.iter().zip(&editor.document.scene.objects).any(|(a, b)| a.hidden && !b.hidden) as u64;
         for o in &seen.objects {
             let (t, points) = (o.transform, o.mesh.positions());
@@ -674,7 +901,11 @@ fn chaos(limit: Duration, seed: u64) {
         if triangles > 1_500_000 || editor.document.scene.objects.len() > 300 {
             editor.replace(chaos_scene(), None);
         }
-        peak = peak.max(memory_use());
+        let now = memory_use();
+        if now > peak {
+            peak = now;
+            most = seen.objects.iter().map(|o| o.mesh.triangles().len()).sum::<usize>();
+        }
         boned += editor.document.scene.objects.iter().any(|o| !o.bones().is_empty()) as u64;
     }
     for key in [Key::Escape; 3] {
@@ -689,7 +920,7 @@ fn chaos(limit: Duration, seed: u64) {
         assert!(editor.document.redo());
     }
     assert!(editor.document.scene == end, "rehacer no devuelve la misma escena");
-    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física, {cuts} con cortes), {used} controles y {shaded} materiales usados, pico {} MB", mb(peak));
+    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física, {cuts} con cortes, {haired} con pelo, {combed} peinado, {flying} con partículas, {copied} con clones, {written} con texto), {used} controles y {shaded} materiales usados, {curved} curvas, {broken} roturas, pico {} MB con {most} triángulos", mb(peak));
 }
 
 impl Random {
@@ -747,6 +978,25 @@ fn damaged_files(limit: Duration, seed: u64) {
     let mut end = node(0, u32::MAX);
     end.links[0] = 0;
     cloth.set_nodes(&[node(4, u32::MAX), end]).expect("nodos");
+    let hair = cloth.fitting_hair();
+    cloth.set_hair(Some(Hair { count: 300, ..hair }));
+    cloth.set_scalp(&base.positions()[..20]);
+    let center = base.positions()[0].to_array();
+    let dab = Dab { center, radius: 1.0, way: [0.0, 0.3, 0.1], amount: 0.7, kind: Comb::Lean };
+    assert!(cloth.comb(&[dab]));
+    cloth.set_swarm(Some(Swarm::default()));
+    cloth.set_clones(Some(Clones::default()));
+    if let Some(font) = edilpir_platform::font_file() {
+        scene.add_letters(font, Letters { steps: 1, ..Letters::default() }, "Ñu").expect("texto");
+    }
+    for kind in [CurveKind::Tube, CurveKind::Solid] {
+        let (name, curve, knots) = starting(kind);
+        scene.add_curve(name, Curve { steps: 1, sides: 3, ..curve }, knots).expect("curva");
+    }
+    let last = Shared::make_mut(scene.objects.last_mut().expect("curva"));
+    last.key_material(2);
+    last.key_material(9);
+    scene.key_world(4);
     scene.world.wind = 3.0;
     save(&scene, &path).expect("guardar");
     let good = std::fs::read(&path).expect("leer");

@@ -9,6 +9,14 @@
 const std = @import("std");
 const picture = @import("picture.zig");
 const shader = @import("shader.zig");
+const Hair = @import("hair.zig").Hair;
+const Guide = @import("hair.zig").Guide;
+const Swarm = @import("swarm.zig").Swarm;
+const Clones = @import("clones.zig").Clones;
+const Letters = @import("letters.zig").Letters;
+const Curve = @import("knots.zig").Curve;
+const Knot = @import("knots.zig").Knot;
+const Lens = @import("lens.zig").Lens;
 const Allocator = std.mem.Allocator;
 const Arena = picture.Arena;
 const Failure = picture.Failure;
@@ -143,6 +151,22 @@ const Object = extern struct {
     link: [2]u32 = .{ none, 0 },
     /// Los del material.
     nodes: List(shader.Node) = .{},
+    /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.
+    hair: List(Hair) = .{},
+    scalp: List([3]f32) = .{},
+    /// Lo peinado a mano.
+    combed: List(Guide) = .{},
+    /// Cómo son las partículas que echa, si las echa.
+    swarm: List(Swarm) = .{},
+    /// Cómo se repite, si se repite.
+    clones: List(Clones) = .{},
+    /// Cómo son las letras, si es un texto.
+    letters: List(Letters) = .{},
+    /// Qué sale de su línea y por dónde pasa, si es una curva.
+    curve: List(Curve) = .{},
+    knots: List(Knot) = .{},
+    /// Claves del material.
+    tints: Track = .{},
 };
 
 const calm = [3]f32{ 9.81, 0, 0 };
@@ -153,6 +177,7 @@ const Project = extern struct {
     images: List(Picture) = .{},
     objects: List(Object) = .{},
     camera: Track = .{},
+    weather: Track = .{},
     next_id: u32 = 0,
     end: u32 = 100,
     fps: u32 = 24,
@@ -163,6 +188,7 @@ const Project = extern struct {
     world: [4]f32 = .{ -0.7, 0.7, 3, 0.8 },
     /// Gravedad, fuerza del viento y hacia dónde sopla.
     forces: [3]f32 = calm,
+    lens: Lens = .{},
 };
 
 // ---------------------------------------------------------------- escritura
@@ -340,6 +366,15 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         };
         if (w.body().len > 0) try w.close() else w.out.shrinkRetainingCapacity(before);
     }
+    if (p.weather.frames.count > 0 or for (objects) |o| {
+        if (o.tints.frames.count > 0) break true;
+    } else false) {
+        // Lo del mundo y lo de cada material.
+        try w.begin("TINT");
+        try w.track(p.weather, 13);
+        for (objects) |o| try w.track(o.tints, 13);
+        try w.close();
+    }
     if (bones) {
         try w.begin("HUES");
         for (objects) |o| {
@@ -371,6 +406,11 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         try w.put(p.haze);
         try w.close();
     }
+    if (!std.meta.eql(p.lens, .{})) {
+        try w.begin("LENT");
+        try w.put(p.lens);
+        try w.close();
+    }
     if (physics) {
         try w.begin("FISI");
         try w.put(p.forces);
@@ -397,6 +437,32 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
             try w.many(o.nodes.slice());
         }
         try w.close();
+    }
+    if (for (objects) |o| {
+        if (o.hair.count > 0) break true;
+    } else false) {
+        try w.begin("PELO");
+        for (objects) |o| {
+            // Un 1 era el pelo sin vaivén.
+            try w.put(@as(u32, @intCast(o.hair.count * 2)));
+            if (o.hair.count == 0) continue;
+            try w.many(o.hair.slice());
+            try w.put(@as(u32, @intCast(o.scalp.count)));
+            try w.many(o.scalp.slice());
+        }
+        try w.close();
+    }
+    inline for (.{ .{ "PEIN", "combed" }, .{ "PART", "swarm" }, .{ "CLON", "clones" }, .{ "TEXT", "letters" }, .{ "LINE", "curve" }, .{ "NUDO", "knots" } }) |pair| {
+        if (for (objects) |o| {
+            if (@field(o, pair[1]).count > 0) break true;
+        } else false) {
+            try w.begin(pair[0]);
+            for (objects) |o| {
+                try w.put(@as(u32, @intCast(@field(o, pair[1]).count)));
+                try w.many(@field(o, pair[1]).slice());
+            }
+            try w.close();
+        }
     }
     try w.begin("FIN ");
     try w.close();
@@ -576,6 +642,10 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 p.camera = try r.track(6);
                 for (objects.items) |*o| o.motion = try r.track(9);
             },
+            name("TINT") => {
+                p.weather = try r.track(13);
+                for (objects.items) |*o| o.tints = try r.track(13);
+            },
             name("CURV") => {
                 var last: u32 = none;
                 var list: std.ArrayListUnmanaged(Slope) = .{};
@@ -643,11 +713,12 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 p.air = 1;
                 p.haze = try r.f();
             },
+            name("LENT") => p.lens = @as(Lens, @bitCast(try r.floats(8))).clean(),
             name("FISI") => {
                 p.forces = try r.floats(3);
                 for (objects.items) |*o| {
                     o.physics = .{ .kind = try r.u(), .values = try r.floats(8) };
-                    if (o.physics.kind > 3) return report.say("física desconocida");
+                    if (o.physics.kind > 4) return report.say("física desconocida");
                     o.pins = try r.copy([3]f32, try r.u());
                     try r.finite(@as([*]const f32, @ptrCast(o.pins.items))[0 .. o.pins.count * 3]);
                 }
@@ -659,6 +730,66 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
             name("NODO") => for (objects.items) |*o| {
                 o.nodes = try r.copy(shader.Node, try r.u());
                 if (!shader.check(o.nodes.items, o.nodes.count)) return report.say("nodos de material no válidos");
+            },
+            name("PELO") => for (objects.items) |*o| {
+                const count = try r.u();
+                if (count > 2) return report.say("pelo desconocido");
+                if (count == 0) continue;
+                if (count == 2) o.hair = try r.copy(Hair, 1) else {
+                    const hair = try r.a.alloc(Hair, 1);
+                    hair[0] = .{};
+                    @memcpy(std.mem.asBytes(&hair[0])[0..@offsetOf(Hair, "sway")], try r.take(@offsetOf(Hair, "sway")));
+                    o.hair = List(Hair).from(hair);
+                }
+                // Los valores fuera de sitio se corrigen; los que no son números, no.
+                try r.finite(@as([*]const f32, @ptrCast(&o.hair.items[0].length))[0..16]);
+                @constCast(&o.hair.items[0]).* = o.hair.items[0].clean();
+                o.scalp = try r.copy([3]f32, try r.u());
+                try r.finite(@as([*]const f32, @ptrCast(o.scalp.items))[0 .. o.scalp.count * 3]);
+            },
+            name("PEIN") => for (objects.items) |*o| {
+                o.combed = try r.copy(Guide, try r.u());
+                try r.finite(@as([*]const f32, @ptrCast(o.combed.items))[0 .. o.combed.count * 11]);
+                for (@constCast(o.combed.slice())) |*g| g.* = g.clean();
+            },
+            name("PART") => for (objects.items) |*o| {
+                const count = try r.u();
+                if (count > 1) return report.say("partículas desconocidas");
+                if (count == 0) continue;
+                o.swarm = try r.copy(Swarm, 1);
+                try r.finite(@as([*]const f32, @ptrCast(&o.swarm.items[0].from))[0..20]);
+                @constCast(&o.swarm.items[0]).* = o.swarm.items[0].clean();
+            },
+            name("CLON") => for (objects.items) |*o| {
+                const count = try r.u();
+                if (count > 1) return report.say("copias desconocidas");
+                if (count == 0) continue;
+                o.clones = try r.copy(Clones, 1);
+                try r.finite(@as([*]const f32, @ptrCast(&o.clones.items[0].gap))[0..30]);
+                @constCast(&o.clones.items[0]).* = o.clones.items[0].clean();
+            },
+            name("TEXT") => for (objects.items) |*o| {
+                const count = try r.u();
+                if (count > 1) return report.say("texto desconocido");
+                if (count == 0) continue;
+                o.letters = try r.copy(Letters, 1);
+                try r.finite(@as([*]const f32, @ptrCast(o.letters.items))[0..4]);
+                @constCast(&o.letters.items[0]).* = o.letters.items[0].clean();
+            },
+            name("LINE") => for (objects.items) |*o| {
+                const count = try r.u();
+                if (count > 1) return report.say("curva desconocida");
+                if (count == 0) continue;
+                o.curve = try r.copy(Curve, 1);
+                try r.finite(@as([*]const f32, @ptrCast(&o.curve.items[0].radius))[0..5]);
+                @constCast(&o.curve.items[0]).* = o.curve.items[0].clean();
+            },
+            name("NUDO") => for (objects.items) |*o| {
+                o.knots = try r.copy(Knot, try r.u());
+                for (@constCast(o.knots.slice())) |*k| {
+                    try r.finite(@as([*]const f32, @ptrCast(k))[0..4]);
+                    k.* = k.clean();
+                }
             },
             name("FIN ") => break,
             else => {},
@@ -777,6 +908,7 @@ test "ida y vuelta, cortes y daños" {
         .next_id = 9,
         .air = 1,
         .haze = 2,
+        .lens = .{ .aperture = 0.1, .bloom = 0.5 },
     };
     const good = try write(a, &project);
     var report: Report = .{};
@@ -799,7 +931,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODO";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENT";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

@@ -17,6 +17,9 @@ Desktop.ini
 .env
 .env.*
 
+# Notas propias
+/docs/TECNOLOGIA.txt
+
 # Registros y temporales
 *.log
 *.tmp

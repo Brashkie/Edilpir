@@ -30,9 +30,15 @@ comptime {
     _ = @import("solid.zig");
     _ = @import("sky.zig");
     _ = @import("skeleton.zig");
+    _ = @import("bind.zig");
     _ = @import("side.zig");
     _ = @import("physics.zig");
     _ = @import("tasks.zig");
+    _ = @import("comb.zig");
+    _ = @import("strands.zig");
+    _ = @import("sparks.zig");
+    _ = @import("crowd.zig");
+    _ = @import("shatter.zig");
     _ = @import("track.zig");
     _ = @import("scene.zig");
     _ = @import("select.zig");

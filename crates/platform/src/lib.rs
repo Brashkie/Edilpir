@@ -1,17 +1,19 @@
 //! Ventana, entrada, diálogos, tipografía y presentación de imágenes.
 //!
 //! El programa duerme hasta que llega un evento: en reposo no consume CPU.
-//! De momento solo hay implementación para Windows.
+//! Hay una implementación para Windows y otra para los sistemas con X11, como Linux.
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Window, memory_use, rasterize_font, run};
+pub use windows::{Window, font_file, memory_use, rasterize_font, run};
 
+// X11 también va por red: en Windows se prueba con un servidor de mentira.
+#[cfg(any(not(windows), test))]
+#[cfg_attr(windows, allow(dead_code))]
+mod x11;
 #[cfg(not(windows))]
-mod unsupported;
-#[cfg(not(windows))]
-pub use unsupported::{Window, memory_use, rasterize_font, run};
+pub use x11::{Window, font_file, memory_use, rasterize_font, run};
 
 use std::path::PathBuf;
 

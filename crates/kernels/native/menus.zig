@@ -104,6 +104,12 @@ pub const add = [_]Command{
     .{ .name = "Cono", .icon = .cone, .order = .shape, .value = 3 },
     .{ .name = "Toro", .icon = .torus, .order = .shape, .value = 4 },
     .{ .name = "Plano", .icon = .plane, .order = .shape, .value = 5 },
+    .{ .name = "Texto", .icon = .letter, .order = .letters },
+    line,
+    .{ .name = "Tubo", .icon = .curve, .order = .add_curve, .value = 0 },
+    .{ .name = "Cinta", .icon = .curve, .order = .add_curve, .value = 1 },
+    .{ .name = "Torno", .icon = .vase, .order = .add_curve, .value = 2 },
+    .{ .name = "Perfil con grosor", .icon = .star, .order = .add_curve, .value = 3 },
 };
 
 pub const transforms = [_]Command{
@@ -132,6 +138,13 @@ const on_objects = transforms ++ [_]Command{
     .{ .name = "Unir sin aplicar", .icon = .join, .order = .link, .value = 0 },
     .{ .name = "Restar sin aplicar", .icon = .subtract, .order = .link, .value = 1, .keys = "Mayús -" },
     .{ .name = "Lo común sin aplicar", .icon = .common, .order = .link, .value = 2 },
+    line,
+    .{ .name = "Repetir", .icon = .clones, .order = .grow_clones },
+    .{ .name = "Poner pelo", .icon = .hair, .order = .grow_hair },
+    .{ .name = "Echar partículas", .icon = .particles, .order = .grow_swarm },
+    .{ .name = "Romper en pedazos", .icon = .shatter, .order = .shatter },
+    .{ .name = "Llevar por la curva", .icon = .curve, .order = .ride },
+    .{ .name = "Cámara por la curva", .icon = .film, .order = .ride_camera },
     line,
     .{ .name = "Todo o nada", .icon = .all, .order = .select_all, .keys = "A" },
     box,
@@ -177,6 +190,15 @@ pub const details = [_]Command{
     .{ .name = "Más detalle", .icon = .grid, .order = .subdivide },
     .{ .name = "Detalle dinámico", .icon = .spark, .order = .dynamic, .keys = "D" },
 };
+/// En el orden de `comb.Kind`.
+pub const combs = [_]Command{
+    .{ .name = "Peinar", .icon = .comb, .order = .comb, .value = 0, .keys = "1" },
+    .{ .name = "Cortar", .icon = .cut, .order = .comb, .value = 1, .keys = "2" },
+    .{ .name = "Alargar", .icon = .longer, .order = .comb, .value = 2, .keys = "3" },
+    .{ .name = "Levantar", .icon = .lift, .order = .comb, .value = 3, .keys = "4" },
+    .{ .name = "Alisar", .icon = .smooth, .order = .comb, .value = 4, .keys = "5" },
+};
+const on_hair = combs ++ [_]Command{ line, .{ .name = "Quitar lo peinado", .icon = .undo, .order = .uncomb } };
 const on_clay = brushes ++ [_]Command{line} ++ details;
 
 pub const tasks = [_]Command{
@@ -206,6 +228,7 @@ pub const modes = [_]Command{
     .{ .name = "Edición", .icon = .edit, .order = .mode, .value = 1, .keys = "Tab" },
     .{ .name = "Escultura", .icon = .brush, .order = .mode, .value = 2, .keys = "E" },
     .{ .name = "Esqueleto", .icon = .bone, .order = .mode, .value = 3, .keys = "H" },
+    .{ .name = "Peinado", .icon = .comb, .order = .mode, .value = 4, .keys = "P" },
 };
 
 pub const live: Command = .{ .name = "Render en vivo", .icon = .light, .order = .live, .keys = "V" };
@@ -240,6 +263,7 @@ fn acting(g: *const Given) []const Command {
         .object => &on_objects,
         .edit => &on_mesh,
         .sculpt => &on_clay,
+        .comb => &on_hair,
         .skeleton => switch (g.task) {
             .build => &while_building,
             .pose => &while_posing,
@@ -254,6 +278,7 @@ pub fn acts(g: *const Given) []const u8 {
         .object => "Objeto",
         .edit => "Malla",
         .sculpt => "Escultura",
+        .comb => "Pelo",
         .skeleton => "Esqueleto",
     };
 }

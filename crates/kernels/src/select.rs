@@ -1,6 +1,7 @@
 //! Entrada segura a la selección del modo edición (`native/select.zig`).
 
-use crate::raster::Mark;
+pub use crate::raster::Highlight;
+use crate::raster::{Mark, Wires};
 use crate::view::Camera;
 
 type Point = [f32; 3];
@@ -77,7 +78,7 @@ unsafe extern "C" {
         out: *mut u32,
     ) -> usize;
     fn edilpir_select_lit(s: *const RawModel, c: *const RawChosen, out: *mut bool);
-    fn edilpir_select_marks(s: *const RawModel, c: *const RawChosen, out: *mut Mark) -> usize;
+    fn edilpir_select_on(s: *const RawModel, c: *const RawChosen, want: Mode, out: *mut bool);
 }
 
 /// Lista de `room` elementos como mucho.
@@ -111,7 +112,7 @@ impl Chosen<'_> {
     }
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
     fn raw(&self) -> RawModel {
         // Lo barato se comprueba siempre; que los índices sean de la malla lo garantiza
         // quien la ha hecho, y recorrerlos en cada llamada costaría lo mismo que ella.
@@ -177,11 +178,24 @@ impl Model<'_> {
         }
     }
 
+    /// Qué se resalta de lo que se dibuja encima de la malla.
+    pub fn highlight(&self, chosen: &Chosen) -> Highlight {
+        let on = |want| {
+            let count = self.count(want);
+            // SAFETY: como en `select_as`; los escribe todos.
+            unsafe {
+                filled(count, |out| {
+                    edilpir_select_on(&self.raw(), &chosen.raw(), want, out);
+                    count
+                })
+            }
+        };
+        Highlight { edges: on(Mode::Edge), points: (chosen.mode == Mode::Vertex).then(|| on(Mode::Vertex)) }
+    }
+
     /// Lo que se dibuja encima de la malla.
-    pub fn marks(&self, chosen: &Chosen, list: &mut Vec<Mark>) {
-        let room = self.edges.len() + self.positions.len();
-        // SAFETY: como en `select_as`.
-        unsafe { refill(list, room, |out| edilpir_select_marks(&self.raw(), &chosen.raw(), out)) }
+    pub fn wires(&self, highlight: &'a Highlight) -> Wires<'a> {
+        Wires { positions: self.positions, edges: self.edges, to_world: self.to_world, highlight }
     }
 }
 

@@ -1,5 +1,5 @@
-//! Esqueletos: colocar los huesos, repartir la malla entre ellos, deformarla y
-//! doblar una cadena de huesos para que llegue a un punto.
+//! Esqueletos: colocar los huesos, deformar la malla, retocar sus pesos y doblar una
+//! cadena de huesos para que llegue a un punto. El reparto está en `bind.zig`.
 
 const std = @import("std");
 const m = @import("math.zig");
@@ -51,140 +51,10 @@ export fn edilpir_skin(from: [*]const P, weights: [*]const Weight, count: usize,
     }
 }
 
-// ------------------------------------------------------------------- reparto
+// --------------------------------------------------------------- pesos a mano
 
 /// Por debajo de esto un hueso no cuenta.
-const least = 0.01;
-
-/// Se queda con los cuatro huesos de más peso y los reparte para que sumen 1.
-fn choose(found: []const u8, parts: *const [256]f32) Weight {
-    var best: Weight = .{ .bones = @splat(0), .parts = @splat(0) };
-    for (found) |bone| {
-        var value = parts[bone];
-        var own = bone;
-        for (&best.bones, &best.parts) |*b, *p| {
-            if (value > p.*) {
-                std.mem.swap(f32, &value, p);
-                std.mem.swap(u8, &own, b);
-            }
-        }
-    }
-    var total: f32 = 0;
-    for (best.parts) |p| total += p;
-    if (!(total > 0) or !std.math.isFinite(total)) {
-        return .{ .bones = .{ if (found.len > 0) found[0] else 0, 0, 0, 0 }, .parts = .{ 1, 0, 0, 0 } };
-    }
-    var kept: f32 = 0;
-    for (&best.parts) |*p| {
-        p.* = if (p.* < total * least) 0 else p.*;
-        kept += p.*;
-    }
-    for (&best.parts) |*p| p.* /= kept;
-    return best;
-}
-
-/// Reparte cada vértice entre los huesos que tiene cerca y suaviza el reparto a lo
-/// largo de la superficie. Falso si no hay memoria.
-export fn edilpir_bind(
-    positions: [*]const P,
-    count: usize,
-    triangles: [*]const [3]u32,
-    triangle_count: usize,
-    joints: [*]const Joint,
-    joint_count: usize,
-    out: [*]Weight,
-) bool {
-    return bind(positions[0..count], triangles[0..triangle_count], joints[0..joint_count], out[0..count]) catch false;
-}
-
-fn bind(positions: []const P, triangles: []const [3]u32, joints: []const Joint, out: []Weight) !bool {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const normals = try a.alloc(P, positions.len);
-    @memset(normals, .{ 0, 0, 0 });
-    // Vecinos de cada vértice, seguidos; `starts` dice dónde empiezan los suyos.
-    const starts = try a.alloc(u32, positions.len + 2);
-    @memset(starts, 0);
-    for (triangles) |t| {
-        const p: V = positions[t[0]];
-        const n = m.cross(@as(V, positions[t[1]]) - p, @as(V, positions[t[2]]) - p);
-        for (t) |v| {
-            normals[v] = @as(V, normals[v]) + n;
-            starts[v + 2] += 2;
-        }
-    }
-    for (starts[1..], starts[0 .. starts.len - 1]) |*o, last| o.* += last;
-    const near = try a.alloc(u32, triangles.len * 6);
-    for (triangles) |t| for (0..3) |i| {
-        const slot = &starts[t[i] + 1];
-        near[slot.*] = t[(i + 1) % 3];
-        near[slot.* + 1] = t[(i + 2) % 3];
-        slot.* += 2;
-    };
-
-    var parts: [256]f32 = undefined;
-    var found: [256]u8 = undefined;
-    for (joints, 0..) |_, i| found[i] = @intCast(i);
-    for (positions, normals, out) |position, normal, *o| {
-        const p: V = position;
-        const n = m.normalize(normal);
-        for (joints, 0..) |*j, i| {
-            const head: V = j.head;
-            const along = @as(V, j.tail) - head;
-            const t = std.math.clamp(dot(p - head, along) / @max(dot(along, along), 1e-20), 0, 1);
-            const away = head + along * splat(t) - p;
-            const squared = @max(dot(away, away), 1e-12);
-            // Un hueso que queda por fuera de la superficie es de otra parte del cuerpo.
-            const outside = dot(away, n) > 0.2 * @sqrt(squared);
-            parts[i] = (if (outside) @as(f32, 0.02) else 1.0) / (squared * squared);
-        }
-        o.* = choose(found[0..joints.len], &parts);
-    }
-
-    // Se mezcla en un radio de una parte de la longitud de los huesos, que son más
-    // pasadas cuanto más fina es la malla. En las enormes, las que dé tiempo.
-    var bone: f64 = 0;
-    for (joints) |j| bone += m.length(@as(V, j.tail) - @as(V, j.head));
-    var edge: f64 = 0;
-    for (triangles) |t| edge += m.length(@as(V, positions[t[0]]) - @as(V, positions[t[1]]));
-    bone /= @floatFromInt(joints.len);
-    edge /= @floatFromInt(@max(triangles.len, 1));
-    const reach = 0.15 * bone / @max(edge, 1e-20);
-    const most: f64 = @floatFromInt(std.math.clamp(4_000_000 / @max(positions.len, 1), 4, 40));
-    const passes: usize = @intFromFloat(@min(@max(2 * reach * reach, 1), most));
-    var from = out;
-    var to = try a.alloc(Weight, out.len);
-    @memset(&parts, 0);
-    for (0..passes) |_| {
-        for (to, 0..) |*o, v| {
-            const own = near[starts[v]..starts[v + 1]];
-            var used: usize = 0;
-            const add = struct {
-                inline fn add(w: *const Weight, scale: f32, sum: *[256]f32, list: *[256]u8, n: *usize) void {
-                    for (w.bones, w.parts) |b, part| {
-                        if (part == 0) break;
-                        if (sum[b] == 0) {
-                            list[n.*] = b;
-                            n.* += 1;
-                        }
-                        sum[b] += part * scale;
-                    }
-                }
-            }.add;
-            add(&from[v], 1, &parts, &found, &used);
-            const share = 1.0 / @as(f32, @floatFromInt(@max(own.len, 1)));
-            for (own) |u| add(&from[u], share, &parts, &found, &used);
-            o.* = choose(found[0..used], &parts);
-            for (found[0..used]) |b| parts[b] = 0;
-        }
-        std.mem.swap([]Weight, &from, &to);
-    }
-    if (from.ptr != out.ptr) @memcpy(out, from);
-    return true;
-}
-
-// --------------------------------------------------------------- pesos a mano
+pub const least = 0.01;
 
 /// Qué hace el pincel con la parte de un hueso.
 const Mode = enum(u32) { add, remove, even };
@@ -597,7 +467,7 @@ test "reparto y deformación de un tubo" {
     try testing.expect(!edilpir_through(&positions, &triangles, triangles.len, &.{ 1.23, 0.5, 5 }, &.{ 0, 0, -1 }, &ends));
     var weights: [positions.len]Weight = undefined;
     var a = arm();
-    try testing.expect(edilpir_bind(&positions, positions.len, &triangles, triangles.len, &a, 3, &weights));
+    try testing.expect(@import("bind.zig").edilpir_bind(&positions, positions.len, &triangles, triangles.len, &a, 3, &weights));
     for (weights, 0..) |w, v| {
         try testing.expectApproxEqAbs(1, @reduce(.Add, @as(@Vector(4, f32), w.parts)), 1e-5);
         const x = positions[v][0];

@@ -4,7 +4,7 @@
 
 use crate::{
     Bone, Curves, Ease, Material, Maps, Object, ObjectId, Pattern, Scene, Shared, Side, Sky, Texture, Timeline, Track,
-    Transform, World,
+    Lens, Transform, World,
 };
 use edilpir_geometry::{Faces, Mesh, Modifiers};
 use edilpir_kernels::files::{self, NONE, Project, Slope};
@@ -103,6 +103,7 @@ fn encode(scene: &Scene) -> Vec<u8> {
         .iter()
         .map(|o| o.maps.all().map(|m| m.as_ref().map_or(NONE, |t| images.slot(t))))
         .collect();
+    let tints: Vec<Keys> = scene.objects.iter().map(|o| Keys::new(&o.tints)).collect();
     let motions: Vec<Keys> =
         scene.objects.iter().map(|o| Keys::new(&o.motion)).collect();
     let turns: Vec<Vec<Keys>> =
@@ -158,6 +159,7 @@ fn encode(scene: &Scene) -> Vec<u8> {
             files::Object {
                 name: o.name.as_bytes().into(),
                 motion: motions[i].view(),
+                tints: tints[i].view(),
                 bones: bones[i][..].into(),
                 weights: weights[i][..].into(),
                 id: o.id.0,
@@ -193,16 +195,26 @@ fn encode(scene: &Scene) -> Vec<u8> {
                 pins: Vec3::arrays(o.pins()).into(),
                 link: o.link.to_values(),
                 nodes: o.nodes().into(),
+                hair: o.hair[..].into(),
+                scalp: Vec3::arrays(o.scalp()).into(),
+                combed: o.combed[..].into(),
+                swarm: o.swarm[..].into(),
+                clones: o.clones[..].into(),
+                letters: o.letters[..].into(),
+                curve: o.curve[..].into(),
+                knots: o.knots[..].into(),
             }
         })
         .collect();
     let camera = Keys::new(&scene.timeline.camera);
+    let weather = Keys::new(&scene.timeline.weather);
     let w = &scene.world;
     files::write_project(&Project {
         meshes: meshes[..].into(),
         images: images[..].into(),
         objects: objects[..].into(),
         camera: camera.view(),
+        weather: weather.view(),
         next_id: scene.next_id,
         end: scene.timeline.end,
         fps: scene.timeline.fps,
@@ -210,6 +222,7 @@ fn encode(scene: &Scene) -> Vec<u8> {
         haze: w.haze,
         world: [w.sun_azimuth, w.sun_elevation, w.sun_strength, w.sky_strength],
         forces: [w.gravity, w.wind, w.wind_azimuth],
+        lens: w.lens.to_array(),
     })
 }
 
@@ -289,10 +302,19 @@ fn build(p: &Project) -> Result<Scene, String> {
             texture: image(o.image),
             maps: Maps { relief, roughness: image(o.maps[1]), metallic: image(o.maps[2]) },
             motion: track(&o.motion),
+            tints: track(&o.tints),
             physics: o.physics,
             pins: Vec3::list(&o.pins)[..].into(),
             link: crate::Link::from_values(o.link),
             nodes: o.nodes[..].into(),
+            hair: o.hair[..].into(),
+            scalp: Vec3::list(&o.scalp)[..].into(),
+            combed: o.combed[..].into(),
+            swarm: o.swarm[..].into(),
+            clones: o.clones[..].into(),
+            letters: o.letters[..].into(),
+            curve: o.curve[..].into(),
+            knots: o.knots[..].into(),
             hidden: o.smooth & 2 != 0,
             ..Object::new(meshes[o.mesh as usize].clone(), o.smooth & 1 != 0)
         };
@@ -340,13 +362,14 @@ fn build(p: &Project) -> Result<Scene, String> {
         }
         scene.objects.push(object);
     }
-    scene.timeline = Timeline { end: p.end, fps: p.fps, camera: track(&p.camera) };
+    scene.timeline = Timeline { end: p.end, fps: p.fps, camera: track(&p.camera), weather: track(&p.weather) };
     let [sun_azimuth, sun_elevation, sun_strength, sky_strength] = p.world;
     let sky = if p.air != 0 { Sky::Air } else { Sky::Plain };
     let [gravity, wind, wind_azimuth] = p.forces;
     let haze = p.haze;
+    let lens = Lens::from_array(p.lens);
     scene.world =
-        World { sun_azimuth, sun_elevation, sun_strength, sky_strength, sky, haze, gravity, wind, wind_azimuth };
+        World { sun_azimuth, sun_elevation, sun_strength, sky_strength, sky, haze, gravity, wind, wind_azimuth, lens };
     Ok(scene)
 }
 
@@ -377,6 +400,7 @@ mod tests {
         mapped.unwrap(&[0, 1, 2, 3, 4, 5], edilpir_geometry::Unwrap::Pieces);
         scene.add("Con UV", Arc::new(mapped.to_mesh().unwrap()), false).material.mapped = true;
         (scene.world.sky, scene.world.haze) = (Sky::Air, 2.0);
+        scene.world.lens = Lens { aperture: 0.05, focus: 3.0, exposure: -1.0, contrast: 0.5, saturation: -0.5, warmth: 0.25, bloom: 0.75, vignette: 0.1 };
         scene.world.sun_strength = 9.0;
         (scene.world.wind, scene.world.wind_azimuth) = (4.0, 1.0);
         let cloth = Shared::make_mut(&mut scene.objects[0]);

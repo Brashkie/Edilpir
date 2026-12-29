@@ -1,21 +1,34 @@
 //! Documento: objetos, mundo, historial y formato de proyecto.
 
 mod animation;
+mod clones;
+mod curve;
 mod document;
 mod format;
+mod hair;
 #[cfg(test)]
 mod jpeg;
+mod letters;
 mod link;
 mod look;
 mod physics;
 mod rig;
+mod shatter;
 mod store;
+mod swarm;
 mod texture;
 
-pub use animation::{Curves, Ease, MAX_FRAME, Motion, Side, Timeline, Track};
+pub use animation::{Curves, Ease, MAX_FRAME, Motion, Side, Timeline, Tints, Track};
 pub use document::Document;
 pub use texture::{Texture, encode_png, stored_png};
 pub use format::{load, save};
+pub use hair::{Hair, Sight};
+pub use swarm::{Swarm, SwarmShape};
+pub use clones::Clones;
+pub use curve::{Curve, CurveKind, Knot, Row, Stop, between, starting};
+pub use letters::Letters;
+pub use shatter::{BreakKind, Breaking, MOST_PIECES};
+pub use edilpir_kernels::render::Lens;
 pub use edilpir_kernels::shader::{Average, Node};
 pub use link::{Link, Linked};
 pub use physics::{Bake, Physics, PhysicsKind, Simulation};
@@ -26,7 +39,7 @@ use edilpir_geometry::{Mesh, Modifiers};
 use edilpir_math::{Affine, Vec3, vec3};
 use rig::{Painted, Skin};
 use std::sync::Arc;
-use store::{Bones, Nodes, Points};
+use store::{Bones, Copies, Guides, Knots, Lines, Nodes, Points, Strands, Swarms, Types};
 
 /// Identificador estable: no se reutiliza ni cambia al reordenar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -171,6 +184,22 @@ pub struct Object {
     pins: Points,
     /// Los del material.
     nodes: Nodes,
+    /// Cómo es su pelo, si lo tiene, y los puntos entre los que crece.
+    hair: Strands,
+    scalp: Points,
+    /// Lo peinado a mano.
+    combed: Guides,
+    /// Cómo son las partículas que echa, si las echa.
+    swarm: Swarms,
+    /// Cómo se repite, si se repite.
+    clones: Copies,
+    /// Cómo son las letras, si es un texto.
+    letters: Types,
+    /// Qué sale de su línea y por dónde pasa, si es una curva.
+    curve: Lines,
+    knots: Knots,
+    /// Claves del material.
+    pub tints: Tints,
     link: Link,
 }
 
@@ -195,6 +224,15 @@ impl Object {
             physics: Physics::default(),
             pins: Points::default(),
             nodes: Nodes::default(),
+            hair: Strands::default(),
+            scalp: Points::default(),
+            combed: Guides::default(),
+            swarm: Swarms::default(),
+            clones: Copies::default(),
+            letters: Types::default(),
+            curve: Lines::default(),
+            knots: Knots::default(),
+            tints: Tints::default(),
             link: Link::default(),
             smooth,
             resting: false,
@@ -213,7 +251,12 @@ impl Object {
 
     /// Si falla, el objeto no cambia.
     pub fn set_base(&mut self, base: Arc<Mesh>) -> Result<(), String> {
-        self.modify(base, self.modifiers)
+        let same = Arc::ptr_eq(&base, &self.base);
+        self.modify(base, self.modifiers)?;
+        if !same {
+            self.settle();
+        }
+        Ok(())
     }
 
     /// Si falla, el objeto no cambia.
@@ -246,6 +289,7 @@ impl Object {
             self.bones = old;
             return Err(error);
         }
+        self.grow_source(s);
         self.transform.scale = vec3(1f32.copysign(s.x), 1f32.copysign(s.y), 1f32.copysign(s.z));
         Ok(())
     }
@@ -260,6 +304,9 @@ impl Object {
 
     /// Convierte el resultado de los modificadores en la malla que se edita.
     pub fn apply_modifiers(&mut self) {
+        if self.modifiers.is_active() {
+            self.settle();
+        }
         if self.shown.is_empty() {
             (self.base, self.modifiers) = (self.mesh.clone(), Modifiers::default());
         } else if let Ok(rest) = self.base().modified(&self.modifiers) {
@@ -270,6 +317,7 @@ impl Object {
 
     /// Pone una malla ya terminada: los modificadores estaban en ella y se quitan.
     pub fn replace_mesh(&mut self, mesh: Arc<Mesh>) -> Result<(), String> {
+        self.settle();
         self.modify(mesh, Modifiers::default())
     }
 }
@@ -298,6 +346,8 @@ pub struct World {
     /// En metros por segundo, hacia donde sopla.
     pub wind: f32,
     pub wind_azimuth: f32,
+    /// El objetivo de la cámara y el acabado de la imagen.
+    pub lens: Lens,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -322,6 +372,7 @@ impl Default for World {
             gravity: 9.81,
             wind: 0.0,
             wind_azimuth: 0.0,
+            lens: Lens::default(),
         }
     }
 }

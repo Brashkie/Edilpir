@@ -11,6 +11,14 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const m = @import("math.zig");
 const Node = @import("shader.zig").Node;
+const Hair = @import("hair.zig").Hair;
+const Guide = @import("hair.zig").Guide;
+const Swarm = @import("swarm.zig").Swarm;
+const Clones = @import("clones.zig").Clones;
+const Letters = @import("letters.zig").Letters;
+const Curve = @import("knots.zig").Curve;
+const Knot = @import("knots.zig").Knot;
+const Lens = @import("lens.zig").Lens;
 const Track = @import("track.zig").Track;
 const Joint = @import("skeleton.zig").Joint;
 const P = m.P;
@@ -151,7 +159,15 @@ pub const Material = extern struct {
     pattern_scale: f32,
     mapped: bool,
     relief: f32,
+
+    /// Lo que se puede animar, en el orden de `Material::to_values`.
+    fn animated(o: *Material) [animated_values]*f32 {
+        return .{ &o.color[0], &o.color[1], &o.color[2], &o.metallic, &o.roughness, &o.emission, &o.glass, &o.ior, &o.second[0], &o.second[1], &o.second[2], &o.pattern_scale, &o.relief };
+    }
 };
+
+/// Los de un material y los del mundo son los mismos por casualidad.
+const animated_values = 13;
 
 pub const Modifiers = extern struct {
     mirror: [3]bool,
@@ -219,6 +235,22 @@ pub const Object = extern struct {
     pins: Shared(P),
     /// Los del material.
     nodes: Shared(Node),
+    /// Cómo es su pelo, si lo tiene, y los puntos entre los que crece.
+    hair: Shared(Hair),
+    scalp: Shared(P),
+    /// Lo peinado a mano.
+    combed: Shared(Guide),
+    /// Cómo son las partículas que echa, si las echa.
+    swarm: Shared(Swarm),
+    /// Cómo se repite, si se repite.
+    clones: Shared(Clones),
+    /// Cómo son las letras, si es un texto.
+    letters: Shared(Letters),
+    /// Qué sale de su línea y por dónde pasa, si es una curva.
+    curve: Shared(Curve),
+    knots: Shared(Knot),
+    /// Claves del material: véase `Material.animated`.
+    tints: Track,
     link: Link,
 
     const tokens = .{
@@ -235,7 +267,7 @@ pub const Object = extern struct {
         if (!memory.release(&o.refs)) return;
         inline for (tokens) |t| hooks.drop(t[1], &@field(o, t[0]));
         for (&o.maps) |*map| hooks.drop(.texture, map);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes" }) |f| @field(o, f).release();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints" }) |f| @field(o, f).release();
         pool.destroy(o);
     }
 
@@ -245,7 +277,7 @@ pub const Object = extern struct {
         new.refs = .init(1);
         inline for (tokens) |t| @field(new, t[0]) = hooks.share(t[1], &@field(o, t[0]));
         for (&new.maps, &o.maps) |*map, *old| map.* = hooks.share(.texture, old);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes" }) |f| _ = @field(o, f).retain();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints" }) |f| _ = @field(o, f).retain();
         return new;
     }
 
@@ -255,8 +287,8 @@ pub const Object = extern struct {
         inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics", "link" }) |f| {
             if (!alike(@field(x, f), @field(y, f))) return false;
         }
-        if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion)) return false;
-        inline for (.{ "pins", "nodes" }) |f| {
+        if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion) or !x.tints.equal(y.tints)) return false;
+        inline for (.{ "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots" }) |f| {
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(x, f).slice()), std.mem.sliceAsBytes(@field(y, f).slice()))) return false;
         }
         if (x.bones.items == y.bones.items) return true;
@@ -427,12 +459,14 @@ fn changeEase(t: *Track, frame: u32, ease: u32) void {
 /// Cómo se sale de la clave que precede a un fotograma.
 export fn edilpir_object_ease(o: *Object, frame: u32, ease: u32) void {
     changeEase(&o.motion, frame, ease);
+    changeEase(&o.tints, frame, ease);
     if (o.hasBoneKeys()) for (o.bones.own()) |*b| changeEase(&b.track, frame, ease);
 }
 
 /// Cambia de sitio las claves de un fotograma.
 export fn edilpir_object_shift(o: *Object, from: u32, to: u32) void {
     _ = o.motion.shift(from, to);
+    _ = o.tints.shift(from, to);
     if (o.hasBoneKeys()) for (o.bones.own()) |*b| {
         _ = b.track.shift(from, to);
     };
@@ -441,6 +475,7 @@ export fn edilpir_object_shift(o: *Object, from: u32, to: u32) void {
 /// Devuelve si había una clave en ese fotograma.
 export fn edilpir_object_unkey(o: *Object, frame: u32) bool {
     var removed = o.motion.remove(frame);
+    removed = o.tints.remove(frame) or removed;
     if (o.hasBoneKeys()) for (o.bones.own()) |*b| {
         removed = b.track.remove(frame) or removed;
     };
@@ -525,9 +560,25 @@ const Objects = extern struct {
     }
 };
 
-pub const World = extern struct { sun: [3]f32, sky_strength: f32, sky: u32, haze: f32, gravity: f32, wind: f32, wind_azimuth: f32 };
-/// Posición, distancia y giro de la cámara en `camera`.
-const Timeline = extern struct { end: u32, fps: u32, camera: Track };
+pub const World = extern struct {
+    sun: [3]f32,
+    sky_strength: f32,
+    sky: u32,
+    haze: f32,
+    gravity: f32,
+    wind: f32,
+    wind_azimuth: f32,
+    lens: Lens = .{},
+
+    /// Lo que se puede animar, en el orden de `World::to_values`. El viento y la gravedad
+    /// no, porque la simulación tendría que empezar de nuevo en cada fotograma.
+    fn animated(o: *World) [animated_values]*f32 {
+        const l = &o.lens;
+        return .{ &o.sun[0], &o.sun[1], &o.sun[2], &o.sky_strength, &o.haze, &l.aperture, &l.focus, &l.exposure, &l.contrast, &l.saturation, &l.warmth, &l.bloom, &l.vignette };
+    }
+};
+/// Posición, distancia y giro de la cámara en `camera`, y lo del mundo en `weather`.
+const Timeline = extern struct { end: u32, fps: u32, camera: Track, weather: Track };
 
 const Scene = extern struct {
     objects: Objects,
@@ -539,12 +590,14 @@ const Scene = extern struct {
         var new = s.*;
         new.objects = s.objects.copy();
         new.timeline.camera = s.timeline.camera.retain();
+        new.timeline.weather = s.timeline.weather.retain();
         return new;
     }
 
     fn free(s: *Scene) void {
         s.objects.free();
         s.timeline.camera.release();
+        s.timeline.weather.release();
     }
 
     pub fn find(s: *const Scene, id: u32) ?usize {
@@ -566,7 +619,7 @@ const Scene = extern struct {
     fn savesLike(x: *const Scene, y: *const Scene) bool {
         if (!alike(x.world, y.world) or x.next_id != y.next_id or x.objects.len != y.objects.len) return false;
         if (x.timeline.end != y.timeline.end or x.timeline.fps != y.timeline.fps) return false;
-        if (!x.timeline.camera.equal(y.timeline.camera)) return false;
+        if (!x.timeline.camera.equal(y.timeline.camera) or !x.timeline.weather.equal(y.timeline.weather)) return false;
         if (x.objects.items == y.objects.items) return true;
         for (x.objects.slice(), y.objects.slice()) |o, p| if (!o.savesLike(p)) return false;
         return true;
@@ -574,13 +627,22 @@ const Scene = extern struct {
 
     /// Coloca los objetos con claves, y sus huesos, donde les toca en un instante.
     fn place(s: *Scene, frame: f32) void {
+        var values: [animated_values]f32 = undefined;
+        if (s.timeline.weather.sample(frame, &values)) {
+            for (s.world.animated(), values) |to, x| to.* = x;
+        }
         for (0..s.objects.len) |i| {
             const o = s.objects.slice()[i];
             var transform: [9]f32 = undefined;
             if (o.motion.sample(frame, &transform) and !alike(transform, o.transform)) {
                 edilpir_object_own(&s.objects.own()[i]).transform = transform;
             }
-            const moved = for (o.bones.slice()) |b| {
+            if (o.tints.sample(frame, &values)) {
+                var material = o.material;
+                for (material.animated(), values) |to, x| to.* = x;
+                if (!alike(material, o.material)) edilpir_object_own(&s.objects.own()[i]).material = material;
+            }
+            const moved = for (s.objects.slice()[i].bones.slice()) |b| {
                 var turn: P = undefined;
                 if (b.track.sample(frame, &turn) and !alike(turn, b.turn)) break true;
             } else false;

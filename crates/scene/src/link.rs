@@ -3,6 +3,9 @@
 //!
 //! Cada pieza guarda a quién corta. Quién corta a quién lo resuelve el núcleo (`scene.zig`).
 
+use crate::hair::{Locks, Sight};
+use crate::clones::Crowds;
+use crate::swarm::Clouds;
 use crate::{Object, ObjectId, Scene, Shared};
 use edilpir_geometry::{Mesh, Solid};
 use edilpir_math::Affine;
@@ -96,16 +99,17 @@ impl Scene {
         if let Some(object) = scene.get_mut(id) {
             object.hidden = false;
         }
+        // Aquí solo importa la malla.
         let mut linked = Linked::default();
-        linked.resolve(&mut scene, None);
+        linked.cut(&mut scene, None);
         if let Some(error) = linked.problem() {
             return Err(error.to_owned());
         }
         scene.get(id).map(|o| o.mesh.clone()).ok_or_else(|| "El objeto ya no está".into())
     }
 
-    /// La misma escena con las piezas aplicadas y sin nodos en los materiales, para
-    /// programas que no conocen ni unas ni otros.
+    /// La misma escena con las piezas aplicadas, el pelo como objetos y sin nodos en los
+    /// materiales, para programas que no conocen nada de eso.
     pub fn flattened(&self) -> Result<Scene, String> {
         let mut scene = self.clone();
         let chains = self.chains();
@@ -127,6 +131,8 @@ impl Scene {
             }
         }
         scene.objects.retain(|o| !gone.contains(&o.id));
+        scene.bake_clones(0.0, None);
+        scene.bake_hair();
         for object in scene.objects.iter_mut().filter(|o| !o.nodes().is_empty()) {
             Shared::make_mut(object).bake_nodes();
         }
@@ -142,11 +148,17 @@ struct Recipe {
 }
 
 /// Una malla, que solo es igual a sí misma.
-struct Same(Arc<Mesh>);
+pub(crate) struct Same(pub Arc<Mesh>);
+
+impl Same {
+    pub fn is(&self, mesh: &Arc<Mesh>) -> bool {
+        Arc::ptr_eq(&self.0, mesh)
+    }
+}
 
 impl PartialEq for Same {
     fn eq(&self, o: &Same) -> bool {
-        Arc::ptr_eq(&self.0, &o.0)
+        self.is(&o.0)
     }
 }
 
@@ -160,16 +172,39 @@ impl Recipe {
     }
 }
 
-/// Resultados que siguen valiendo mientras no se mueva nada.
+/// Lo que se ve y no está en el documento: resultados que siguen valiendo mientras no se
+/// mueva nada.
 #[derive(Default)]
 pub struct Linked {
+    locks: Locks,
+    crowds: Crowds,
+    clouds: Clouds,
     done: HashMap<ObjectId, (Recipe, Result<Arc<Mesh>, String>)>,
 }
 
 impl Linked {
     /// Deja la escena como se ve: cada objeto cortado con su resultado, y las piezas,
-    /// ocultas. `shaping` es el que se está modelando: se ve entero, aunque corte a otro.
+    /// ocultas; y los que se repiten, con sus copias. `shaping` es el que se está modelando: se ve entero, aunque corte a otro.
+    /// Las partículas y el pelo se añaden detrás, como objetos con el número
+    /// `ObjectId::cloud` y `ObjectId::hair` de su dueño.
     pub fn resolve(&mut self, scene: &mut Scene, shaping: Option<ObjectId>) {
+        self.cut(scene, shaping);
+        self.crowds.grow(scene, shaping);
+        self.clouds.grow(scene, shaping);
+        self.locks.grow(scene, shaping);
+    }
+
+    /// El pelo se hará para verse desde aquí, o entero.
+    pub fn look_from(&mut self, sight: Option<Sight>) {
+        self.locks.sight = sight;
+    }
+
+    /// El fotograma del que se verán las partículas y el pelo.
+    pub fn go_to(&mut self, frame: f32) {
+        (self.crowds.frame, self.clouds.frame, self.locks.frame) = (frame, frame, frame);
+    }
+
+    fn cut(&mut self, scene: &mut Scene, shaping: Option<ObjectId>) {
         let chains = scene.chains();
         if chains.is_empty() {
             return self.done.clear();

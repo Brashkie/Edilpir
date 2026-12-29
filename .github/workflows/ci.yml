@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Una subida nueva cancela las pruebas de la anterior.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: 0.14.1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Herramientas
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          curl -fsSL --retry 5 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
+          rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Pantalla virtual y letra
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb openbox xdotool wmctrl imagemagick fonts-dejavu-core
+
+      - name: Pruebas
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Avisos del compilador
+        run: cargo clippy --workspace --all-targets
+
+      - name: Programa
+        run: cargo build --release --workspace
+
+      - name: Uso al azar y archivos dañados
+        run: |
+          target/release/edilpir-stress caos 30 1
+          target/release/edilpir-stress archivos 10 1
+
+      - name: Render sin ventana
+        run: |
+          mkdir -p fotos
+          target/release/edilpir-cli render fotos/render.png
+
+      # La ventana de verdad, en un servidor X11 de verdad: que se abra, se dibuje, haga caso
+      # al teclado y al ratón, y se cierre.
+      - name: La ventana
+        run: |
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1440x900x24 -nolisten tcp &
+          for _ in $(seq 50); do xdotool getmouselocation > /dev/null 2>&1 && break; sleep 0.2; done
+          openbox &
+          sleep 1
+          target/release/edilpir &
+          program=$!
+          window=$(timeout 30 xdotool search --sync --onlyvisible --name Edilpir | head -n 1)
+          test -n "$window"
+          xdotool windowsize --sync "$window" 1400 840 || true
+          sleep 2
+          import -window root fotos/ventana.png
+          colors=$(identify -format %k fotos/ventana.png)
+          echo "Colores en la ventana: $colors"
+          test "$colors" -gt 200
+
+          # El render en vivo se enciende con V y se apaga igual.
+          xdotool windowactivate --sync "$window"
+          xdotool mousemove --window "$window" 600 400
+          xdotool key v
+          sleep 5
+          import -window root fotos/ventana-render.png
+          test "$(compare -metric AE fotos/ventana.png fotos/ventana-render.png null: 2>&1 | cut -d. -f1 | cut -d' ' -f1)" != 0
+          xdotool key v
+
+          # Girar la vista arrastrando.
+          xdotool mousedown 1 mousemove_relative --sync 120 30 mouseup 1
+          sleep 1
+          import -window root fotos/ventana-girada.png
+
+          wmctrl -i -c "$window"
+          for _ in $(seq 50); do kill -0 "$program" 2> /dev/null || break; sleep 0.2; done
+          if kill -0 "$program" 2> /dev/null; then echo "No se ha cerrado"; exit 1; fi
+          wait "$program"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fotos-linux
+          path: fotos
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edilpir-linux-x86_64
+          path: |
+            target/release/edilpir
+            target/release/edilpir-cli
+            LICENSE
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Herramientas
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          $name = "zig-x86_64-windows-$env:ZIG_VERSION"
+          $file = "$env:RUNNER_TEMP\zig.zip"
+          Invoke-WebRequest "https://ziglang.org/download/$env:ZIG_VERSION/$name.zip" -OutFile $file -MaximumRetryCount 5 -RetryIntervalSec 5
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c') { throw 'La descarga no es la esperada' }
+          Expand-Archive $file -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
+
+      - name: Pruebas
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Programa
+        run: cargo build --release --workspace
+
+      - name: Uso al azar y archivos dañados
+        shell: bash
+        run: |
+          target/release/edilpir-stress.exe caos 30 2
+          target/release/edilpir-stress.exe archivos 10 2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edilpir-windows-x86_64
+          path: |
+            target/release/edilpir.exe
+            target/release/edilpir-cli.exe
+            LICENSE

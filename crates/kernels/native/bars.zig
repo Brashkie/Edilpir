@@ -87,6 +87,45 @@ pub const Order = enum(u32) {
     apply_links,
     /// Los del material, en el sitio de la animación.
     nodes,
+    /// Ponerle pelo a un objeto o quitárselo, y que crezca en todo o en lo elegido.
+    grow_hair,
+    shave,
+    hair_all,
+    hair_chosen,
+    /// Con qué se peina, y volver a como sale solo.
+    comb,
+    uncomb,
+    /// Que un objeto eche partículas, que deje de echarlas, y que sean otro objeto.
+    grow_swarm,
+    stop_swarm,
+    swarm_piece,
+    /// Repetir un objeto, dejar de hacerlo, repartirlo sobre otro, que otro haga de campo, y
+    /// convertir las copias en objetos.
+    grow_clones,
+    stop_clones,
+    clone_onto,
+    clone_field,
+    free_clones,
+    /// Añadir un texto.
+    letters,
+    /// Enfocar el objeto elegido.
+    focus_on,
+    shatter,
+    /// Añadir una curva, ponerle o quitarle un punto y hacerlos todos suaves o esquinas.
+    add_curve,
+    add_knot,
+    remove_knot,
+    round_knots,
+    /// Llevar los demás elegidos, o la cámara, por la curva.
+    ride,
+    ride_camera,
+    /// Poner una clave del material o del mundo, o quitarlas todas.
+    key_material,
+    stop_material,
+    key_world,
+    stop_world,
+    /// Repartir las copias a lo largo de una curva.
+    clone_along,
 };
 
 /// Lo que hay que hacer.
@@ -111,7 +150,7 @@ pub const Text = extern struct {
 /// Que no hay ninguno.
 pub const none = std.math.maxInt(u32);
 
-pub const Mode = enum(u32) { object, edit, sculpt, skeleton };
+pub const Mode = enum(u32) { object, edit, sculpt, skeleton, comb };
 pub const Task = enum(u32) { build, pose, paint };
 
 /// En qué está el editor.
@@ -141,7 +180,7 @@ pub const Given = extern struct {
     side: bool,
 };
 
-/// Pinceles de escultura. Se recuerdan de una vez para otra.
+/// Pinceles de escultura y de peinar. Se recuerdan de una vez para otra.
 pub const Brush = extern struct {
     kind: u32,
     /// Radio en píxeles.
@@ -151,6 +190,8 @@ pub const Brush = extern struct {
     dynamic: bool,
     detail: f32,
     simplify: bool,
+    /// Con qué se peina: véase `menus.combs`.
+    comb: u32 = 0,
 };
 
 /// Lo que se recuerda de los huesos.
@@ -286,7 +327,9 @@ const Tools = struct {
         return t.u.picture(t.at, c.icon, c.name, on);
     }
     fn all(t: *Tools, list: []const menus.Command) void {
-        for (list) |c| if (t.button(c, menus.isOn(c, t.g))) t.act.ask(c.order, c.value);
+        for (list) |c| {
+            if (c.name.len == 0) t.gap() else if (t.button(c, menus.isOn(c, t.g))) t.act.ask(c.order, c.value);
+        }
     }
     fn gap(t: *Tools) void {
         t.u.canvas.fill(.{ .x = t.at.x + 4, .y = t.at.y + 3, .w = t.at.w - 8, .h = 1 }, interface.control);
@@ -331,6 +374,9 @@ export fn edilpir_tool_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menu
             t.gap();
             t.all(menus.details[0..1]);
             if (t.button(menus.details[1], brush.dynamic)) act.ask(.dynamic, 0);
+        },
+        .comb => for (menus.combs) |c| if (t.button(c, brush.comb == c.value)) {
+            brush.comb = c.value;
         },
         .skeleton => {
             t.all(&menus.tasks);
@@ -407,6 +453,7 @@ const Status = extern struct {
         if (s.over_map) return "Arrastrar: mover sobre la imagen · Rueda: cambiar el tamaño · Mayús: más despacio";
         if (g.boxing) return "Arrastra un recuadro sobre lo que quieras seleccionar · Esc: cancelar";
         if (g.mode == .sculpt) return "1-5: pincel · D: detalle dinámico · Ctrl: al revés · Mayús: suavizar · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · Rueda: acercar · Tab: salir";
+        if (g.mode == .comb) return "Arrastrar sobre el objeto: peinar · 1-5: con qué · Mayús: alisar · Ctrl: al revés · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · P: salir";
         if (s.over_nodes) return "Arrastrar de una salida a una entrada: conectarlas · De una entrada: soltar el cable · El fondo, o rueda: mover la vista · N: cerrar";
         if (s.over_strip) return if (s.curves)
             "Arrastrar una clave o sus pendientes · Mayús: solo el valor, o solo un lado · Rueda: acercar el tiempo · Mayús + rueda: desplazarlo"

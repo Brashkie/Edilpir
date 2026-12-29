@@ -74,6 +74,9 @@ pub const Scene = extern struct {
     lamp_count: u32,
     /// Bits del número al azar que no miran en `guide`.
     guide_shift: u32,
+    /// Radio de la abertura y distancia enfocada, o 0 para enfocar el centro.
+    aperture: f32,
+    focus: f32,
 };
 
 pub const Light = extern struct {

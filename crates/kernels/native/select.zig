@@ -32,7 +32,6 @@ const reach = 12;
 /// Parte de cada extremo de una arista que no cuenta para saber si se ve.
 const edge_tip = 0.1;
 const chosen_color = 0xFFA028;
-const wire_color = 0x14161A;
 
 /// `Mark` de `raster.zig`.
 const Mark = extern struct {
@@ -162,6 +161,11 @@ fn converted(s: *const Model, c: *const Chosen, want: Mode) []bool {
     if (want == c.mode) return own;
     defer a.free(own);
     const out = flags(s.size(want));
+    // Todas las aristas son de alguna cara; un vértice sí puede estar suelto.
+    if (c.mode == .face and want == .edge and own.len > 0 and std.mem.indexOfScalar(u8, @ptrCast(own), 0) == null) {
+        @memset(out, true);
+        return out;
+    }
     const sides = want == .edge and c.mode == .face or want == .face and c.mode == .edge;
     const starts: []const u32 = if (sides) s.edgeStarts() else &.{};
     defer a.free(starts);
@@ -215,12 +219,26 @@ export fn edilpir_select_as(s: *const Model, c: *const Chosen, want: Mode, out: 
 }
 
 fn gather(on: []const bool, out: [*]u32) usize {
-    var n: usize = 0;
-    for (on, 0..) |x, i| if (x) {
-        out[n] = @intCast(i);
-        n += 1;
-    };
-    return n;
+    const Context = struct { on: []const bool, out: [*]u32, starts: [tasks.most_parts + 1]usize = @splat(0) };
+    var c: Context = .{ .on = on, .out = out };
+    split(on.len, &c, struct {
+        fn count(k: *Context, i: usize, from: usize, to: usize) void {
+            var n: usize = 0;
+            for (k.on[from..to]) |x| n += @intFromBool(x);
+            k.starts[i + 1] = n;
+        }
+    }.count);
+    for (1..c.starts.len) |i| c.starts[i] += c.starts[i - 1];
+    split(on.len, &c, struct {
+        fn put(k: *Context, i: usize, from: usize, to: usize) void {
+            var at = k.starts[i];
+            for (k.on[from..to], from..) |x, own| if (x) {
+                k.out[at] = @intCast(own);
+                at += 1;
+            };
+        }
+    }.put);
+    return c.starts[tasks.most_parts];
 }
 
 // ------------------------------------------------------------------- acertar
@@ -420,51 +438,11 @@ export fn edilpir_select_lit(s: *const Model, c: *const Chosen, out: [*]bool) vo
     }.part);
 }
 
-/// Todas las aristas y, si se eligen vértices, también ellos. Devuelve cuántas marcas
-/// son: como mucho, una por arista y otra por vértice.
-export fn edilpir_select_marks(s: *const Model, c: *const Chosen, out: [*]Mark) usize {
-    const on = converted(s, c, .edge);
+/// Por elemento de `want`, si corresponde a lo elegido.
+export fn edilpir_select_on(s: *const Model, c: *const Chosen, want: Mode, out: [*]bool) void {
+    const on = converted(s, c, want);
     defer a.free(on);
-    paint(on, s, out, struct {
-        fn mark(own: *const Model, i: usize, x: bool) Mark {
-            const e = own.edges[i];
-            return .{ .from = own.at(e[0]), .to = own.at(e[1]), .color = if (x) chosen_color else wire_color, .width = if (x) 2 else 1 };
-        }
-    }.mark);
-    if (c.mode != .vertex) return on.len;
-    const points = c.marks(s);
-    defer a.free(points);
-    paint(points, s, out + on.len, struct {
-        fn mark(own: *const Model, i: usize, x: bool) Mark {
-            return .dot(own.at(@intCast(i)), if (x) chosen_color else wire_color, if (x) 7 else 5);
-        }
-    }.mark);
-    return on.len + points.len;
-}
-
-/// Una marca por elemento. Lo elegido, al final para que quede encima.
-fn paint(on: []const bool, s: *const Model, out: [*]Mark, comptime mark: fn (*const Model, usize, bool) Mark) void {
-    const Context = struct { on: []const bool, s: *const Model, out: [*]Mark, chosen: [tasks.most_parts + 1]usize = @splat(0) };
-    var x: Context = .{ .on = on, .s = s, .out = out };
-    split(on.len, &x, struct {
-        fn count(k: *Context, i: usize, from: usize, to: usize) void {
-            var n: usize = 0;
-            for (k.on[from..to]) |y| n += @intFromBool(y);
-            k.chosen[i + 1] = n;
-        }
-    }.count);
-    for (1..x.chosen.len) |i| x.chosen[i] += x.chosen[i - 1];
-    split(on.len, &x, struct {
-        fn put(k: *Context, i: usize, from: usize, to: usize) void {
-            var last = k.on.len - k.chosen[tasks.most_parts] + k.chosen[i];
-            var first = from - k.chosen[i];
-            for (k.on[from..to], from..) |y, e| {
-                const at = if (y) &last else &first;
-                k.out[at.*] = mark(k.s, e, y);
-                at.* += 1;
-            }
-        }
-    }.put);
+    @memcpy(out[0..on.len], on);
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -531,7 +509,7 @@ test "se acierta lo que está bajo el ratón y no lo que está tapado" {
     try testing.expect(!edilpir_select_pick(&hidden, &p, .vertex, &found));
 }
 
-test "el recuadro coge lo que está entero dentro, y las marcas son las justas" {
+test "el recuadro coge lo que está entero dentro, y se resalta lo elegido" {
     var marks: [13]Mark = undefined;
     var out: [7]u32 = undefined;
     edilpir_select_probes(&sample, .edge, &marks);
@@ -543,9 +521,9 @@ test "el recuadro coge lo que está entero dentro, y las marcas son las justas" 
     edilpir_select_probes(&sample, .face, &marks);
     try testing.expectEqual(1, edilpir_select_inside(.face, &marks, &.{ false, true, false, false }, 4, &front, &size, &box, &out));
 
-    const chosen: Chosen = .{ .mode = .vertex, .items = &[_]u32{ 1, 4 }, .count = 2 };
-    try testing.expectEqual(13, edilpir_select_marks(&sample, &chosen, &marks));
-    try testing.expect(marks[6].width == 2 and marks[5].width == 1 and marks[12].width == 7 and marks[7].width == 5);
+    var on: [7]bool = undefined;
+    edilpir_select_on(&sample, &.{ .mode = .vertex, .items = &[_]u32{ 1, 4 }, .count = 2 }, .edge, &on);
+    try testing.expectEqualSlices(bool, &.{ false, false, false, true, false, false, false }, &on);
     var lit: [4]bool = undefined;
     edilpir_select_lit(&sample, &.{ .mode = .face, .items = &[_]u32{1}, .count = 1 }, &lit);
     try testing.expectEqualSlices(bool, &.{ false, false, true, true }, &lit);

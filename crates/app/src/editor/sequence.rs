@@ -1,13 +1,13 @@
-//! Exportación de la animación: una imagen por fotograma.
+//! Exportación de la animación: imágenes, un GIF o un vídeo.
 
 use super::{BUDGET, Editor};
-use crate::{Orbit, save_png};
+use crate::Orbit;
+use crate::film::Film;
 use edilpir_pathtrace::PathTracer;
 use edilpir_raster::Image;
 use edilpir_scene::{Linked, Scene, Simulation};
 use edilpir_kernels::tasks::Pool;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +23,7 @@ pub struct Sequence {
     orbit: Orbit,
     tracer: PathTracer,
     image: Image,
-    folder: PathBuf,
-    name: String,
+    film: Film,
     size: (usize, usize),
     samples: u32,
     frame: u32,
@@ -33,7 +32,7 @@ pub struct Sequence {
 }
 
 impl Sequence {
-    /// Las imágenes van a una carpeta nueva llamada como `path`.
+    /// Lo que se escribe depende de cómo acabe `path`: véase `Film`.
     pub fn new(
         scene: &Scene,
         orbit: Orbit,
@@ -42,17 +41,7 @@ impl Sequence {
         size: (usize, usize),
         samples: u32,
     ) -> Result<Sequence, String> {
-        let name = crate::file_name(path);
-        let mut folders = std::iter::once(name.clone()).chain((2..1000).map(|n| format!("{name} {n}")));
-        let folder = loop {
-            let folder = path.with_file_name(folders.next().ok_or("Ya hay demasiadas carpetas con ese nombre")?);
-            match std::fs::create_dir(&folder) {
-                Ok(()) => break folder,
-                // Nunca se escribe donde ya hay algo.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("{}: {e}", folder.display())),
-            }
-        };
+        let film = Film::new(path, size, scene.timeline.fps)?;
         Ok(Sequence {
             scene: scene.clone(),
             physics: scene.is_physical().then(|| Simulation::new(scene, pool.clone())).transpose()?,
@@ -62,8 +51,7 @@ impl Sequence {
             orbit,
             tracer: PathTracer::new(pool),
             image: Image::default(),
-            folder,
-            name,
+            film,
             size,
             samples: samples.max(1),
             frame: 0,
@@ -71,8 +59,8 @@ impl Sequence {
         })
     }
 
-    pub fn folder(&self) -> &Path {
-        &self.folder
+    pub fn film(&self) -> &Film {
+        &self.film
     }
 
     /// Fotograma en el que está, que es también cuántos ha terminado.
@@ -81,7 +69,7 @@ impl Sequence {
     }
 
     pub fn count(&self) -> u32 {
-        self.scene.timeline.end + 1
+        self.scene.timeline.end / self.film.step() + 1
     }
 
     /// De 0 a 1.
@@ -97,10 +85,11 @@ impl Sequence {
         }
         if !self.ready {
             if !self.posed {
-                let frame = self.frame as f32;
+                let now = self.frame * self.film.step();
+                let frame = now as f32;
                 self.scene.pose(frame);
                 if let Some(physics) = &mut self.physics {
-                    while physics.frame() < self.frame {
+                    while physics.frame() < now {
                         physics.advance()?;
                     }
                     physics.show(&mut self.scene);
@@ -109,6 +98,7 @@ impl Sequence {
                     self.orbit.follow(values);
                 }
                 self.seen = self.scene.clone();
+                self.linked.go_to(frame);
                 self.linked.resolve(&mut self.seen, None);
                 if let Some(error) = self.linked.problem() {
                     return Err(error.to_owned());
@@ -128,13 +118,22 @@ impl Sequence {
             return Ok(false);
         }
         self.tracer.resolve(true, 1.0, &mut self.image);
-        save_png(&self.folder.join(format!("{}_{:04}.png", self.name, self.frame)), &self.image)?;
+        self.film.add(&self.image)?;
         (self.frame, self.ready, self.posed) = (self.frame + 1, false, false);
-        Ok(self.frame >= self.count())
+        let done = self.frame >= self.count();
+        if done {
+            self.film.finish()?;
+        }
+        Ok(done)
     }
 }
 
 impl Editor {
+    /// En qué se ha pedido exportar la animación: imágenes, AVI o GIF.
+    pub fn film_format(&self) -> usize {
+        self.strip.panel.format as usize % 3
+    }
+
     /// Empieza a exportar la animación. `draw` va avanzando.
     pub fn export_sequence(&mut self, path: &Path) {
         self.finish_modal(true);
@@ -152,7 +151,11 @@ impl Editor {
 
     pub(super) fn cancel_sequence(&mut self) {
         if let Some(s) = self.sequence.take() {
-            self.message = format!("Cancelado. Imágenes hechas: {}, en {}", s.frame(), s.folder().display());
+            self.message = if s.film().is_whole() {
+                "Cancelado, sin escribir nada".into()
+            } else {
+                format!("Cancelado. Imágenes hechas: {}, en {}", s.frame(), s.film().place().display())
+            };
         }
     }
 
@@ -162,7 +165,7 @@ impl Editor {
         match sequence.advance(BUDGET) {
             Ok(false) => return true,
             Ok(true) => {
-                self.message = format!("Imágenes guardadas: {}, en {}", sequence.count(), sequence.folder().display());
+                self.message = format!("Fotogramas guardados: {}, en {}", sequence.count(), sequence.film().place().display());
             }
             Err(error) => self.message = error,
         }

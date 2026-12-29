@@ -5,6 +5,10 @@ comptime {
     _ = @import("picture.zig");
     _ = @import("project.zig");
     _ = @import("obj.zig");
+    _ = @import("font.zig");
+    _ = @import("type.zig");
+    _ = @import("curve.zig");
+    _ = @import("movie.zig");
 }
 
 test {
@@ -12,4 +16,8 @@ test {
     _ = @import("jpeg.zig");
     _ = @import("project.zig");
     _ = @import("obj.zig");
+    _ = @import("font.zig");
+    _ = @import("type.zig");
+    _ = @import("curve.zig");
+    _ = @import("movie.zig");
 }

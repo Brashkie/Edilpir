@@ -10,7 +10,7 @@ pub use look::{Look, Paint, Picture};
 use edilpir_geometry::Mesh;
 use edilpir_math::{Affine, Vec3};
 use edilpir_kernels::tasks::Pool;
-use edilpir_kernels::raster::{self as native, Phase, Raster};
+use edilpir_kernels::raster::{self as native, Phase, Raster, Wires};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -165,9 +165,16 @@ impl Renderer {
         &self.seen
     }
 
-    pub fn render(
+    pub fn render(&mut self, instances: &[Instance], camera: &Camera, options: Options, image: &mut Image) -> Stats {
+        self.render_edited(instances, None, camera, options, image)
+    }
+
+    /// Como `render`, con las aristas de la malla que se edita. No afectan a
+    /// `Options::ids`.
+    pub fn render_edited(
         &mut self,
         instances: &[Instance],
+        wires: Option<&Wires>,
         camera: &Camera,
         options: Options,
         image: &mut Image,
@@ -222,6 +229,7 @@ impl Renderer {
                 &shapes,
                 Mark::native(marks),
                 &mut self.seen,
+                wires,
                 &mut image.pixels,
                 pool.threads(),
                 |count, task| pool.run(count, task),
@@ -271,6 +279,7 @@ mod tests {
 
     const OUTLINE: u32 = 0x00FF_A028;
     use edilpir_geometry::{cube, torus};
+    use edilpir_kernels::select::{Chosen, Mode, Model};
     use edilpir_math::vec3;
 
     fn camera(eye: Vec3) -> Camera {
@@ -389,6 +398,60 @@ mod tests {
         };
         assert_eq!(count(0.5), 200, "sobre la cara delantera se ve entera");
         assert!((130..190).contains(&count(-0.5)), "{}", count(-0.5));
+    }
+
+    /// Desde fuera y desde tan cerca que muchas aristas se salen de la vista.
+    #[test]
+    fn wires_look_like_their_marks() {
+        let mesh = torus(1.0, 0.4, 60, 30);
+        let ends: Vec<u32> = (1..=mesh.triangles().len() as u32).map(|i| i * 3).collect();
+        let sides = mesh.triangles().iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]);
+        let mut edges: Vec<[u32; 2]> = sides.map(|[a, b]| [a.min(b), a.max(b)]).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let model = Model {
+            positions: Vec3::arrays(mesh.positions()),
+            corners: mesh.triangles().as_flattened(),
+            ends: &ends,
+            edges: &edges,
+            triangles: mesh.triangles(),
+            to_world: Affine::IDENTITY.columns(),
+        };
+        let items: Vec<u32> = (0..700).collect();
+        let highlight = model.highlight(&Chosen { mode: Mode::Vertex, items: &items });
+        let (dark, bright) = (0x14161A, 0xFFA028);
+        for eye in [vec3(0.0, 0.3, 4.0), vec3(1.0, 0.1, 0.9)] {
+            let draw = |threads: usize, with_wires: bool| {
+                let mut image = Image::new(333, 200);
+                let mut renderer = Renderer::new(Arc::new(Pool::new(threads)));
+                if !with_wires {
+                    let at = |v: u32| mesh.positions()[v as usize];
+                    for on in [false, true] {
+                        renderer.overlay.extend(edges.iter().filter(|e| (e[1] < 700) == on).map(|e| Mark {
+                            from: at(e[0]),
+                            to: at(e[1]),
+                            color: if on { bright } else { dark },
+                            width: if on { 2 } else { 1 },
+                        }));
+                    }
+                    for on in [false, true] {
+                        let points = (0..mesh.positions().len() as u32).filter(|&v| (v < 700) == on);
+                        let (color, width) = if on { (bright, 7) } else { (dark, 5) };
+                        renderer.overlay.extend(points.map(|v| Mark::point(at(v), color, width)));
+                    }
+                }
+                let wires = with_wires.then(|| model.wires(&highlight));
+                renderer.render_edited(&[instance(&mesh)], wires.as_ref(), &camera(eye), Options::default(), &mut image);
+                image
+            };
+            let wires = draw(7, true);
+            assert_eq!(wires, draw(1, true), "no depende de los hilos");
+            let marks = draw(2, false);
+            let other = wires.pixels.iter().zip(&marks.pixels).filter(|(a, b)| a != b).count();
+            // Los empates exactos entre dos píxeles pueden caer a un lado u otro.
+            assert!(other <= 3, "{other}");
+            assert!(wires.pixels.iter().filter(|&&p| p == bright).count() > 100);
+        }
     }
 
     #[test]

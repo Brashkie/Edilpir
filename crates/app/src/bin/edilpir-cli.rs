@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Uso:
   edilpir-cli render <salida.png> [archivo] [muestras]   Path tracing a 1920x1080 (64 muestras)
-  edilpir-cli animate <nombre> <archivo> [muestras]      Una imagen por fotograma, en una carpeta (32 muestras)
+  edilpir-cli animate <salida> <archivo> [muestras]      Vídeo .avi, animación .gif o carpeta de imágenes (32 muestras)
   edilpir-cli convert <entrada> <salida>                 De .edil, .glb, .gltf u .obj a .edil, .glb u .obj
   edilpir-cli bench [archivo]                            Mide el rasterizador a 1920x1080
   edilpir-cli bench-render [archivo]                     Mide el path tracer a 1280x720
@@ -90,8 +90,8 @@ fn animate(output: &str, scene: &Scene, samples: &str) -> Result<(), String> {
     let mut sequence =
         Sequence::new(scene, frame_all(scene), pool, Path::new(output), (WIDTH, HEIGHT), samples)?;
     while !sequence.advance(Duration::MAX)? {}
-    let (images, folder) = (sequence.count(), sequence.folder().display());
-    println!("{images} imágenes en {folder}, {:.1} s", start.elapsed().as_secs_f32());
+    let (images, place) = (sequence.count(), sequence.film().place().display());
+    println!("{images} fotogramas en {place}, {:.1} s", start.elapsed().as_secs_f32());
     Ok(())
 }
 

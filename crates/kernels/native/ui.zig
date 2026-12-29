@@ -527,12 +527,15 @@ pub const Ui = extern struct {
         u.label(.{ .x = r.x + r.w - w - 6, .y = r.y, .w = w + 6, .h = r.h }, value, colors[1]);
     }
 
+    /// Un número que se arrastra o se escribe. Sin `speed` es un deslizador que recorre
+    /// `range` de lado a lado; con ella cambia eso por cada píxel, sin salirse de `range`.
     pub fn number(u: *Ui, r: Rect, name: []const u8, value: *f32, speed: f32, range: ?F2, entire: bool) bool {
         const own = u.id();
         u.note(name, r);
         const i = u.input;
         const hover = u.over(r);
         const old = value.*;
+        const slider = speed == 0;
         if (i.typing.on and i.typing.id.is(own)) {
             u.typed(r, name, value, range, hover);
             return value.* != old;
@@ -549,7 +552,7 @@ pub const Ui = extern struct {
             i.moved = i.moved or @abs(i.pending) > click;
         }
         if (active and i.moved) {
-            const rate = if (range) |s| (s[1] - s[0]) / @as(f32, @floatFromInt(r.w)) else speed;
+            const rate = if (slider) (range.?[1] - range.?[0]) / @as(f32, @floatFromInt(r.w)) else speed;
             value.* += i.pending * rate * @as(f32, if (i.fine) 0.1 else 1);
             i.pending = 0;
             if (range) |s| value.* = std.math.clamp(value.*, s[0], s[1]);
@@ -557,7 +560,8 @@ pub const Ui = extern struct {
         if (active and i.released and !i.moved) i.typing = .{ .id = own, .on = true, .alive = true };
         const lit = active or (hover and !i.busy);
         u.canvas.round(r, u.corner(), if (lit) hovered else control);
-        if (range) |s| {
+        if (slider) {
+            const s = range.?;
             const part = std.math.clamp((value.* - s[0]) / (s[1] - s[0]), 0, 1);
             const w: i32 = if (part > 0) @intFromFloat(@as(f32, @floatFromInt(r.w)) * part) else 0;
             var part_of = u.canvas;
@@ -569,7 +573,7 @@ pub const Ui = extern struct {
             std.fmt.bufPrint(&room, "{d:.0}", .{value.*})
         else
             // Lo que se mueve muy despacio necesita más cifras.
-            std.fmt.bufPrint(&room, "{d:.[1]}", .{ value.*, @as(usize, if (range == null and speed < 0.005) 3 else 2) });
+            std.fmt.bufPrint(&room, "{d:.[1]}", .{ value.*, @as(usize, if (!slider and speed < 0.005) 3 else 2) });
         u.pair(r, name, written catch "...", .{ text_color, text_color });
         return value.* != old;
     }

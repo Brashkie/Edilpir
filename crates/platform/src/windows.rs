@@ -6,6 +6,7 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
 type Handle = *mut c_void;
 type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -378,6 +379,17 @@ impl Window {
             ReleaseDC(self.handle, dc);
         }
     }
+}
+
+/// Archivo de una fuente TrueType del sistema, para hacer textos con volumen. Con trazos
+/// gruesos, que son los que mejor quedan.
+pub fn font_file() -> Option<&'static [u8]> {
+    static FOUND: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let find = || {
+        let folder = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+        ["segoeuib.ttf", "arialbd.ttf", "seguisb.ttf", "segoeui.ttf", "arial.ttf"].iter().find_map(|name| std::fs::read(folder.join(name)).ok())
+    };
+    FOUND.get_or_init(find).as_deref()
 }
 
 /// Dibuja Segoe UI con GDI a la altura de línea indicada, en píxeles.

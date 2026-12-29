@@ -11,7 +11,6 @@ use edilpir_kernels::physics::{Settings, World};
 use edilpir_kernels::tasks::Pool;
 pub use edilpir_kernels::physics::{Body as Physics, Kind as PhysicsKind};
 use edilpir_math::{Affine, Vec3, nearest_turn, vec3};
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -32,29 +31,7 @@ impl Object {
 
     /// Los vértices sujetos. Si la malla ha cambiado, los que han quedado más cerca.
     pub fn pinned(&self) -> Vec<u32> {
-        if self.pins.is_empty() {
-            return Vec::new();
-        }
-        // Sumar cero junta los dos ceros con signo.
-        let key = |p: Vec3| (p + Vec3::ZERO).to_array().map(f32::to_bits);
-        let mut left: HashSet<[u32; 3]> = self.pins.iter().map(|&p| key(p)).collect();
-        let points = self.base.positions();
-        let mut found: Vec<u32> = (0..points.len() as u32).filter(|&i| left.contains(&key(points[i as usize]))).collect();
-        found.iter().for_each(|&i| _ = left.remove(&key(points[i as usize])));
-        if !left.is_empty()
-            && let Some((low, high)) = self.base.bounds()
-        {
-            let near = (high - low).length() * 0.05;
-            // Buscarlos uno a uno: suelen ser pocos los que se han movido.
-            for p in self.pins.iter().filter(|p| left.contains(&key(**p))).take(1000) {
-                let distance = |i: u32| (points[i as usize] - *p).length();
-                let best = (0..points.len() as u32).min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
-                found.extend(best.filter(|&i| distance(i) <= near));
-            }
-            found.sort_unstable();
-            found.dedup();
-        }
-        found
+        crate::hair::nearest(&self.pins, &self.base)
     }
 
     /// Si se simularían igual, estén en el fotograma que estén.
@@ -188,7 +165,7 @@ impl Simulation {
         let world = &self.world;
         let result = |p: &mut Part| match p.kind {
             PhysicsKind::Cloth => Some((p.id, Outcome::Shape(world.shape(p.index)))),
-            PhysicsKind::Solid => {
+            PhysicsKind::Solid | PhysicsKind::Held => {
                 let [x, y, z, t] = world.place(p.index).map(Vec3::from_array);
                 let moved = Affine { x, y, z, t };
                 let own = Affine::rotation(p.start.rotation);

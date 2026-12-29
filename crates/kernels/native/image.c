@@ -213,6 +213,19 @@ static inline unsigned encode(float x) {
     return (unsigned)(min_f(max_f(s, 0.0f), 1.0f) * 255.0f + 0.5f);
 }
 
+/* La luz de cada píxel, para seguir trabajando con ella. Como `resolve`, sin convertirla. */
+void EXPORT(edilpir_develop)(const Pixel *in, const Cell *light, float (*restrict out)[4],
+                             int width, int plane_size, int y0, int y1) {
+    Index plane = plane_size;
+    for (Index i = (Index)y0 * width; i < (Index)y1 * width; i++) {
+        const Pixel *p = &in[i];
+        float inv = 1.0f / max_f(p->count, 1.0f);
+        for (int c = 0; c < 3; c++)
+            out[i][c] = max_f(light ? light[c * plane + i] * albedo_of(p, c) : p->color[c] * inv, 0.0f);
+        out[i][3] = 0;
+    }
+}
+
 /* Si `light` es nulo se usa la media sin filtrar. */
 void EXPORT(edilpir_resolve)(const Pixel *in, const Cell *light, unsigned *out,
                              int width, int plane_size, int y0, int y1, float exposure) {

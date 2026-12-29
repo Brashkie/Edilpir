@@ -292,7 +292,7 @@ pub fn through(mesh: &Mesh, origin: Vec3, direction: Vec3) -> Option<(f32, f32)>
 /// Claves de un objeto: las de su sitio y las de sus huesos.
 impl Object {
     pub fn is_animated(&self) -> bool {
-        !self.motion.is_empty() || self.bones().iter().any(|b| !b.track.is_empty())
+        !self.motion.is_empty() || !self.tints.is_empty() || self.bones().iter().any(|b| !b.track.is_empty())
     }
 
     /// Animación de un hueso, para editarla.
@@ -303,7 +303,7 @@ impl Object {
     /// Fotogramas con clave, sin orden y quizá repetidos.
     pub fn key_frames(&self) -> impl Iterator<Item = u32> {
         let bones = self.bones().iter().flat_map(|b| b.track.frames());
-        self.motion.frames().chain(bones)
+        self.motion.frames().chain(self.tints.frames()).chain(bones)
     }
 
     pub fn has_key(&self, frame: u32) -> bool {
@@ -312,12 +312,12 @@ impl Object {
 
     /// Como `Track::ease_at`, de la primera animación que tenga.
     pub fn ease_at(&self, frame: u32) -> Option<(u32, Ease)> {
-        self.motion.ease_at(frame).or_else(|| self.bones().iter().find_map(|b| b.track.ease_at(frame)))
+        self.motion.ease_at(frame).or_else(|| self.tints.ease_at(frame)).or_else(|| self.bones().iter().find_map(|b| b.track.ease_at(frame)))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Document, Scene, Shared, Transform};
     use edilpir_geometry::{Modifiers, cylinder};

@@ -15,6 +15,18 @@ const Rect = interface.Rect;
 const Rows = bars.Rows;
 const Given = bars.Given;
 const Object = document.Object;
+const Hair = @import("hair.zig").Hair;
+const swarms = @import("swarm.zig");
+const Swarm = swarms.Swarm;
+const repeats = @import("clones.zig");
+const Clones = repeats.Clones;
+const Letters = @import("letters.zig").Letters;
+const Curve = @import("knots.zig").Curve;
+const Track = @import("track.zig").Track;
+const Knot = @import("knots.zig").Knot;
+const Lens = @import("lens.zig").Lens;
+const shatter = @import("shatter.zig");
+const Breaking = shatter.Breaking;
 const dim = interface.dim;
 const lossy = std.math.lossyCast;
 const none = bars.none;
@@ -34,7 +46,7 @@ const axes = [3][]const u8{ "X", "Y", "Z" };
 
 // ------------------------------------------------------------- lo que coincide
 
-const Page = enum(u32) { object, material, modifiers, physics, world };
+const Page = enum(u32) { object, material, modifiers, clones, hair, particles, physics, world };
 
 /// Lo que recuerda el panel.
 const State = extern struct {
@@ -52,14 +64,19 @@ const State = extern struct {
     offset: f32,
     tall: f32,
     /// Un bit por cada sección plegada.
-    closed: u32,
+    closed: u64,
     /// Objeto activo y nombre que se cambia, la última vez que se ha dibujado.
     last: u32,
     named: u32,
+    /// Cómo se rompe un objeto, y si los pedazos aguantan hasta que algo les da.
+    breaking: Breaking,
+    held: bool,
+    /// Punto elegido de una curva, o `none`.
+    knot: u32,
 };
 
 /// Partes de las páginas que se pueden plegar.
-const Section = enum(u5) {
+const Section = enum(u6) {
     place,
     look,
     surface,
@@ -85,6 +102,29 @@ const Section = enum(u5) {
     ring,
     bumps,
     solids,
+    hair,
+    combed,
+    dyed,
+    scalp,
+    born,
+    moving,
+    looks,
+    letters,
+    spots,
+    steps,
+    chance,
+    wave,
+    entry,
+    field,
+    tint,
+    lens,
+    finish,
+    shatter,
+    curve,
+    knots,
+    ride,
+    living,
+    weather,
 
     fn words(s: Section) []const u8 {
         return switch (s) {
@@ -113,6 +153,29 @@ const Section = enum(u5) {
             .ring => "Corona",
             .bumps => "Relieve",
             .solids => "Sólidos",
+            .hair => "Pelo",
+            .combed => "Peinado",
+            .dyed => "Color del pelo",
+            .scalp => "Dónde crece",
+            .born => "Nacimiento",
+            .moving => "Movimiento",
+            .looks => "Cómo se ven",
+            .letters => "Texto",
+            .spots => "Reparto",
+            .steps => "Paso a paso",
+            .chance => "Al azar",
+            .wave => "Onda",
+            .entry => "Aparición",
+            .field => "Campo",
+            .tint => "Color de las copias",
+            .lens => "Enfoque de la cámara",
+            .finish => "Acabado de la imagen",
+            .shatter => "Romper en pedazos",
+            .curve => "Curva",
+            .knots => "Puntos",
+            .ride => "Recorrerla",
+            .living => "Animar el material",
+            .weather => "Animar luz y cámara",
         };
     }
 };
@@ -125,6 +188,8 @@ const Known = extern struct {
     vertices: usize,
     triangles: usize,
     shown: usize,
+    /// Lo que hay que separar las copias para que no se toquen.
+    span: f32,
     /// Piezas que lo cortan sin aplicar.
     cutters: usize,
     /// Nombres de las imágenes de relieve, rugosidad y metal.
@@ -169,6 +234,22 @@ const Edit = extern struct {
 
     modify: bool = false,
     modifiers: document.Modifiers = std.mem.zeroes(document.Modifiers),
+
+    comb: bool = false,
+    hair: Hair = .{},
+
+    flow: bool = false,
+    swarm: Swarm = .{},
+
+    crowd: bool = false,
+    clones: Clones = .{},
+
+    write: bool = false,
+    letters: Letters = .{},
+
+    trace: bool = false,
+    curve: Curve = .{},
+    knot: Knot = .{},
 
     sky: bool = false,
     world: document.World = std.mem.zeroes(document.World),
@@ -373,7 +454,7 @@ const Panel = struct {
             const color: u32 = if (on) (if (o.id == active) interface.accent else darker(interface.accent)) else if (hover) interface.control else if (i % 2 == 1) 0x23252A else interface.back;
             u.canvas.round(row, u.corner(), color);
             const ink: u32 = if (o.hidden) dim else interface.text_color;
-            const icon: interface.Icon = if (o.bones.len > 0) .bone else if (o.material.emission > 0) .light else if (o.physics.kind != 0) .physics else .cube;
+            const icon: interface.Icon = if (o.bones.len > 0) .bone else if (o.clones.len > 0) .clones else if (o.letters.len > 0) .letter else if (o.curve.len > 0) .curve else if (o.material.emission > 0) .light else if (o.physics.kind != 0) .physics else .cube;
             u.canvas.icon(icon, .{ .x = row.x + 4, .y = row.y + @divTrunc(step - text, 2) + 1, .w = text - 2, .h = text - 2 }, ink);
             const name: Rect = .{ .x = row.x + text + 6, .y = row.y, .w = row.w - text - step - 8, .h = step };
             var tag: [48]u8 = undefined;
@@ -412,9 +493,10 @@ const Panel = struct {
             .edit => .{ "UV", .uv },
             .sculpt => .{ "Pincel", .brush },
             .skeleton => .{ "Huesos", .bone },
+            .comb => .{ "Pincel", .brush },
         };
         var r: Rect = .{ .x = x, .y = top, .w = side, .h = side };
-        for ([_]First{ first, .{ "Material", .material }, .{ "Modificadores", .wrench }, .{ "Física", .physics }, .{ "Mundo", .world } }, 0..) |t, i| {
+        for ([_]First{ first, .{ "Material", .material }, .{ "Modificadores", .wrench }, .{ "Clones", .clones }, .{ "Pelo", .hair }, .{ "Partículas", .particles }, .{ "Física", .physics }, .{ "Mundo y cámara", .world } }, 0..) |t, i| {
             p.shell.explain(p.u, r, t[0], "", true);
             if (p.u.picture(r, t[1], t[0], @intFromEnum(p.state.page) == i) and @intFromEnum(p.state.page) != i) {
                 p.state.page = @enumFromInt(i);
@@ -426,7 +508,7 @@ const Panel = struct {
 
     /// Cabecera que pliega lo que viene debajo. Devuelve si está desplegado.
     fn section(p: *Panel, which: Section) bool {
-        const bit = @as(u32, 1) << @intFromEnum(which);
+        const bit = @as(u64, 1) << @intFromEnum(which);
         const name = which.words();
         const r = p.rows.next();
         const u = p.u;
@@ -443,6 +525,224 @@ const Panel = struct {
     }
 
     // ---- objeto
+
+    fn written(p: *Panel, o: *const Object) void {
+        if (o.letters.len == 0) return;
+        const old = &o.letters.slice()[0];
+        const l = &p.edit.letters;
+        l.* = old.*;
+        if (!p.section(.letters)) return;
+        p.ask("Cambiar el texto", .rename, o.id);
+        const r = p.rows.split(2);
+        _ = p.u.number(r[0], "Letra", &l.size, 0.01, .{ 0.001, 1000 }, false);
+        _ = p.u.number(r[1], "Grosor", &l.depth, 0.005, .{ 0, 1000 }, false);
+        const s = p.rows.split(2);
+        _ = p.u.number(s[0], "Separar", &l.gap, 0.005, .{ -0.5, 10 }, false);
+        _ = p.u.number(s[1], "Bisel", &l.bevel, 0.0005, .{ 0, l.size * 0.03 }, false);
+        _ = p.u.whole(p.rows.next(), "Finura de las curvas", &l.steps, .{ 1, 16 }, 0);
+        p.edit.write = !std.meta.eql(l.*, old.*);
+    }
+
+    fn curved(p: *Panel, o: *const Object) void {
+        if (o.curve.len == 0) return;
+        const old = &o.curve.slice()[0];
+        const knots = o.knots.slice();
+        const c = &p.edit.curve;
+        const u = p.u;
+        c.* = old.*;
+        if (p.section(.curve)) {
+            inline for (.{ .{ "Tubo", "Cinta" }, .{ "Torno", "Perfil" } }, 0..) |names, row| {
+                if (p.choice(2, names, c.kind -% @as(u32, row * 2))) |i| c.kind = @intCast(row * 2 + i);
+            }
+            if (c.kind != 3) {
+                var closed = c.closed != 0;
+                if (p.flip("Cerrada", &closed)) c.closed = @intFromBool(closed);
+            }
+            const r = p.rows.split(2);
+            switch (c.kind) {
+                0 => {
+                    _ = u.number(r[0], "Radio", &c.radius, 0.002, .{ 0.0001, 10000 }, false);
+                    _ = u.whole(r[1], "Lados", &c.sides, .{ 3, 128 }, 0.1);
+                },
+                1 => {
+                    var wide = c.radius * 2;
+                    if (u.number(r[0], "Ancho", &wide, 0.004, .{ 0.0002, 20000 }, false)) c.radius = wide / 2;
+                    _ = u.number(r[1], "Grosor", &c.depth, 0.001, .{ 0, 10000 }, false);
+                },
+                2 => {
+                    _ = u.number(r[0], "Giro", &c.angle, 0.5, .{ 1, 360 }, false);
+                    _ = u.whole(r[1], "Lados", &c.sides, .{ 3, 128 }, 0.1);
+                },
+                else => {
+                    _ = u.number(r[0], "Grosor", &c.depth, 0.004, .{ 0, 10000 }, false);
+                    _ = u.number(r[1], "Bisel", &c.bevel, 0.001, .{ 0, 10000 }, false);
+                },
+            }
+            if (c.kind < 2) _ = u.number(p.rows.next(), "Vueltas sobre sí misma", &c.twist, 0.01, .{ -100, 100 }, false);
+            _ = u.whole(p.rows.next(), "Tramos entre puntos", &c.steps, .{ 1, 64 }, 0.05);
+        }
+        const k = &p.edit.knot;
+        const chosen = p.state.knot < knots.len;
+        if (chosen) k.* = knots[p.state.knot];
+        const before = k.*;
+        if (p.section(.knots)) {
+            var room: [64]u8 = undefined;
+            if (chosen) {
+                p.title(print(&room, "Punto {d} de {d}", .{ p.state.knot + 1, knots.len }));
+                _ = p.three(axes, &k.at, 0.01, null);
+                if (c.kind < 2) _ = u.number(p.rows.next(), "Ancho aquí", &k.width, 0.005, .{ 0, 1000 }, false);
+                var sharp = k.sharp != 0;
+                if (p.flip("Hace esquina", &sharp)) k.sharp = @intFromBool(sharp);
+            } else {
+                p.title(print(&room, "{d} puntos: pulsa uno en la vista", .{knots.len}));
+            }
+            if (p.choice(2, .{ "Añadir", "Quitar" }, none)) |i| {
+                p.edit.act.ask(if (i == 0) .add_knot else .remove_knot, 0);
+            }
+            if (p.choice(2, .{ "Todo suave", "Todo esquinas" }, none)) |i| p.edit.act.ask(.round_knots, i);
+        }
+        if (p.section(.ride)) {
+            p.ask("Llevar lo elegido", .ride, 0);
+            p.ask("Llevar la cámara", .ride_camera, 0);
+        }
+        p.edit.trace = !std.meta.eql(c.*, old.*) or !std.meta.eql(k.*, before);
+    }
+
+    // ---- clones
+
+    /// Puntos de partida, para un objeto que mide `g`.
+    fn recipe(which: u32, g: f32) Clones {
+        const all = [3]f32{ g, g, g };
+        return switch (which) {
+            0 => .{ .counts = .{ 9, 6, 1 }, .gap = all, .tint = 2 },
+            1 => .{ .counts = .{ 20, 1, 20 }, .gap = all, .wave = g * 0.8, .long = g * 9, .swell = 0.35, .tint = 1 },
+            2 => .{ .way = 2, .counts = .{ 80, 1, 1 }, .gap = .{ g, g * 9, g }, .radius = g * 3.5, .laps = 4, .grow = 0.4, .tint = 1 },
+            3 => .{ .counts = .{ 7, 7, 7 }, .gap = .{ g * 1.4, g * 1.4, g * 1.4 }, .shake = all, .spin = 3, .vary = 0.7, .tint = 2 },
+            4 => .{ .counts = .{ 1, 24, 1 }, .gap = .{ g, g * 0.8, g }, .turn = .{ 0, 4.7, 0 }, .grow = 0.3, .tint = 1 },
+            else => .{ .way = 1, .counts = .{ 18, 6, 1 }, .gap = .{ g, g * 0.8, g }, .radius = g * 4, .swell = 0.3, .long = g * 5, .vary = 0.2, .tint = 1 },
+        };
+    }
+
+    /// El nombre de otro objeto, si existe.
+    fn other(p: *Panel, id: u32) ?[]const u8 {
+        const i = p.g.document.scene.find(id) orelse return null;
+        return p.g.document.scene.objects.slice()[i].name.slice();
+    }
+
+    fn clones(p: *Panel, o: *const Object) void {
+        const e = p.edit;
+        const old = if (o.clones.len > 0) &o.clones.slice()[0] else {
+            p.title("Este objeto no se repite");
+            return p.ask("Repetir", .grow_clones, 0);
+        };
+        e.clones = old.*;
+        const c = &e.clones;
+        const part = [2]f32{ 0, 1 };
+        inline for (.{ .{ "Muro", "Ola", "Hélice" }, .{ "Nube", "Torre", "Corro" } }, 0..) |names, row| {
+            if (p.choice(3, names, none)) |i| {
+                c.* = recipe(@intCast(row * 3 + i), p.known.span);
+                c.start = old.start;
+                c.end = old.end;
+                c.onto = old.onto;
+                c.field = old.field;
+                c.reach = old.reach;
+                c.push = old.push;
+                c.size = old.size;
+                c.twist = old.twist;
+            }
+        }
+        var room: [96]u8 = undefined;
+        if (p.section(.spots)) {
+            if (p.choice(3, .{ "Reja", "Corona", "Espiral" }, c.way)) |way| c.way = way;
+            if (p.choice(2, .{ "Encima", "Por una curva" }, c.way -% 3)) |i| e.act.ask(if (i == 0) .clone_onto else .clone_along, 0);
+            switch (c.way) {
+                0 => {
+                    for (p.rows.split(3), axes, &c.counts, 0..) |r, name, *n, i| {
+                        _ = p.u.whole(r, name, n, .{ 1, repeats.most }, 0.1);
+                        p.mark(r, i);
+                    }
+                    p.title("Separación");
+                    _ = p.three(axes, &c.gap, 0.02, null);
+                },
+                1 => {
+                    const r = p.rows.split(2);
+                    _ = p.u.whole(r[0], "En corro", &c.counts[0], .{ 1, repeats.most }, 0.1);
+                    _ = p.u.whole(r[1], "Pisos", &c.counts[1], .{ 1, repeats.most }, 0.1);
+                    const s = p.rows.split(2);
+                    _ = p.u.number(s[0], "Radio", &c.radius, 0.02, .{ 0, 10_000 }, false);
+                    _ = p.u.number(s[1], "Alto", &c.gap[1], 0.02, null, false);
+                },
+                2 => {
+                    const r = p.rows.split(2);
+                    _ = p.u.whole(r[0], "Copias", &c.counts[0], .{ 1, repeats.most }, 0.3);
+                    _ = p.u.number(r[1], "Vueltas", &c.laps, 0.02, null, false);
+                    const s = p.rows.split(2);
+                    _ = p.u.number(s[0], "Radio", &c.radius, 0.02, .{ 0, 10_000 }, false);
+                    _ = p.u.number(s[1], "Alto", &c.gap[1], 0.02, null, false);
+                },
+                else => {
+                    p.title(if (p.other(c.onto)) |name| print(&room, "{s} «{s}»", .{ if (c.way == 3) "Sobre" else "Por", name }) else "Ese objeto ya no está");
+                    const r = p.rows.split(2);
+                    _ = p.u.whole(r[0], "Copias", &c.counts[0], .{ 1, repeats.most }, 1);
+                    _ = p.u.number(r[1], "Levantar", &c.gap[1], 0.005, null, false);
+                    if (c.way == 4) _ = p.u.number(p.rows.next(), "Avanzan (m/s)", &c.laps, 0.01, null, false);
+                },
+            }
+            _ = p.u.whole(p.rows.next(), "Otro azar", &c.seed, .{ 0, 9999 }, 0.05);
+        }
+        if (p.section(.steps)) {
+            p.title("Giro hasta la última (grados)");
+            for (p.rows.split(3), axes, &c.turn, 0..) |r, name, *v, i| {
+                _ = p.angle(r, name, v, 1, null);
+                p.mark(r, i);
+            }
+            _ = p.slide("Tamaño de la última", &c.grow, 0, 3);
+        }
+        if (p.section(.chance)) {
+            p.title("Moverse");
+            _ = p.three(axes, &c.shake, 0.01, null);
+            const r = p.rows.split(2);
+            _ = p.angle(r[0], "Girar", &c.spin, 1, .{ 0, 180 });
+            _ = p.u.number(r[1], "Encoger", &c.vary, 0, part, false);
+        }
+        if (p.section(.wave)) {
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Subir", &c.wave, 0.01, null, false);
+            _ = p.u.number(r[1], "Crecer", &c.swell, 0, .{ 0, 2 }, false);
+            const s = p.rows.split(2);
+            _ = p.u.number(s[0], "Largo", &c.long, 0.02, .{ 0.001, 100_000 }, false);
+            _ = p.u.number(s[1], "Rapidez", &c.pace, 0.01, null, false);
+        }
+        if (p.section(.entry)) {
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Desde", &c.from, 0.5, null, false);
+            _ = p.u.number(r[1], "Hasta", &c.to, 0.5, null, false);
+            p.title(if (c.from == c.to) "Están desde el principio" else "Van saliendo entre esos fotogramas");
+        }
+        if (p.section(.field)) {
+            if (p.other(c.field)) |name| {
+                p.title(print(&room, "Las cambia «{s}» al acercarse", .{name}));
+                _ = p.u.number(p.rows.next(), "Alcance", &c.reach, 0.02, .{ 0.001, 100_000 }, false);
+                const r = p.rows.split(2);
+                _ = p.u.number(r[0], "Apartar", &c.push, 0.01, null, false);
+                _ = p.u.number(r[1], "Tamaño", &c.size, 0, .{ 0, 3 }, false);
+                _ = p.angle(p.rows.next(), "Girar cerca", &c.twist, 1, null);
+                if (p.button("Quitar el campo", false)) c.field = none;
+            } else p.ask("Usar otro objeto", .clone_field, 0);
+        }
+        if (p.section(.tint)) {
+            if (p.choice(4, .{ "Propio", "Paso", "Azar", "Campo" }, c.tint)) |i| c.tint = i;
+            if (c.tint != 0) {
+                _ = p.three(.{ "R", "V", "A" }, &c.start, 0, part);
+                _ = p.three(.{ "R2", "V2", "A2" }, &c.end, 0, part);
+            }
+        }
+        c.* = c.clean();
+        e.crowd = !std.meta.eql(c.*, old.*);
+        p.title(print(&room, "{d} copias · {d} triángulos", .{ c.total(), @as(u64, c.total()) * p.known.shown }));
+        p.ask("Convertir en objetos", .free_clones, 0);
+        p.ask("No repetir", .stop_clones, 0);
+    }
 
     fn place(p: *Panel, o: *const Object) bool {
         const e = p.edit;
@@ -482,7 +782,21 @@ const Panel = struct {
         var changed = false;
         if (p.section(.surface)) changed = p.surface(m, colors);
         if (p.section(.pattern)) changed = p.pattern(o, m, act, colors) or changed;
-        if (!p.section(.maps)) return changed;
+        if (p.section(.maps)) changed = p.pictures(o, m, act) or changed;
+        if (p.section(.living)) p.alive(o.tints, "Clave del material", .key_material, .stop_material);
+        return changed;
+    }
+
+    /// Claves de algo que no es el sitio de un objeto.
+    fn alive(p: *Panel, keys: Track, name: []const u8, set: bars.Order, stop: bars.Order) void {
+        var room: [64]u8 = undefined;
+        if (keys.count() > 0) p.title(print(&room, "{d} claves; cambiarlo aquí pone otra", .{keys.count()}));
+        p.ask(name, set, 0);
+        if (keys.count() > 0) p.ask("Quitar todas", stop, 0);
+    }
+
+    fn pictures(p: *Panel, o: *const Object, m: *document.Material, act: *bars.Act) bool {
+        var changed = false;
         for ([_][]const u8{ "Relieve", "Rugosidad", "Metal" }, o.maps, p.known.maps, 0..) |name, map, file, i| {
             const cells = p.rows.split(3);
             p.u.label(cells[0], name, interface.text_color);
@@ -605,12 +919,128 @@ const Panel = struct {
         }
     }
 
+    // ---- pelo
+
+    fn strands(p: *Panel, o: *const Object) void {
+        const e = p.edit;
+        const old = if (o.hair.len > 0) &o.hair.slice()[0] else {
+            p.title("Este objeto no tiene pelo");
+            return p.ask("Poner pelo", .grow_hair, 0);
+        };
+        e.hair = old.*;
+        const h = &e.hair;
+        const part = [2]f32{ 0, 1 };
+        if (p.section(.hair)) {
+            const r = p.rows.split(2);
+            _ = p.u.whole(r[0], "Pelos", &h.count, .{ 1, 200_000 }, 50);
+            _ = p.u.whole(r[1], "Tramos", &h.steps, .{ 1, 24 }, 0);
+            const s = p.rows.split(2);
+            _ = p.u.number(s[0], "Largo", &h.length, 0.002, null, false);
+            // En metros es un número demasiado pequeño para leerlo.
+            var thin = h.width * 1000;
+            if (p.u.number(s[1], "Grosor (mm)", &thin, 0.02, null, false)) h.width = thin / 1000;
+        }
+        if (p.section(.combed)) {
+            _ = p.slide("Desorden", &h.mess, 0, 1);
+            _ = p.slide("Peso", &h.fall, 0, 1);
+            _ = p.slide("Mechones", &h.clump, 0, 1);
+            _ = p.slide("Vaivén", &h.sway, 0, 1);
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Rizo", &h.curl, 0, .{ 0, 2 }, false);
+            _ = p.u.number(r[1], "Vueltas", &h.turns, 0, .{ 0, 20 }, false);
+        }
+        const hand = p.rows.split(2);
+        if (p.u.button(hand[0], "Peinar", p.g.mode == .comb)) e.act.ask(.mode, 4);
+        if (p.u.button(hand[1], "Quitar lo peinado", false)) e.act.ask(.uncomb, 0);
+        if (p.section(.dyed)) {
+            p.title("Raíz");
+            _ = p.three(.{ "R", "V", "A" }, &h.root, 0, part);
+            p.title("Punta");
+            _ = p.three(.{ "R2", "V2", "A2" }, &h.tip, 0, part);
+            _ = p.slide("Variar", &h.vary, 0, 1);
+            _ = p.slide("Aspereza", &h.rough, 0, 1);
+        }
+        e.comb = !std.meta.eql(h.*, old.*);
+        if (p.section(.scalp)) {
+            var room: [64]u8 = undefined;
+            p.title(if (o.scalp.len == 0) "En todo el objeto" else print(&room, "Entre {d} vértices", .{o.scalp.len}));
+            if (p.choice(2, .{ "En todo", "Selección" }, none)) |i| {
+                e.act.ask(if (i == 0) .hair_all else .hair_chosen, 0);
+            }
+        }
+        p.ask("Quitar el pelo", .shave, 0);
+    }
+
+    // ---- partículas
+
+    fn particles(p: *Panel, o: *const Object) void {
+        const e = p.edit;
+        const old = if (o.swarm.len > 0) &o.swarm.slice()[0] else {
+            p.title("Este objeto no echa partículas");
+            return p.ask("Echar partículas", .grow_swarm, 0);
+        };
+        e.swarm = old.*;
+        const s = &e.swarm;
+        const part = [2]f32{ 0, 1 };
+        inline for (.{ 0, 3 }) |first| {
+            const r = swarms.recipes;
+            if (p.choice(3, .{ r[first][0], r[first + 1][0], r[first + 2][0] }, none)) |i| {
+                s.* = r[first + i][1];
+                // Las mismas por segundo, dure lo que dure la animación.
+                const end: f32 = @floatFromInt(@max(p.g.document.scene.timeline.end, 1));
+                const wanted = @as(f32, @floatFromInt(s.count)) * (end - s.from) / (s.to - s.from);
+                s.count = @intFromFloat(@min(wanted, swarms.most));
+                s.to = end;
+            }
+        }
+        if (p.section(.born)) {
+            const r = p.rows.split(2);
+            _ = p.u.whole(r[0], "Cuántas", &s.count, .{ 1, swarms.most }, 20);
+            _ = p.u.number(r[1], "Vida (s)", &s.life, 0.02, .{ 0.01, 60 }, false);
+            const when = p.rows.split(2);
+            _ = p.u.number(when[0], "Desde", &s.from, 1, null, false);
+            _ = p.u.number(when[1], "Hasta", &s.to, 1, null, false);
+            _ = p.slide("Rapidez", &s.speed, 0, 20);
+            _ = p.slide("Abrirse", &s.spread, 0, 1);
+            _ = p.slide("Variar", &s.vary, 0, 1);
+        }
+        if (p.section(.moving)) {
+            _ = p.slide("Peso", &s.weight, -1, 2);
+            _ = p.slide("Aire", &s.drag, 0, 5);
+            _ = p.slide("Remolino", &s.swirl, 0, 10);
+            _ = p.slide("Rebote", &s.bounce, 0, 1);
+            if (p.button("Chocan con el suelo", s.floor != 0)) s.floor ^= 1;
+            p.title("Y con los objetos fijos de Física");
+        }
+        if (p.section(.looks)) {
+            if (p.choice(4, .{ "Bola", "Copo", "Chispa", "Objeto" }, s.shape)) |i| {
+                if (i == 3) e.act.ask(.swarm_piece, 0) else s.shape = i;
+            }
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Tamaño", &s.size, 0.002, null, false);
+            _ = p.u.number(r[1], "Mengua", &s.shrink, 0, part, false);
+            // Otro objeto se ve con su propio material.
+            if (s.shape != 3) {
+                _ = p.slide("Brillo", &s.glow, 0, 20);
+                _ = p.slide("Aspereza", &s.rough, 0, 1);
+                p.title("Al nacer");
+                _ = p.three(.{ "R", "V", "A" }, &s.start, 0, part);
+                p.title("Al morir");
+                _ = p.three(.{ "R2", "V2", "A2" }, &s.end, 0, part);
+            }
+            if (p.button("Esconder el objeto", s.alone != 0)) s.alone ^= 1;
+        }
+        e.flow = !std.meta.eql(s.*, old.*);
+        p.ask("Quitar las partículas", .stop_swarm, 0);
+    }
+
     // ---- física
 
     const nothing = 0;
     const cloth = 1;
     const solid = 2;
     const wall = 3;
+    const held = 4;
 
     /// Valores normales para lo que es: peso, rozamiento, rebote, estirarse, doblarse,
     /// aire, separación y presión.
@@ -619,25 +1049,46 @@ const Panel = struct {
     }
 
     fn physics(p: *Panel) bool {
+        const changed = p.behavior();
+        if (p.section(.shatter)) {
+            const s = &p.state.breaking;
+            inline for (.{ .{ "Trozos", "Golpe" }, .{ "Astillas", "Ladrillos" } }, 0..) |names, row| {
+                if (p.choice(2, names, @intFromEnum(s.kind) -% @as(u32, @intCast(row * 2)))) |i| s.kind = @enumFromInt(row * 2 + i);
+            }
+            if (s.kind == .hit) p.title("El golpe llega desde la cámara");
+            const r = p.rows.split(2);
+            _ = p.u.whole(r[0], "Pedazos", &s.count, .{ 2, shatter.most }, 0.2);
+            _ = p.u.whole(r[1], "Otro azar", &s.seed, .{ 0, 9999 }, 0.05);
+            _ = p.flip("Aguantan hasta que algo les da", &p.state.held);
+            p.ask("Romper", .shatter, 0);
+        }
+        return changed;
+    }
+
+    fn behavior(p: *Panel) bool {
         const b = &p.edit.physics;
         const act = &p.edit.act;
         var changed = false;
         const main = p.section(.kind);
-        if (main) if (p.choice(4, .{ "Nada", "Tela", "Rígido", "Fijo" }, b.kind)) |kind| if (kind != b.kind) {
-            b.* = body(kind);
-            changed = true;
+        if (main) inline for (.{ .{ "Nada", "Tela", "Fijo" }, .{ "Rígido", "Aguanta" } }, .{ [3]u32{ nothing, cloth, wall }, [2]u32{ solid, held } }) |names, kinds| {
+            const now: u32 = @intCast(std.mem.indexOfScalar(u32, &kinds, b.kind) orelse 9);
+            if (p.choice(names.len, names, now)) |i| if (kinds[i] != b.kind) {
+                b.* = body(kinds[i]);
+                changed = true;
+            };
         };
         if (main) p.title(switch (b.kind) {
             nothing => "No participa en la simulación",
             cloth => "Cuelga, se dobla y choca",
             solid => "Cae y choca sin deformarse",
+            held => "Quieto hasta que algo le da",
             else => "Los demás chocan con él",
         });
         if (b.kind == nothing) return changed;
         const weight, const friction, const bounce, const stretch, const bend, const air, const apart, const pressure = .{ &b.values[0], &b.values[1], &b.values[2], &b.values[3], &b.values[4], &b.values[5], &b.values[6], &b.values[7] };
         if (p.section(.body)) {
             if (b.kind == cloth) changed = p.u.number(p.rows.next(), "Peso (kg/m²)", weight, 0.01, .{ 0.01, 50 }, false) or changed;
-            if (b.kind == solid) changed = p.u.number(p.rows.next(), "Peso (kg)", weight, 0.02, .{ 0.001, 100_000 }, false) or changed;
+            if (b.kind == solid or b.kind == held) changed = p.u.number(p.rows.next(), "Peso (kg)", weight, 0.02, .{ 0.001, 100_000 }, false) or changed;
             changed = p.slide("Rozamiento", friction, 0, 1) or changed;
             if (b.kind == cloth) {
                 changed = p.slide("Elasticidad", stretch, 0, 1) or changed;
@@ -667,7 +1118,7 @@ const Panel = struct {
             .busy => print(&room, "Calculando: {d} de {d}", .{ p.known.ready, p.g.document.scene.timeline.end + 1 }),
             .failed => p.known.wrong.slice(),
         });
-        p.ask(if (b.kind == solid) "Convertir en claves" else "Dejar la malla como se ve", .keep_physics, 0);
+        p.ask(if (b.kind != cloth) "Convertir en claves" else "Dejar la malla como se ve", .keep_physics, 0);
         return false;
     }
 
@@ -694,8 +1145,52 @@ const Panel = struct {
             changed = p.slide("Viento (m/s)", &w.wind, 0, 40) or changed;
             if (w.wind > 0) changed = p.angle(p.rows.next(), "Hacia dónde sopla", &w.wind_azimuth, 0, .{ -180, 180 }) or changed;
         }
+        if (p.section(.lens)) {
+            const l = &w.lens;
+            changed = p.u.number(p.rows.next(), "Desenfoque", &l.aperture, 0.001, .{ 0, 100 }, false) or changed;
+            if (l.aperture > 0) {
+                var room: [64]u8 = undefined;
+                p.title(if (l.focus > 0) print(&room, "Nítido a {d:.2} m", .{l.focus}) else "Nítido lo que está en el centro");
+                if (l.focus > 0) changed = p.u.number(p.rows.next(), "Distancia", &l.focus, 0.02, .{ 0.001, 1e6 }, false) or changed;
+                const r = p.rows.split(2);
+                if (p.u.button(r[0], "Al centro", l.focus == 0) and l.focus != 0) {
+                    l.focus = 0;
+                    changed = true;
+                }
+                if (p.u.button(r[1], "A lo elegido", false)) p.edit.act.ask(.focus_on, 0);
+            }
+        }
+        if (p.section(.finish)) {
+            const l = &w.lens;
+            inline for (.{ .{ "Natural", "Cine", "Sueño" }, .{ "Fría", "Dramática", "Gris" } }, 0..) |names, row| {
+                if (p.choice(3, names, none)) |i| {
+                    const now = l.*;
+                    l.* = looks[row * 3 + i];
+                    l.aperture = now.aperture;
+                    l.focus = now.focus;
+                    changed = true;
+                }
+            }
+            changed = p.slide("Exposición", &l.exposure, -5, 5) or changed;
+            changed = p.slide("Contraste", &l.contrast, -1, 1) or changed;
+            changed = p.slide("Color", &l.saturation, -1, 1) or changed;
+            changed = p.slide("Calidez", &l.warmth, -1, 1) or changed;
+            changed = p.slide("Resplandor", &l.bloom, 0, 1) or changed;
+            changed = p.slide("Viñeta", &l.vignette, 0, 1) or changed;
+        }
+        if (p.section(.weather)) p.alive(p.g.document.scene.timeline.weather, "Clave de luz y cámara", .key_world, .stop_world);
         return changed;
     }
+
+    /// En el orden de los botones.
+    const looks = [6]Lens{
+        .{},
+        .{ .contrast = 0.45, .saturation = 0.1, .warmth = 0.18, .bloom = 0.3, .vignette = 0.35 },
+        .{ .exposure = 0.35, .contrast = -0.2, .saturation = -0.1, .warmth = 0.12, .bloom = 0.9, .vignette = 0.1 },
+        .{ .contrast = 0.25, .saturation = -0.15, .warmth = -0.5, .bloom = 0.15, .vignette = 0.2 },
+        .{ .exposure = -0.4, .contrast = 0.9, .saturation = -0.25, .bloom = 0.25, .vignette = 0.75 },
+        .{ .contrast = 0.4, .saturation = -1, .vignette = 0.3 },
+    };
 
     // ---- escultura y huesos
 
@@ -714,6 +1209,15 @@ const Panel = struct {
             _ = p.slide("Detalle", &brush.detail, 3, 60);
             _ = p.flip("Unir lo pequeño", &brush.simplify);
         }
+    }
+
+    fn combing(p: *Panel, brush: *bars.Brush) void {
+        p.title(menus.combs[@min(brush.comb, menus.combs.len - 1)].name);
+        p.size(brush);
+        _ = p.slide("Fuerza", &brush.strength, 0, 1);
+        _ = p.flip("Simetría en X", &brush.mirror);
+        p.ask("Quitar lo peinado", .uncomb, 0);
+        p.ask("Terminar", .mode, 0);
     }
 
     fn skeleton(p: *Panel, o: *const Object, brush: *bars.Brush, joints: *bars.Joints) void {
@@ -850,6 +1354,10 @@ const Panel = struct {
                 p.scope(1 << 42);
                 return p.sculpt(brush);
             },
+            .comb => {
+                p.scope(1 << 44);
+                return p.combing(brush);
+            },
             .skeleton => {
                 p.scope(1 << 43 | @as(u64, id));
                 return p.skeleton(o, brush, joints);
@@ -857,9 +1365,16 @@ const Panel = struct {
         };
         p.scope((@as(u64, id) + 1) * 8 + @intFromEnum(which));
         switch (which) {
-            .object => e.object = p.place(o),
+            .object => {
+                p.written(o);
+                p.curved(o);
+                e.object = p.place(o);
+            },
+            .clones => p.clones(o),
             .material => e.object = p.material(o),
             .modifiers => p.modifiers(o),
+            .hair => p.strands(o),
+            .particles => p.particles(o),
             .physics => e.object = p.physics(),
             .world => unreachable,
         }
@@ -867,6 +1382,50 @@ const Panel = struct {
 };
 
 const degrees_per_radian = 57.2957795130823208767981548141051703;
+
+/// Lleva a `to` lo que ha cambiado de `old` a `new`, y solo eso.
+fn spread(comptime T: type, old: T, new: T, to: *T) void {
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| inline for (s.fields) |f| spread(f.type, @field(old, f.name), @field(new, f.name), &@field(to, f.name)),
+        .array => |a| for (old, new, to) |x, y, *t| spread(a.child, x, y, t),
+        else => if (old != new) {
+            to.* = new;
+        },
+    }
+}
+
+export fn edilpir_spread_material(old: *const document.Material, new: *const document.Material, to: *document.Material) void {
+    spread(document.Material, old.*, new.*, to);
+}
+
+/// Un cuerpo que pasa a ser otra cosa trae los valores de lo que es ahora.
+export fn edilpir_spread_physics(old: *const document.Physics, new: *const document.Physics, to: *document.Physics) void {
+    if (old.kind != new.kind) to.* = new.* else spread(document.Physics, old.*, new.*, to);
+}
+
+export fn edilpir_spread_modifiers(old: *const document.Modifiers, new: *const document.Modifiers, to: *document.Modifiers) void {
+    spread(document.Modifiers, old.*, new.*, to);
+}
+
+export fn edilpir_spread_hair(old: *const Hair, new: *const Hair, to: *Hair) void {
+    spread(Hair, old.*, new.*, to);
+}
+
+export fn edilpir_spread_swarm(old: *const Swarm, new: *const Swarm, to: *Swarm) void {
+    spread(Swarm, old.*, new.*, to);
+}
+
+export fn edilpir_spread_clones(old: *const Clones, new: *const Clones, to: *Clones) void {
+    spread(Clones, old.*, new.*, to);
+}
+
+export fn edilpir_spread_letters(old: *const Letters, new: *const Letters, to: *Letters) void {
+    spread(Letters, old.*, new.*, to);
+}
+
+export fn edilpir_spread_curve(old: *const Curve, new: *const Curve, to: *Curve) void {
+    spread(Curve, old.*, new.*, to);
+}
 
 fn darker(color: u32) u32 {
     return (color >> 1 & 0x7F7F7F) + (color >> 3 & 0x1F1F1F);

@@ -95,12 +95,12 @@ pub(super) fn map_object(object: &mut Object, how: Option<Unwrap>) -> Result<(),
 }
 
 impl Editor {
-    /// Cambia las UV de la malla que se edita; un arrastre es un solo paso de
-    /// historial.
-    pub(super) fn edit_uvs(&mut self, change: impl FnOnce(&mut EditMesh)) {
+    /// Cambia las UV de las caras elegidas de la malla que se edita, o de todas si no hay
+    /// ninguna; un arrastre es un solo paso de historial.
+    pub(super) fn edit_uvs(&mut self, change: impl FnOnce(&mut EditMesh, &[usize])) {
         let Some(edit) = &mut self.edit else { return };
         let mut mesh = edit.mesh.clone();
-        change(&mut mesh);
+        change(&mut mesh, edit.faces_or_all());
         if mesh.uvs == edit.mesh.uvs {
             return;
         }
@@ -120,21 +120,21 @@ impl Editor {
     /// Crea las primeras de la malla que se edita.
     pub(super) fn create_uvs(&mut self, id: ObjectId) {
         let repeats = self.document.scene.get(id).map_or(1.0, |o| o.material.pattern_scale);
-        self.edit_uvs(|mesh| create(mesh, repeats));
+        self.edit_uvs(|mesh, _| create(mesh, repeats));
         if let Some(object) = self.document.scene.get_mut(id) {
             object.material.pattern_scale = 1.0;
         }
     }
 
-    /// Pega la imagen a unas caras tal como se ven ahora.
-    pub(super) fn project_uvs(&mut self, faces: &[usize]) {
+    /// Pega la imagen a las caras tal como se ven ahora.
+    pub(super) fn project_uvs(&mut self) {
         let Some((to_world, _)) = self.edited_transform() else { return };
         let camera = self.orbit.camera();
         let (w, h) = (self.area.w as f32, self.area.h as f32);
         let image = self.edit.as_ref().and_then(|e| self.document.scene.get(e.id));
         let image = image.filter(|o| o.material.pattern == Pattern::Image).and_then(|o| o.texture.as_ref());
         let aspect = image.map_or(1.0, |t| t.size().0 as f32 / t.size().1 as f32);
-        self.edit_uvs(|mesh| {
+        self.edit_uvs(|mesh, faces| {
             mesh.project(faces, |p| {
                 let at = project(&camera, to_world.point(p), w, h);
                 at.map_or([f32::NAN; 2], |(x, y)| [x / h / aspect, -y / h])

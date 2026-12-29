@@ -2,7 +2,7 @@
 //! (`crates/kernels/native/track.zig`).
 
 use crate::store::{self, Keys};
-use crate::{Object, ObjectId, Scene, Shared, Transform};
+use crate::{Lens, Material, Object, ObjectId, Scene, Shared, Transform, World};
 use edilpir_math::vec3;
 use std::fmt;
 
@@ -36,6 +36,9 @@ pub enum Side {
 
 /// Posición, rotación y escala.
 pub type Motion = Track<9>;
+
+/// Lo que se anima de un material o del mundo.
+pub type Tints = Track<13>;
 
 impl<const N: usize> PartialEq for Track<N> {
     fn eq(&self, o: &Self) -> bool {
@@ -193,15 +196,49 @@ pub struct Timeline {
     pub fps: u32,
     /// Punto al que mira, distancia, giro e inclinación.
     pub camera: Track<6>,
+    /// Sol, cielo, objetivo y acabado.
+    pub weather: Tints,
 }
 
 impl Default for Timeline {
     fn default() -> Self {
-        Timeline { end: 100, fps: 24, camera: Track::default() }
+        Timeline { end: 100, fps: 24, camera: Track::default(), weather: Tints::default() }
+    }
+}
+
+impl Material {
+    /// Lo que se puede animar. El núcleo usa el mismo orden al colocar la escena.
+    pub fn to_values(&self) -> [f32; 13] {
+        let ([r, g, b], [x, y, z]) = (self.color, self.second);
+        [r, g, b, self.metallic, self.roughness, self.emission, self.glass, self.ior, x, y, z, self.pattern_scale, self.relief]
+    }
+}
+
+impl World {
+    /// Como `Material::to_values`.
+    pub fn to_values(&self) -> [f32; 13] {
+        let mut values = [0.0; 13];
+        values[..5].copy_from_slice(&[self.sun_azimuth, self.sun_elevation, self.sun_strength, self.sky_strength, self.haze]);
+        let l: &Lens = &self.lens;
+        values[5..].copy_from_slice(&l.to_array());
+        values
     }
 }
 
 impl Object {
+    /// Pone una clave con el material actual.
+    pub fn key_material(&mut self, frame: u32) {
+        self.tints.set(frame, self.material.to_values());
+    }
+
+    /// Cambia el material. Si está animado, en una clave.
+    pub fn paint(&mut self, material: Material, frame: u32) {
+        self.material = material;
+        if !self.tints.is_empty() {
+            self.key_material(frame);
+        }
+    }
+
     /// Cambia la posición, el giro y la escala. Si está animado, en una clave.
     pub fn place(&mut self, transform: Transform, frame: u32) {
         self.transform = transform;
@@ -212,8 +249,21 @@ impl Object {
 }
 
 impl Scene {
+    /// Pone una clave con el sol, el cielo, el objetivo y el acabado actuales.
+    pub fn key_world(&mut self, frame: u32) {
+        self.timeline.weather.set(frame, self.world.to_values());
+    }
+
+    /// Cambia el mundo. Si está animado, en una clave.
+    pub fn set_world(&mut self, world: World, frame: u32) {
+        self.world = world;
+        if !self.timeline.weather.is_empty() {
+            self.key_world(frame);
+        }
+    }
+
     pub fn is_animated(&self) -> bool {
-        !self.timeline.camera.is_empty() || self.objects.iter().any(|o| o.is_animated())
+        !self.timeline.camera.is_empty() || !self.timeline.weather.is_empty() || self.objects.iter().any(|o| o.is_animated())
     }
 
     /// Coloca los objetos con claves donde les toca en un instante.
@@ -249,6 +299,41 @@ mod tests {
         assert!(!t.shift(10, 20) && t.shift(10, 30) && !t.has(10));
         assert_eq!(t.ease_at(40), Some((30, Ease::Hold)));
         assert!(t.remove(30) && !t.remove(30) && t.at(99.0) == Some([2.0]));
+    }
+
+    #[test]
+    fn materials_and_the_world_are_animated_saved_and_shifted() {
+        let mut scene = Scene::default();
+        let o = scene.add("Bola", std::sync::Arc::new(edilpir_geometry::cube(1.0)), false);
+        let id = o.id;
+        o.key_material(0);
+        let hot = Material { color: [1.0, 0.2, 0.0], emission: 10.0, relief: -1.0, ..o.material };
+        o.paint(hot, 20);
+        scene.key_world(0);
+        let mut night = scene.world;
+        (night.sun_elevation, night.lens.vignette) = (0.0, 0.8);
+        scene.set_world(night, 20);
+        let look = |s: &Scene, f: f32| {
+            let mut s = s.clone();
+            s.pose(f);
+            (s.get(id).unwrap().material, s.world)
+        };
+        assert_eq!(look(&scene, 20.0), (hot, night));
+        let (cool, day) = look(&scene, 0.0);
+        assert_eq!((cool.emission, cool.relief, day.lens.vignette), (0.0, Material::default().relief, 0.0));
+        let (warm, dusk) = look(&scene, 10.0);
+        assert!((warm.emission - 5.0).abs() < 1e-4 && (dusk.lens.vignette - 0.4).abs() < 1e-5);
+        assert!(scene.is_animated() && scene.objects[0].has_key(20));
+        let path = std::env::temp_dir().join(format!("edilpir-tintes-{}.edil", std::process::id()));
+        crate::save(&scene, &path).unwrap();
+        let back = crate::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let back = back.unwrap();
+        assert_eq!((&back.timeline, &back.objects[0].tints), (&scene.timeline, &scene.objects[0].tints));
+        assert_eq!(look(&back, 7.0), look(&scene, 7.0));
+        let o = scene.get_mut(id).unwrap();
+        o.shift_key(20, 30);
+        assert!(!o.has_key(20) && o.remove_key(30) && o.remove_key(0) && !o.is_animated());
     }
 
     #[test]

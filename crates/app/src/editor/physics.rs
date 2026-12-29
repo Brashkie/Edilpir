@@ -86,7 +86,7 @@ impl Editor {
     /// Antes de mover algo simulado se vuelve al principio, que es lo que se mueve.
     pub(super) fn rewind_physics(&mut self) {
         let ids = self.document.selected();
-        let moves = |o: &Object| matches!(o.physics.kind, PhysicsKind::Cloth | PhysicsKind::Solid);
+        let moves = |o: &Object| o.physics.kind == PhysicsKind::Cloth || o.physics.kind.is_rigid();
         if self.now() > 0 && self.document.scene.objects.iter().any(|o| ids.contains(&o.id) && moves(o)) {
             self.go_to(0);
         }
@@ -101,7 +101,7 @@ impl Editor {
             self.message = "Antes hay que calcularla: pulsa Espacio y para donde quieras".into();
             return false;
         };
-        if object.physics.kind == PhysicsKind::Solid {
+        if object.physics.kind.is_rigid() {
             let changed = bake.keys(object, frame);
             if changed {
                 self.message = "Su movimiento ya está en claves, y los demás siguen chocando con él".into();

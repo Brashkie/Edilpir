@@ -6,10 +6,12 @@
 use crate::orbit::native;
 use crate::project;
 use edilpir_geometry::{Edge, EditMesh, Mesh, edge};
-use edilpir_kernels::select::{self, Chosen, Model, Pointer};
+use edilpir_kernels::raster::Wires;
+use edilpir_kernels::select::{self, Chosen, Highlight, Model, Pointer};
 use edilpir_math::{Affine, Vec3};
 use edilpir_raster::{Camera, Mark};
 use edilpir_scene::ObjectId;
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 pub use edilpir_kernels::select::Mode;
@@ -63,6 +65,19 @@ pub struct EditState {
     /// Malla del documento a la que corresponde `mesh`.
     source: Arc<Mesh>,
     edges: Vec<Edge>,
+    derived: Derived,
+}
+
+/// Lo que se saca de la selección y se consulta en cada fotograma. Vale mientras no
+/// cambien ella ni las caras; mover los vértices no lo cambia.
+#[derive(Default)]
+struct Derived {
+    vertices: OnceCell<Vec<u32>>,
+    faces: OnceCell<Vec<usize>>,
+    all_faces: OnceCell<Vec<usize>>,
+    /// Por triángulo, si es de una cara elegida.
+    lit: OnceCell<Vec<bool>>,
+    highlight: OnceCell<Highlight>,
 }
 
 /// Vista desde la que se señala, en píxeles.
@@ -90,6 +105,7 @@ impl EditState {
             mesh,
             selection: Selection::default(),
             source: source.clone(),
+            derived: Derived::default(),
         })
     }
 
@@ -103,14 +119,20 @@ impl EditState {
         }
     }
 
-    pub fn restore(&mut self, selection: Selection) {
+    /// Todo lo que cambia la selección o las caras acaba aquí.
+    fn choose(&mut self, selection: Selection) {
         self.selection = selection;
+        self.derived = Derived::default();
+    }
+
+    pub fn restore(&mut self, selection: Selection) {
+        self.choose(selection);
         self.keep_valid_selection();
     }
 
     fn keep_valid_selection(&mut self) {
         // El núcleo se salta lo que no está en la malla.
-        self.selection = self.items(self.chosen_as(self.mode));
+        self.choose(self.items(self.chosen_as(self.mode)));
     }
 
     /// Adopta una malla nueva y devuelve la que debe guardar el documento.
@@ -128,6 +150,19 @@ impl EditState {
     /// Cambia solo posiciones, sin rehacer la lista de aristas.
     pub fn place(&mut self, moved: impl Iterator<Item = (u32, Vec3)>) -> Result<Arc<Mesh>, String> {
         moved.for_each(|(v, p)| self.mesh.positions[v as usize] = p);
+        self.moved()
+    }
+
+    /// Lo mismo, si `shift` puede mover los vértices. Si no, todo sigue como estaba.
+    pub fn shift(&mut self, shift: impl FnOnce(&mut [[f32; 3]]) -> bool) -> Option<Result<Arc<Mesh>, String>> {
+        if !shift(Vec3::arrays_mut(&mut self.mesh.positions)) {
+            self.mesh.positions.copy_from_slice(self.source.positions());
+            return None;
+        }
+        Some(self.moved())
+    }
+
+    fn moved(&mut self) -> Result<Arc<Mesh>, String> {
         self.source = Arc::new(self.mesh.moved(&self.source)?);
         Ok(self.source.clone())
     }
@@ -162,8 +197,8 @@ impl EditState {
         }
     }
 
-    pub fn vertices(&self) -> Vec<u32> {
-        self.chosen_as(Mode::Vertex)
+    pub fn vertices(&self) -> &[u32] {
+        self.derived.vertices.get_or_init(|| self.chosen_as(Mode::Vertex))
     }
 
     pub fn edges(&self) -> Vec<Edge> {
@@ -171,19 +206,27 @@ impl EditState {
     }
 
     /// Caras seleccionadas: en los otros modos, las que tienen todo su contorno.
-    pub fn faces(&self) -> Vec<usize> {
-        self.chosen_as(Mode::Face).into_iter().map(|f| f as usize).collect()
+    pub fn faces(&self) -> &[usize] {
+        self.derived.faces.get_or_init(|| self.chosen_as(Mode::Face).into_iter().map(|f| f as usize).collect())
+    }
+
+    /// Las seleccionadas o, si no hay ninguna, todas.
+    pub fn faces_or_all(&self) -> &[usize] {
+        match self.faces() {
+            [] => self.derived.all_faces.get_or_init(|| (0..self.mesh.faces.len()).collect()),
+            some => some,
+        }
     }
 
     /// De más a menos detalle solo quedan los elementos completos.
     pub fn set_mode(&mut self, mode: Mode) {
         let numbers = self.chosen_as(mode);
         self.mode = mode;
-        self.selection = self.items(numbers);
+        self.choose(self.items(numbers));
     }
 
     pub fn select_faces(&mut self, faces: &[usize]) {
-        self.selection = Selection::of_faces(self.mode, &self.mesh, faces);
+        self.choose(Selection::of_faces(self.mode, &self.mesh, faces));
     }
 
     /// En modo cara pasa a modo arista, que sí puede mostrarlas.
@@ -191,12 +234,12 @@ impl EditState {
         if self.mode == Mode::Face {
             self.mode = Mode::Edge;
         }
-        self.selection = Selection::of_edges(self.mode, edges);
+        self.choose(Selection::of_edges(self.mode, edges));
     }
 
     pub fn select_vertex(&mut self, vertex: Option<u32>) {
         let vertex = vertex.filter(|_| self.mode == Mode::Vertex);
-        self.selection = Selection(vertex.into_iter().collect());
+        self.choose(Selection(vertex.into_iter().collect()));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,7 +254,7 @@ impl EditState {
             Mode::Edge => self.edges.len(),
             Mode::Face => self.mesh.faces.len(),
         };
-        self.selection = self.items((0..count as u32).collect());
+        self.choose(self.items((0..count as u32).collect()));
     }
 
     /// Selecciona lo que hay bajo el ratón. Con `add` se suma a la selección, o
@@ -225,7 +268,7 @@ impl EditState {
                 Err(at) => numbers.insert(at, found),
             }
         }
-        self.selection = self.items(numbers);
+        self.choose(self.items(numbers));
     }
 
     /// Marcas para saber qué elementos del modo actual se ven.
@@ -248,7 +291,7 @@ impl EditState {
         self.model(to_world).probes(self.mode, &mut probes);
         let mut numbers = if add { self.chosen_as(self.mode) } else { Vec::new() };
         numbers.extend(select::inside(self.mode, &probes, seen, &native(camera), size.into(), area));
-        self.selection = self.items(Selection::of(numbers).0);
+        self.choose(self.items(Selection::of(numbers).0));
     }
 
     /// Posición del vértice visible más cercano al ratón, o la del propio ratón.
@@ -269,12 +312,13 @@ impl EditState {
     // -------------------------------------------------------------- dibujo
 
     /// Por triángulo, si pertenece a una cara seleccionada.
-    pub fn highlighted(&self) -> Vec<bool> {
-        self.model(&Affine::IDENTITY).lit(&self.chosen())
+    pub fn highlighted(&self) -> &[bool] {
+        self.derived.lit.get_or_init(|| self.model(&Affine::IDENTITY).lit(&self.chosen()))
     }
 
     /// Lo que se dibuja encima de la malla.
-    pub fn marks(&self, to_world: &Affine, list: &mut Vec<Mark>) {
-        Mark::fill(list, |list| self.model(to_world).marks(&self.chosen(), list))
+    pub fn wires(&self, to_world: &Affine) -> Wires<'_> {
+        let model = self.model(to_world);
+        model.wires(self.derived.highlight.get_or_init(|| model.highlight(&self.chosen())))
     }
 }

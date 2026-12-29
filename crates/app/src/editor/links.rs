@@ -6,7 +6,7 @@ use crate::orbit::native;
 use edilpir_geometry::{Mesh, Solid};
 use edilpir_kernels::view::Camera;
 use edilpir_math::Affine;
-use edilpir_scene::{Linked, Object, ObjectId, Scene};
+use edilpir_scene::{Linked, Object, ObjectId, Scene, Sight};
 use edilpir_ui::{Rect, Ui};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -58,12 +58,20 @@ pub(super) struct State {
 impl Editor {
     /// El objeto que se está modelando, que se ve entero y sin cortar.
     pub(super) fn shaped(&self) -> Option<ObjectId> {
-        let shaping = self.is_shaping().then(|| self.document.selection()).flatten();
+        // Al peinar hay que ver el pelo.
+        let shaping = (self.is_shaping() && self.combing.is_none()).then(|| self.document.selection()).flatten();
         self.edit.as_ref().map(|e| e.id).or(shaping)
     }
 
     /// Aplica las piezas en una escena que solo es para verla.
     pub(super) fn resolve_links(&mut self, scene: &mut Scene) {
+        // El render en vivo necesita todos los pelos con su grosor.
+        let working = self.edit.is_some() || self.is_shaping();
+        let camera = self.main_orbit().camera();
+        let pixel = 2.0 * camera.tan_half_fov / self.area.h.max(1) as f32;
+        let sight = (!self.is_live || working).then_some(Sight { eye: camera.eye, pixel });
+        self.links.linked.look_from(sight);
+        self.links.linked.go_to(self.document.frame());
         self.links.linked.resolve(scene, self.shaped());
         let problem = self.links.linked.problem().map(str::to_owned);
         if problem != self.links.told {

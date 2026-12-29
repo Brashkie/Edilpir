@@ -39,6 +39,13 @@ struct Opened {
     message_size: usize,
 }
 
+#[repr(C)]
+struct Drawn {
+    widths: [u32; 224],
+    coverage: *const u8,
+    size: usize,
+}
+
 unsafe extern "C" {
     fn edilpir_files_release(arena: *mut c_void);
     fn edilpir_picture_open(data: *const u8, size: usize, out: *mut Opened) -> *mut c_void;
@@ -48,6 +55,34 @@ unsafe extern "C" {
         raw: *const u8,
         width: usize,
         height: usize,
+        out: *mut *const u8,
+        size: *mut usize,
+    ) -> *mut c_void;
+    fn edilpir_font_draw(data: *const u8, size: usize, height: usize, out: *mut Drawn) -> *mut c_void;
+    fn edilpir_letters_clean(letters: *mut Letters);
+    fn edilpir_letters_build(
+        data: *const u8,
+        size: usize,
+        letters: *const Letters,
+        text: *const u8,
+        len: usize,
+        out: *mut Built,
+    ) -> *mut c_void;
+    fn edilpir_gif_frame(
+        pixels: *const u32,
+        last: *mut u32,
+        width: usize,
+        height: usize,
+        first: bool,
+        delay: u16,
+        out: *mut *const u8,
+        size: *mut usize,
+    ) -> *mut c_void;
+    fn edilpir_jpeg_write(
+        pixels: *const u32,
+        width: usize,
+        height: usize,
+        quality: u32,
         out: *mut *const u8,
         size: *mut usize,
     ) -> *mut c_void;
@@ -65,7 +100,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// Como `std::slice::from_raw_parts` si `count` no es 0.
-unsafe fn list<'a, T>(items: *const T, count: usize) -> &'a [T] {
+pub(crate) unsafe fn list<'a, T>(items: *const T, count: usize) -> &'a [T] {
     // SAFETY: lo garantiza quien llama.
     if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(items, count) } }
 }
@@ -94,6 +129,107 @@ fn picture(call: impl FnOnce(*mut Opened) -> *mut c_void) -> Result<Picture, Str
         (w, h, unsafe { list(l.pixels, w * h) }.to_vec())
     };
     Ok(Picture { levels: out.levels[..out.count].iter().map(copy).collect(), mean: out.mean })
+}
+
+/// Dibuja los caracteres 32 a 255 de una fuente TrueType a una altura de línea: la anchura
+/// de cada uno y la opacidad de sus píxeles, seguidos. `None` si la fuente no sirve.
+pub fn draw_font(data: &[u8], height: usize) -> Option<(Vec<u32>, Vec<u8>)> {
+    let mut out = Drawn { widths: [0; 224], coverage: std::ptr::null(), size: 0 };
+    // SAFETY: solo se leen `data.len()` bytes.
+    let arena = unsafe { edilpir_font_draw(data.as_ptr(), data.len(), height, &mut out) };
+    if arena.is_null() {
+        return None;
+    }
+    let _arena = Arena::new(arena);
+    // SAFETY: dura lo que la respuesta.
+    Some((out.widths.to_vec(), unsafe { list(out.coverage, out.size) }.to_vec()))
+}
+
+/// Cómo son las letras de un texto con volumen. Los valores imposibles se cambian por el más
+/// cercano que se puede calcular.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Letters {
+    pub size: f32,
+    pub depth: f32,
+    /// Lo que se separan de más, en tamaños.
+    pub gap: f32,
+    /// Ancho del canto biselado.
+    pub bevel: f32,
+    /// Tramos de cada curva.
+    pub steps: u32,
+}
+
+impl Default for Letters {
+    fn default() -> Self {
+        Letters { size: 1.0, depth: 0.25, gap: 0.0, bevel: 0.01, steps: 6 }
+    }
+}
+
+impl Letters {
+    pub fn clean(mut self) -> Letters {
+        // SAFETY: solo cambia estos valores.
+        unsafe { edilpir_letters_clean(&mut self) };
+        self
+    }
+}
+
+#[repr(C)]
+struct Built {
+    positions: *const [f32; 3],
+    position_count: usize,
+    corners: *const u32,
+    corner_count: usize,
+    ends: *const u32,
+    end_count: usize,
+}
+
+/// La malla de un texto: puntos, vértices de las caras y dónde acaba cada una. `None` si la
+/// fuente no sirve.
+#[allow(clippy::type_complexity)]
+pub fn build_letters(font: &[u8], letters: &Letters, text: &str) -> Option<(Vec<[f32; 3]>, Vec<u32>, Vec<u32>)> {
+    let null: *const u32 = std::ptr::null();
+    let mut out =
+        Built { positions: null.cast(), position_count: 0, corners: null, corner_count: 0, ends: null, end_count: 0 };
+    // SAFETY: solo se lee lo que miden `font` y `text`.
+    let arena = unsafe { edilpir_letters_build(font.as_ptr(), font.len(), letters, text.as_ptr(), text.len(), &mut out) };
+    if arena.is_null() {
+        return None;
+    }
+    let _arena = Arena::new(arena);
+    // SAFETY: las listas duran lo que la respuesta.
+    unsafe {
+        Some((
+            list(out.positions, out.position_count).to_vec(),
+            list(out.corners, out.corner_count).to_vec(),
+            list(out.ends, out.end_count).to_vec(),
+        ))
+    }
+}
+
+/// Fotograma de un GIF animado que dura `delay` centésimas, con la cabecera si es el primero;
+/// al final del archivo va un `;`. `last` es de uso interno: hay que dar siempre la misma lista,
+/// del tamaño de la imagen.
+pub fn gif_frame(pixels: &[u32], last: &mut [u32], (w, h): (usize, usize), first: bool, delay: u16) -> Vec<u8> {
+    assert!(w > 0 && h > 0 && w.max(h) < 65536 && w * h == pixels.len() && last.len() == pixels.len());
+    let (mut out, mut size) = (std::ptr::null(), 0);
+    // SAFETY: tamaños comprobados; el resultado dura lo que la respuesta.
+    unsafe {
+        let _arena =
+            Arena::new(edilpir_gif_frame(pixels.as_ptr(), last.as_mut_ptr(), w, h, first, delay, &mut out, &mut size));
+        list(out, size).to_vec()
+    }
+}
+
+/// JPEG de una imagen `0x00RRGGBB`, con calidad de 1 a 100.
+pub fn write_jpeg(pixels: &[u32], (w, h): (usize, usize), quality: u32) -> Vec<u8> {
+    assert!(w > 0 && h > 0 && w.max(h) < 65536 && w * h == pixels.len());
+    let (mut out, mut size) = (std::ptr::null(), 0);
+    // SAFETY: como en `gif_frame`.
+    unsafe {
+        let _arena = Arena::new(edilpir_jpeg_write(pixels.as_ptr(), w, h, quality, &mut out, &mut size));
+        list(out, size).to_vec()
+    }
 }
 
 /// Lee un PNG o un JPEG, según su contenido.
@@ -271,6 +407,22 @@ pub struct Object<'a> {
     pub link: [u32; 2],
     /// Los del material.
     pub nodes: List<'a, crate::shader::Node>,
+    /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.
+    pub hair: List<'a, crate::hair::Hair>,
+    pub scalp: List<'a, [f32; 3]>,
+    /// Lo peinado a mano.
+    pub combed: List<'a, crate::hair::Guide>,
+    /// Cómo son las partículas que echa, si las echa.
+    pub swarm: List<'a, crate::swarm::Swarm>,
+    /// Cómo se repite, si se repite.
+    pub clones: List<'a, crate::clones::Clones>,
+    /// Cómo son las letras, si es un texto.
+    pub letters: List<'a, Letters>,
+    /// Qué sale de su línea y por dónde pasa, si es una curva.
+    pub curve: List<'a, crate::curve::Curve>,
+    pub knots: List<'a, crate::curve::Knot>,
+    /// Claves del material.
+    pub tints: Track<'a>,
 }
 
 /// Todo lo que se guarda, en listas planas. Al leer ya están comprobados los
@@ -283,6 +435,7 @@ pub struct Project<'a> {
     pub images: List<'a, Image<'a>>,
     pub objects: List<'a, Object<'a>>,
     pub camera: Track<'a>,
+    pub weather: Track<'a>,
     pub next_id: u32,
     pub end: u32,
     pub fps: u32,
@@ -293,6 +446,8 @@ pub struct Project<'a> {
     pub world: [f32; 4],
     /// Gravedad, fuerza del viento y hacia dónde sopla.
     pub forces: [f32; 3],
+    /// Objetivo y acabado, en el orden de `render::Lens`.
+    pub lens: [f32; 8],
 }
 
 /// Archivo completo de un proyecto.
@@ -313,6 +468,7 @@ pub fn read_project<R>(data: &[u8], use_it: impl FnOnce(&Project) -> R) -> Resul
         images: List::default(),
         objects: List::default(),
         camera: Track::default(),
+        weather: Track::default(),
         next_id: 0,
         end: 0,
         fps: 0,
@@ -320,6 +476,7 @@ pub fn read_project<R>(data: &[u8], use_it: impl FnOnce(&Project) -> R) -> Resul
         haze: 0.0,
         world: [0.0; 4],
         forces: [0.0; 3],
+        lens: [0.0; 8],
     };
     let (mut message, mut size) = (std::ptr::null(), 0);
     // SAFETY: lo leído dura lo que la respuesta y `data`, y `use_it` no puede

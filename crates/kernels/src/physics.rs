@@ -16,6 +16,15 @@ pub enum Kind {
     Solid,
     /// Los demás chocan con él y a él no lo mueve nadie.
     Wall,
+    /// Rígido, pero no se mueve hasta que algo le da o se queda sin apoyo.
+    Held,
+}
+
+impl Kind {
+    /// Si se mueve entero.
+    pub fn is_rigid(self) -> bool {
+        matches!(self, Kind::Solid | Kind::Held)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,7 +177,7 @@ impl World {
 
     /// Lo que se ha movido un cuerpo rígido desde el comienzo: tres ejes y un sitio.
     pub fn place(&self, index: usize) -> [Point; 4] {
-        assert_eq!(self.bodies[index].0, Kind::Solid);
+        assert!(self.bodies[index].0.is_rigid());
         let mut out = [[0.0; 3]; 4];
         // SAFETY: es un cuerpo rígido.
         unsafe { edilpir_world_place(self.raw, index, &mut out) };

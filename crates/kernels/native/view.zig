@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const m = @import("math.zig");
+const tasks = @import("tasks.zig");
 const V = m.V;
 const P = m.P;
 const splat = m.splat;
@@ -246,8 +247,10 @@ const Motion = extern struct {
 
 /// Giro alrededor de un eje unitario.
 fn turned(v: V, axis: V, by: f32) V {
-    const s = @sin(by);
-    const c = @cos(by);
+    return turnedBy(v, axis, @sin(by), @cos(by));
+}
+
+inline fn turnedBy(v: V, axis: V, s: f32, c: f32) V {
     return v * splat(c) + m.cross(axis, v) * splat(s) + axis * splat(dot(axis, v) * (1 - c));
 }
 
@@ -285,15 +288,64 @@ export fn edilpir_drag_object(o: *const Motion, pivot: *const P, from: *const [9
     return true;
 }
 
-/// Mueve algunos vértices de un objeto, cada uno a un sitio de `out`. Falso si alguno
-/// se va al infinito.
+/// Mueve algunos vértices de un objeto, sin repetir, desde `positions` hasta el mismo sitio
+/// de `out`. Falso si alguno se va al infinito.
 export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *const m.Affine, to_local: *const m.Affine, positions: [*]const P, chosen: [*]const u32, count: usize, out: [*]P) bool {
-    for (chosen[0..count], out) |v, *p| {
-        const new = m.point(to_local, o.point(pivot.*, m.point(to_world, positions[v])));
-        if (!m.finite(new)) return false;
-        p.* = new;
-    }
-    return true;
+    const Context = struct {
+        o: Motion,
+        pivot: V,
+        to_world: m.Affine,
+        to_local: m.Affine,
+        positions: [*]const P,
+        chosen: []const u32,
+        out: [*]P,
+        bad: std.atomic.Value(bool) = .init(false),
+
+        fn part(c: *@This(), _: usize, from: usize, to: usize) void {
+            // El giro calcula su seno una vez.
+            const own = c.*;
+            var good = true;
+            switch (own.o.kind) {
+                inline else => |kind| {
+                    var motion = own.o;
+                    motion.kind = kind;
+                    const s = @sin(motion.amount);
+                    const k = @cos(motion.amount);
+                    for (own.chosen[from..to]) |v| {
+                        const at = m.point(&own.to_world, own.positions[v]);
+                        const moved = if (kind == .rotate) own.pivot + turnedBy(at - own.pivot, motion.vector, s, k) else motion.point(own.pivot, at);
+                        const new = m.point(&own.to_local, moved);
+                        good = good and m.finite(new);
+                        own.out[v] = new;
+                    }
+                },
+            }
+            if (!good) c.bad.store(true, .monotonic);
+        }
+    };
+    var context: Context = .{ .o = o.*, .pivot = pivot.*, .to_world = to_world.*, .to_local = to_local.*, .positions = positions, .chosen = chosen[0..count], .out = out };
+    tasks.split(tasks.Pool.shared(), count, grain, &context, Context.part);
+    return !context.bad.raw;
+}
+
+/// Vértices de cada parte cuando hay muchos.
+const grain = 1 << 14;
+
+/// Centro en el mundo de algunos vértices, al menos uno.
+export fn edilpir_center(to_world: *const m.Affine, positions: [*]const P, chosen: [*]const u32, count: usize, out: *P) void {
+    const D = @Vector(3, f64);
+    const Context = struct { positions: [*]const P, chosen: []const u32, sums: [tasks.most_parts]D = @splat(@splat(0)) };
+    var c: Context = .{ .positions = positions, .chosen = chosen[0..count] };
+    tasks.split(tasks.Pool.shared(), count, grain, &c, struct {
+        fn part(x: *Context, i: usize, from: usize, to: usize) void {
+            var sum: D = @splat(0);
+            for (x.chosen[from..to]) |v| sum += @as(D, @floatCast(@as(V, x.positions[v])));
+            x.sums[i] = sum;
+        }
+    }.part);
+    var total: D = @splat(0);
+    for (c.sums) |s| total += s;
+    out.* = m.point(to_world, @floatCast(total / @as(D, @splat(@floatFromInt(count)))));
 }
 
 export fn edilpir_valid_scale(s: f32) f32 {

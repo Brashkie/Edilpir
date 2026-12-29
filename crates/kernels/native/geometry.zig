@@ -710,8 +710,9 @@ fn triangulate(a: Allocator, positions: []const P, face: []const u32, scratch: *
         const first = @min(s.area(p, q, r), s.area(p, r, t));
         const second = @min(s.area(q, r, t), s.area(q, t, p));
         // La diagonal que deja los dos triángulos más equilibrados; en un
-        // cuadrilátero cóncavo, la única válida.
-        out[0..2].* = if (first >= second) .{ .{ p, q, r }, .{ p, r, t } } else .{ .{ q, r, t }, .{ q, t, p } };
+        // cuadrilátero cóncavo, la única válida. Si empatan, siempre la misma: si no, el
+        // redondeo la cambiaría al mover la malla.
+        out[0..2].* = if (first >= second - 1e-3 * @abs(second)) .{ .{ p, q, r }, .{ p, r, t } } else .{ .{ q, r, t }, .{ q, t, p } };
         return;
     }
     // Recorte de orejas.
@@ -781,9 +782,18 @@ fn still(mesh: View, list: []const u32) bool {
             defer new.deinit(memory.a);
             for (from..to) |f| {
                 const face = c.mesh.face(f);
+                const old = c.old[c.mesh.start(f) - 2 * f ..];
+                // Casi todas, y no necesitan memoria.
+                if (face.len == 4) {
+                    var two: [2][3]u32 = undefined;
+                    triangulate(memory.a, c.mesh.positions, face, &scratch, &two) catch unreachable;
+                    // Con los mismos vértices, basta con ver por dónde se parte.
+                    if (@as(u192, @bitCast(two)) != @as(u192, @bitCast(old[0..2].*))) return c.changed.store(true, .monotonic);
+                    continue;
+                }
                 new.resize(memory.a, face.len - 2) catch return c.changed.store(true, .monotonic);
                 triangulate(memory.a, c.mesh.positions, face, &scratch, new.items) catch return c.changed.store(true, .monotonic);
-                for (new.items, c.old[c.mesh.start(f) - 2 * f ..][0..new.items.len]) |a, b| {
+                for (new.items, old[0..new.items.len]) |a, b| {
                     if (a[0] != b[0] or a[1] != b[1] or a[2] != b[2]) return c.changed.store(true, .monotonic);
                 }
             }

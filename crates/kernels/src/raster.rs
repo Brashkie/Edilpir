@@ -72,6 +72,50 @@ pub struct Mark {
     pub width: u8,
 }
 
+/// Las aristas de la malla que se edita y, si se eligen vértices, también ellos, ocultos
+/// por lo que tengan delante. Lo hace `select::Model::wires`.
+pub struct Wires<'a> {
+    pub(crate) positions: &'a [[f32; 3]],
+    /// Sus vértices existen.
+    pub(crate) edges: &'a [[u32; 2]],
+    pub(crate) to_world: [[f32; 3]; 4],
+    pub(crate) highlight: &'a Highlight,
+}
+
+/// Qué está elegido: por arista y, si se dibujan, por vértice.
+pub struct Highlight {
+    pub(crate) edges: Vec<bool>,
+    pub(crate) points: Option<Vec<bool>>,
+}
+
+#[repr(C)]
+struct RawWires {
+    positions: *const [f32; 3],
+    count: usize,
+    edges: *const [u32; 2],
+    edge_count: usize,
+    edges_on: *const bool,
+    points_on: *const bool,
+    to_world: [[f32; 3]; 4],
+}
+
+impl Wires<'_> {
+    fn raw(&self) -> RawWires {
+        let Highlight { edges, points } = self.highlight;
+        assert!(edges.len() == self.edges.len());
+        assert!(points.as_ref().is_none_or(|on| on.len() == self.positions.len()));
+        RawWires {
+            positions: self.positions.as_ptr(),
+            count: self.positions.len(),
+            edges: self.edges.as_ptr(),
+            edge_count: self.edges.len(),
+            edges_on: edges.as_ptr(),
+            points_on: points.as_ref().map_or(std::ptr::null(), |on| on.as_ptr()),
+            to_world: self.to_world,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct View {
     pub eye: [f32; 3],
@@ -94,6 +138,7 @@ struct Frame {
     marks: *const Mark,
     mark_count: usize,
     seen: *mut bool,
+    wires: *const RawWires,
     pixels: *mut u32,
     paint: unsafe extern "C" fn(*const Span, *const f32, u32, *mut u32),
     eye: [f32; 3],
@@ -117,6 +162,9 @@ struct Plan {
     triangles: usize,
     marks: usize,
     tiles: usize,
+    spots: usize,
+    /// Una por clase: aristas y vértices, sin elegir y elegidos.
+    wires: [usize; 4],
     outline: usize,
 }
 
@@ -132,6 +180,8 @@ pub struct Table {
     triangles: Step,
     marks: Step,
     tile: Step,
+    spots: Step,
+    wires: unsafe extern "C" fn(*mut c_void, usize, usize),
     find_outline: Step,
     draw_outline: Step,
     drawn: unsafe extern "C" fn(*const c_void) -> usize,
@@ -195,6 +245,7 @@ impl Raster {
         shapes: &[Shape],
         marks: &[Mark],
         seen: &mut [bool],
+        wires: Option<&Wires>,
         pixels: &mut [u32],
         threads: usize,
         run: impl Fn(usize, &(dyn Fn(usize) + Sync)),
@@ -203,12 +254,14 @@ impl Raster {
         assert_eq!(pixels.len(), view.width as usize * view.height as usize);
         assert_eq!(seen.len(), marks.len());
         assert!(view.width.max(view.height) <= 16384 && !pixels.is_empty());
+        let wires = wires.map(Wires::raw);
         let frame = Frame {
             shapes: shapes.as_ptr(),
             shape_count: shapes.len(),
             marks: marks.as_ptr(),
             mark_count: marks.len(),
             seen: seen.as_mut_ptr(),
+            wires: wires.as_ref().map_or(std::ptr::null(), |w| w),
             pixels: pixels.as_mut_ptr(),
             paint: crate::best().paint,
             eye: view.eye,
@@ -238,6 +291,12 @@ impl Raster {
         phase(plan.marks, self.table.marks);
         done(Phase::Triangles);
         phase(plan.tiles, self.table.tile);
+        phase(plan.spots, self.table.spots);
+        for (kind, &count) in plan.wires.iter().enumerate() {
+            // SAFETY: cada clase empieza cuando la anterior ha acabado; dentro de una, los
+            // hilos solo comparten píxeles con escrituras atómicas del mismo valor.
+            run(count, &|i| unsafe { (self.table.wires)(state.get(), kind, i) });
+        }
         phase(plan.outline, self.table.find_outline);
         phase(plan.outline, self.table.draw_outline);
         done(Phase::Tiles);

@@ -13,6 +13,7 @@ const nodes = @import("nodes.zig");
 const stage = @import("stage.zig");
 const air = @import("sky.zig");
 const World = @import("scene.zig").World;
+const lenses = @import("lens.zig");
 
 const V = m.V;
 const P = m.P;
@@ -40,6 +41,8 @@ pub const Table = extern struct {
     prepare: *const fn ([*]const Pixel, [*]f32, [*]f32, i32, i32, i32, i32, f32) callconv(.c) void,
     filter: *const fn ([*]const f32, [*]const f32, [*]f32, i32, i32, i32, i32, i32, i32, f32) callconv(.c) void,
     resolve: *const fn ([*]const Pixel, ?[*]const f32, [*]u32, i32, i32, i32, i32, f32) callconv(.c) void,
+    /// La luz de cada píxel, sin convertir.
+    develop: *const fn ([*]const Pixel, ?[*]const f32, [*][4]f32, i32, i32, i32, i32) callconv(.c) void,
 };
 
 /// Lo que hace falta de cada objeto, además de su `Instance`.
@@ -106,6 +109,8 @@ const Render = struct {
     /// El cielo con la intensidad de la escena.
     sky: air.Colors = undefined,
     has_sky: bool = false,
+    lens: lenses.Lens = .{},
+    finish: lenses.Finish = .{},
 
     fn of(shown: *Shown) *Render {
         return @fieldParentPtr("shown", shown);
@@ -124,6 +129,7 @@ const Render = struct {
         r.place(shapes);
         r.spread(shapes);
         r.illuminate(world);
+        r.lens = world.lens.clean();
         r.restart();
     }
 
@@ -369,6 +375,8 @@ const Render = struct {
             .has_glass = @intFromBool(has_glass),
             .lamp_count = r.shown.lamp_count,
             .guide_shift = r.guide_shift,
+            .aperture = r.lens.aperture,
+            .focus = r.lens.focus,
         };
         const Context = struct {
             scene: *const stage.Scene,
@@ -422,7 +430,9 @@ const Render = struct {
         near: f32 = 1,
         denoise: bool,
 
-        const Stage = enum { prepare, filter, resolve };
+        light: [*][4]f32 = undefined,
+
+        const Stage = enum { prepare, filter, resolve, develop };
 
         fn run(f: *const Filtering, comptime what: Stage) void {
             const bands = std.math.divCeil(usize, f.render.shown.height, band) catch unreachable;
@@ -439,6 +449,7 @@ const Render = struct {
                         .prepare => t.prepare(s.pixels, c.from, c.guide, w, c.gap, y0, y1, c.near),
                         .filter => t.filter(c.from, c.guide, c.to, w, h, c.gap, y0, y1, c.step, c.tolerance),
                         .resolve => t.resolve(s.pixels, if (c.denoise) c.from else null, c.out, w, c.gap, y0, y1, c.exposure),
+                        .develop => t.develop(s.pixels, if (c.denoise) c.from else null, c.light, w, c.gap, y0, y1),
                     }
                 }
             }.task);
@@ -488,7 +499,14 @@ const Render = struct {
                 f.tolerance *= 0.6;
             }
         }
-        f.run(.resolve);
+        if (r.lens.grades()) {
+            f.light = r.finish.room(count);
+            f.run(.develop);
+            r.finish.run(r.pool, r.lens, exposure, r.shown.width, r.shown.height, out);
+        } else {
+            f.exposure = exposure * std.math.exp2(r.lens.exposure);
+            f.run(.resolve);
+        }
     }
 
     fn free(r: *Render) void {
@@ -499,6 +517,7 @@ const Render = struct {
         r.guide.deinit(a);
         r.pixels.deinit(a);
         for (r.planes) |plane| a.free(plane);
+        r.finish.free();
         if (r.model) |model| a.destroy(model);
         a.destroy(r);
     }
@@ -526,6 +545,15 @@ export fn edilpir_render_close(shown: *Shown) void {
 /// hasta la siguiente escena. `shapes` solo se usa durante la llamada.
 export fn edilpir_render_scene(shown: *Shown, instances: [*]Instance, shapes: [*]const Shape, count: usize, world: *const World) void {
     Render.of(shown).load(instances[0..count], shapes[0..count], world);
+}
+
+/// Cambia el acabado sin descartar lo acumulado. La abertura y el enfoque son de la escena.
+export fn edilpir_render_finish(shown: *Shown, lens: *const lenses.Lens) void {
+    const r = Render.of(shown);
+    const old = r.lens;
+    r.lens = lens.clean();
+    r.lens.aperture = old.aperture;
+    r.lens.focus = old.focus;
 }
 
 export fn edilpir_render_view(shown: *Shown, camera: *const Camera, width: u32, height: u32) void {
@@ -632,7 +660,7 @@ fn wall(positions: *[202]P, triangles: *[200][3]u32) Shape {
 fn nothing() callconv(.c) void {}
 
 fn open() *Render {
-    const none: Table = .{ .trace = @ptrCast(&nothing), .prepare = @ptrCast(&nothing), .filter = @ptrCast(&nothing), .resolve = @ptrCast(&nothing) };
+    const none: Table = .{ .trace = @ptrCast(&nothing), .prepare = @ptrCast(&nothing), .filter = @ptrCast(&nothing), .resolve = @ptrCast(&nothing), .develop = @ptrCast(&nothing) };
     return .of(edilpir_render_open(Pool.open(2), &none));
 }
 

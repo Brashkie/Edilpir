@@ -1,5 +1,6 @@
 //! Entrada segura a los esqueletos del núcleo (`native/skeleton.zig`).
 
+use crate::tasks::Pool;
 use std::sync::Arc;
 
 type Point = [f32; 3];
@@ -245,9 +246,21 @@ impl Weights {
     pub fn deform(&self, positions: &[Point], bones: &[Affine]) -> Vec<Point> {
         assert!(positions.len() == self.count && bones.len() == self.bones);
         let mut out = vec![[0.0; 3]; positions.len()];
-        for ((page, from), to) in self.pages.iter().zip(positions.chunks(PAGE)).zip(out.chunks_mut(PAGE)) {
-            // SAFETY: los tres miden lo mismo, y los huesos existen por la invariante.
-            unsafe { edilpir_skin(from.as_ptr(), page.as_ptr(), page.len(), bones.as_ptr(), to.as_mut_ptr()) };
+        // Páginas que hace cada tarea.
+        const MANY: usize = 64;
+        let mut parts: Vec<_> = out.chunks_mut(PAGE * MANY).collect();
+        let work = |i: usize, part: &mut &mut [Point]| {
+            let pages = &self.pages[i * MANY..];
+            let from = &positions[i * MANY * PAGE..];
+            for ((page, from), to) in pages.iter().zip(from.chunks(PAGE)).zip(part.chunks_mut(PAGE)) {
+                // SAFETY: los tres miden lo mismo, y los huesos existen por la invariante.
+                unsafe { edilpir_skin(from.as_ptr(), page.as_ptr(), page.len(), bones.as_ptr(), to.as_mut_ptr()) };
+            }
+        };
+        if let [part] = &mut parts[..] {
+            work(0, part);
+        } else {
+            Pool::with_all_cores().for_each_mut(&mut parts, work);
         }
         out
     }

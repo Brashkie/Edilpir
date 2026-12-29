@@ -17,6 +17,7 @@ type Trace = unsafe extern "C" fn(*const Scene, u32, u32, u32, u32, u32, *mut Pi
 type Prepare = unsafe extern "C" fn(*const Pixel, *mut f32, *mut f32, i32, i32, i32, i32, f32);
 type Filter =
     unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, i32, i32, i32, i32, f32);
+type Develop = unsafe extern "C" fn(*const Pixel, *const f32, *mut [f32; 4], i32, i32, i32, i32);
 type Resolve = unsafe extern "C" fn(*const Pixel, *const f32, *mut u32, i32, i32, i32, i32, f32);
 
 /// Los núcleos del render para un nivel de CPU.
@@ -32,6 +33,38 @@ pub struct Table {
     pub(crate) filter: Filter,
     /// (píxeles, luz o nulo, salida, ancho, separación, y0, y1, exposición)
     pub(crate) resolve: Resolve,
+    /// (píxeles, luz o nulo, salida, ancho, separación, y0, y1)
+    pub(crate) develop: Develop,
+}
+
+/// El objetivo de la cámara y el acabado de la imagen: `Lens` de `native/lens.zig`. Con todo
+/// a cero no cambia nada.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Lens {
+    /// Radio de la abertura, en metros: a más, más se desenfoca lo que no está a `focus`.
+    pub aperture: f32,
+    /// Distancia a la que se enfoca, o 0 para enfocar lo que haya en el centro.
+    pub focus: f32,
+    /// En pasos: cada uno dobla la luz.
+    pub exposure: f32,
+    /// De -1 a 1.
+    pub contrast: f32,
+    pub saturation: f32,
+    pub warmth: f32,
+    /// De 0 a 1.
+    pub bloom: f32,
+    pub vignette: f32,
+}
+
+impl Lens {
+    pub fn to_array(self) -> [f32; 8] {
+        [self.aperture, self.focus, self.exposure, self.contrast, self.saturation, self.warmth, self.bloom, self.vignette]
+    }
+
+    pub fn from_array([aperture, focus, exposure, contrast, saturation, warmth, bloom, vignette]: [f32; 8]) -> Lens {
+        Lens { aperture, focus, exposure, contrast, saturation, warmth, bloom, vignette }
+    }
 }
 
 /// Lo que hace falta de cada objeto, además de su `Instance`.
@@ -67,6 +100,7 @@ pub struct World {
     pub haze: f32,
     /// Gravedad y viento, que aquí no cuentan.
     pub rest: [f32; 3],
+    pub lens: Lens,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +139,7 @@ unsafe extern "C" {
     fn edilpir_render_scene(
         render: *mut Shown, instances: *mut Instance, shapes: *const Shape, count: usize, world: *const World,
     );
+    fn edilpir_render_finish(render: *mut Shown, lens: *const Lens);
     fn edilpir_render_view(render: *mut Shown, camera: *const Camera, width: u32, height: u32);
     fn edilpir_render_advance(render: *mut Shown, budget: u64) -> bool;
     fn edilpir_render_resolve(render: *mut Shown, denoise: bool, exposure: f32, out: *mut u32);
@@ -138,7 +173,7 @@ impl Render {
     pub fn take_instances(&mut self) -> Vec<Instance> {
         let mut list = std::mem::take(&mut self.instances);
         // SAFETY: con cero elementos no se lee ninguna lista.
-        unsafe { self.set_scene(Vec::new(), &[], &World { sun_azimuth: 0.0, sun_elevation: 0.0, sun_strength: 0.0, sky_strength: 0.0, sky: 0, haze: 0.0, rest: [0.0; 3] }) };
+        unsafe { self.set_scene(Vec::new(), &[], &World { sun_azimuth: 0.0, sun_elevation: 0.0, sun_strength: 0.0, sky_strength: 0.0, sky: 0, haze: 0.0, rest: [0.0; 3], lens: Lens::default() }) };
         list.clear();
         list
     }
@@ -154,6 +189,12 @@ impl Render {
         let (list, count) = (self.instances.as_mut_ptr(), shapes.len());
         // SAFETY: mismas longitudes; lo demás lo promete quien llama.
         unsafe { edilpir_render_scene(self.raw.as_ptr(), list, shapes.as_ptr(), count, world) };
+    }
+
+    /// Cambia el acabado sin descartar lo acumulado; la abertura y el enfoque, no.
+    pub fn set_finish(&mut self, lens: &Lens) {
+        // SAFETY: solo copia los valores.
+        unsafe { edilpir_render_finish(self.raw.as_ptr(), lens) };
     }
 
     /// Cambia la vista y descarta lo acumulado.

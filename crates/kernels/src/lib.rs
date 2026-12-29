@@ -6,6 +6,11 @@
 pub mod bvh;
 pub mod files;
 pub mod geometry;
+pub mod hair;
+pub mod swarm;
+pub mod clones;
+pub mod curve;
+pub mod shatter;
 pub mod obj;
 pub mod physics;
 pub mod raster;
@@ -192,7 +197,7 @@ pub struct Kernels {
 }
 
 macro_rules! level {
-    ($constant:ident, $name:literal, $trace:ident, $paint:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident) => {
+    ($constant:ident, $name:literal, $trace:ident, $paint:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident, $develop:ident) => {
         unsafe extern "C" {
             fn $trace(s: *const render::Scene, x0: u32, y0: u32, x1: u32, y1: u32, n: u32, p: *mut Pixel);
             static $raster: raster::Table;
@@ -209,20 +214,21 @@ macro_rules! level {
                 p: *const Pixel, l: *const f32, o: *mut u32, w: i32, p4: i32, y0: i32, y1: i32,
                 e: f32,
             );
+            fn $develop(p: *const Pixel, l: *const f32, o: *mut [f32; 4], w: i32, p4: i32, y0: i32, y1: i32);
         }
         static $constant: Kernels = Kernels {
             name: $name,
             paint: $paint,
             // SAFETY: tabla constante, con la misma forma que en `raster.zig`.
             raster: unsafe { &$raster },
-            render: render::Table { trace: $trace, prepare: $prepare, filter: $filter, resolve: $resolve },
+            render: render::Table { trace: $trace, prepare: $prepare, filter: $filter, resolve: $resolve, develop: $develop },
         };
     };
 }
 
-level!(BASE, "base", edilpir_trace_base, edilpir_paint_base, edilpir_raster_base, edilpir_prepare_base, edilpir_filter_base, edilpir_resolve_base);
+level!(BASE, "base", edilpir_trace_base, edilpir_paint_base, edilpir_raster_base, edilpir_prepare_base, edilpir_filter_base, edilpir_resolve_base, edilpir_develop_base);
 #[cfg(target_arch = "x86_64")]
-level!(V3, "avx2", edilpir_trace_v3, edilpir_paint_v3, edilpir_raster_v3, edilpir_prepare_v3, edilpir_filter_v3, edilpir_resolve_v3);
+level!(V3, "avx2", edilpir_trace_v3, edilpir_paint_v3, edilpir_raster_v3, edilpir_prepare_v3, edilpir_filter_v3, edilpir_resolve_v3, edilpir_develop_v3);
 
 /// Niveles que admite esta CPU, del más básico al mejor.
 pub fn supported() -> Vec<&'static Kernels> {
@@ -260,7 +266,8 @@ mod tests {
         let start = |file: &'static str| {
             let child = std::process::Command::new(&zig)
                 .args(["test", file, "-lc"])
-                .args((file == "files.zig" && cfg!(target_arch = "x86_64")).then_some("crc.S"))
+                .args((matches!(file, "files.zig" | "curve.zig") && cfg!(target_arch = "x86_64")).then_some("crc.S"))
+                .args((matches!(file, "sparks.zig" | "drift.zig") && cfg!(target_arch = "x86_64")).then_some("drift.S"))
                 .arg("--cache-dir")
                 .arg(&cache)
                 .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
@@ -269,7 +276,7 @@ mod tests {
                 .spawn();
             (file, child.expect("Zig"))
         };
-        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
+        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
         }

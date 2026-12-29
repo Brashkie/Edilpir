@@ -180,6 +180,7 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use crate::{cube, cylinder, plane, torus};
+    use edilpir_math::vec3;
 
     pub fn volume(mesh: &Mesh) -> f32 {
         let p = mesh.positions();
@@ -419,6 +420,21 @@ pub(crate) mod tests {
         assert_eq!((sheet.positions.len(), sheet.faces.len()), (8, 5));
         directed(&sheet);
         assert!(mesh.extrude_edges(&[mesh.edges()[0]]).is_err());
+    }
+
+    /// Los cuadrados simétricos tienen las dos diagonales empatadas: el redondeo no debe
+    /// elegir otra al mover la malla, que obligaría a rehacer todos los triángulos.
+    #[test]
+    fn moving_a_mesh_keeps_its_triangles() {
+        let old = torus(1.0, 0.4, 200, 100);
+        let mut mesh = EditMesh::from(&old);
+        for step in 1..20 {
+            let (sin, cos) = (step as f32 * 0.37).sin_cos();
+            for (p, q) in mesh.positions.iter_mut().zip(old.positions()) {
+                *p = vec3(q.x * cos - q.y * sin + 0.73, q.x * sin + q.y * cos - 0.31, q.z + 0.17 * step as f32);
+            }
+            assert_eq!(mesh.moved(&old).unwrap().triangles(), old.triangles(), "paso {step}");
+        }
     }
 
     /// Cadenas largas de operaciones al azar sobre un cubo.

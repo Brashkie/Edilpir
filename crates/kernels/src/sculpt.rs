@@ -26,11 +26,13 @@ pub struct Brush {
     pub detail: f32,
     /// Además une los que sean mucho más pequeños.
     pub simplify: bool,
+    /// Con qué se peina, en el orden de `hair::Comb`.
+    pub comb: u32,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Brush { kind: 0, size: 60.0, strength: 0.5, mirror: true, dynamic: false, detail: 10.0, simplify: false }
+        Brush { kind: 0, size: 60.0, strength: 0.5, mirror: true, dynamic: false, detail: 10.0, simplify: false, comb: 0 }
     }
 }
 

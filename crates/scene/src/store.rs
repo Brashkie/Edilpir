@@ -188,6 +188,18 @@ pub(crate) struct Plain<T: Copy>(Raw<T>);
 
 pub(crate) type Points = Plain<Vec3>;
 pub(crate) type Nodes = Plain<edilpir_kernels::shader::Node>;
+/// Una descripción, o ninguna.
+pub(crate) type Strands = Plain<edilpir_kernels::hair::Hair>;
+pub(crate) type Guides = Plain<edilpir_kernels::hair::Guide>;
+/// Una descripción, o ninguna.
+pub(crate) type Swarms = Plain<edilpir_kernels::swarm::Swarm>;
+/// Una descripción, o ninguna.
+pub(crate) type Copies = Plain<edilpir_kernels::clones::Clones>;
+/// Una descripción, o ninguna.
+pub(crate) type Lines = Plain<edilpir_kernels::curve::Curve>;
+pub(crate) type Knots = Plain<edilpir_kernels::curve::Knot>;
+/// Una descripción, o ninguna.
+pub(crate) type Types = Plain<edilpir_kernels::files::Letters>;
 
 impl<T: Copy> Plain<T> {
     /// Los mismos bytes: el núcleo solo necesita saber cuántos son.
@@ -683,7 +695,12 @@ impl Scene {
     pub fn duplicate(&mut self, id: ObjectId) -> Option<ObjectId> {
         let source = self.objects.get(self.find(id))?.clone();
         // SAFETY: `source` sigue vivo durante la llamada.
-        Some(ObjectId(unsafe { edilpir_scene_adopt(self, source.0, true) }))
+        let id = ObjectId(unsafe { edilpir_scene_adopt(self, source.0, true) });
+        // El nombre de un texto es lo que dice.
+        if let Some(copy) = self.get_mut(id).filter(|o| o.letters().is_some()) {
+            copy.name = source.name.clone();
+        }
+        Some(id)
     }
 
     /// Añade un objeto de otra escena.

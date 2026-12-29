@@ -7,10 +7,14 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 - [The window](#the-window)
 - [Controls](#controls)
 - [Animation](#animation)
+- [Curves](#curves)
+- [Clones](#clones)
+- [3D text](#3d-text)
 - [Physics](#physics)
 - [Materials](#materials)
 - [UV coordinates](#uv-coordinates)
 - [Sky](#sky)
+- [Camera lens and finish](#camera-lens-and-finish)
 - [Exchanging files with other programs](#exchanging-files-with-other-programs)
 - [Modifiers](#modifiers)
 - [Command line](#command-line)
@@ -20,7 +24,7 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 
 ![The window, with an object selected and the arrows that move it](imagenes/editor.png)
 
-- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt or skeleton. On the right: undo, redo, four views, material nodes, animation, denoise and live render.
+- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt, skeleton or combing. On the right: undo, redo, four views, material nodes, animation, denoise and live render.
 - **Left**: the tools for the current mode. Hover over one to see what it does and its key.
 - **Viewport**: the arrows, rings or cubes of the selection. Drag them to move, rotate or scale along one axis, or drag the center (or the outer ring) to do it freely. Drag the axis ball in the corner to orbit the view; click one of its tips to look straight down that axis.
 - **Right**: the objects in the scene and the properties of the selected one, in collapsible sections. The eye hides an object, in the render too. Double-click to rename. Drag the edges of the panel and of the list to resize them.
@@ -29,6 +33,8 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 If you can't remember where something is, press F3 and type its name.
 
 You can drag files onto the window: `.edil` projects; `.glb`, `.gltf` or `.obj` models, which are added to the scene; and, with objects selected, `.png` or `.jpg` images.
+
+On Linux, Edilpir draws its own dialogs to open and save. Pick a file with the mouse or the arrow keys, or type its name or a full path; `~` is your home folder. Double-click or press Enter to accept, Ctrl + Up to go to the parent folder and Esc to cancel. **Reemplazar** (replace) appears when the file already exists.
 
 ## Controls
 
@@ -60,6 +66,7 @@ You can drag files onto the window: `.edil` projects; `.glb`, `.gltf` or `.obj` 
 | Tab | Enter or leave edit mode for the selected object |
 | E | Enter or leave sculpt mode |
 | H | Enter or leave skeleton mode |
+| P | Enter or leave combing mode |
 | I | Insert an animation key for the selection or, with nothing selected, for the camera |
 | Space | Play or stop the animation |
 | Left and right arrows | Previous or next frame |
@@ -107,7 +114,7 @@ Exported models have the result already applied.
 
 ### Several objects
 
-With several objects selected, transformations happen around their center. The right panel shows the last one selected.
+With several objects selected, transformations happen around their center. The right panel shows the last one selected, and what you change in it changes in all of them: only that value, so each object keeps everything else as it was. Position, rotation and scale only change in the last one.
 
 To change a value in the panel, drag on it (with Shift, more slowly) or click it and type. Tab moves to the next one.
 
@@ -197,9 +204,76 @@ With nothing selected, the keys belong to the camera. Drag the diamonds to chang
 
 The wheel zooms the timeline; with Shift, it scrolls it.
 
-**Exportar secuencia** (export sequence) saves one image per frame, at render quality, in a new folder. You can keep working in the meantime; Esc cancels it.
+**Exportar** (export) saves the animation at render quality. The button next to it chooses the format, and the next one the size:
+
+- **Imágenes** (images): one PNG per frame, in a new folder. Use it to edit the video in another program.
+- **Vídeo AVI**: a single file that most video players and editors open.
+- **GIF**: plays on any web page. It has fewer colors, and at more than 50 frames per second it skips some.
+
+**Muestras** (samples) sets the quality of each frame. You can keep working in the meantime; Esc cancels it. A video that is canceled leaves no file.
+
+### Materials, light and camera lens
+
+A material can change over time: its color, metal, roughness, emission and glass. In the **Material** page, open **Animar el material** (animate the material) and press **Clave del material** (material key). From then on, every change you make in that page adds a key at the current frame.
+
+The sun, the sky, the focus and the finish of the image work the same way from the **Mundo y cámara** (world and camera) page: open **Animar luz y cámara** and press **Clave de luz y cámara**. With nothing selected, the timeline shows these keys in the **Mundo** row, where you can drag them.
+
+**Quitar todas** (remove all) stops the animation and keeps what you see.
 
 Rotating with R takes the shortest way to the new orientation. For full turns, type the degrees in the panel, for example 720.
+
+## Curves
+
+![A tube, a vase, a star and a ribbon made with curves](imagenes/curvas.png)
+
+A curve is a line through a few points that Edilpir turns into a solid. Add one with Shift + A:
+
+| Object | What it makes |
+|---|---|
+| **Tubo** (tube) | A pipe, a cable or a handle that follows the points; each point can be thicker or thinner |
+| **Cinta** (ribbon) | A flat strip, with thickness and turns on itself if you want |
+| **Torno** (lathe) | A vase, a bottle or a column: the points draw the profile, which spins around the vertical axis |
+| **Perfil con grosor** (thick profile) | A flat outline with thickness and bevel, for logos, signs and plates |
+
+The points appear on the selected curve, in object mode:
+
+- Drag a point to move it. With Shift, it keeps its height.
+- Double-click the line to add a point there. With a point selected, E adds another and X removes it.
+- **Hace esquina** (is a corner) makes the selected point sharp. **Todo suave** and **Todo esquinas** do it for all of them.
+
+The kind, the thickness, the smoothness and the exact place of each point are on the **Objeto** page, and can be changed at any time. Editing or sculpting the mesh turns the curve into a normal object.
+
+**To move something along a curve**, select it, Shift + click the curve and press **Llevar lo elegido** (carry the selection) in the **Recorrerla** section. With **Llevar la cámara** (carry the camera), the camera travels along it. Both write normal keys, which you can adjust afterwards; if you change the curve, press it again.
+
+## Clones
+
+![The editor: a cube repeated in a wave, and a 3D text](imagenes/video-editor.gif)
+
+Select an object and choose **Objeto > Repetir** (Object > Repeat), or open the clones page in the right panel. Six recipes give you a starting point: **Muro** (wall), **Ola** (wave), **Hélice** (helix), **Nube** (cloud), **Torre** (tower) and **Corro** (circle). Press Space to see them move.
+
+The original stays editable: change its mesh, its material or its modifiers and every copy follows.
+
+| Section | Settings |
+|---|---|
+| Reparto (layout) | A grid, a ring, a spiral, or over the surface of another object; how many and how far apart. **Otro azar** gives a different random layout. |
+| Paso a paso (step) | How much the last copy is rotated and scaled; the others are in between. |
+| Al azar (random) | How far each copy moves, turns and shrinks on its own. |
+| Onda (wave) | Waves that travel out from the center and raise or resize the copies. |
+| Aparición (appearance) | The frames between which the copies pop up, one after another. |
+| Campo (field) | Another object that pushes, resizes or turns the copies near it. Animate that object and the effect follows it. |
+| Color de las copias (color) | The color of the original, or a blend from the first copy to the last, at random or by distance to the field. |
+
+To line the copies up along a curve, for a fence, a chain or a train, click the curve, then Shift + click the repeated object, and press **Por una curva** (along a curve). **Avanzan (m/s)** makes them travel along it.
+
+To place the copies over another object, or to use one as the field, click that object first, then Shift + click the repeated one, and press **Encima** (on top) or **Usar otro objeto** (use another object).
+
+**Convertir en objetos** (convert to objects) turns up to 2,000 copies into separate objects. **No repetir** (stop repeating) goes back to one.
+
+## 3D text
+
+Press **Texto** (text) in the tools, or Shift + A. Type the text and press Enter. The settings are on the first page of the panel: size, thickness, spacing, bevel and how smooth the curves are. To change the text, rename the object with F2.
+
+Letters are closed solids, so you can join them, subtract them from another object, or give them hair, clones or physics. Editing or sculpting the mesh turns the text into a normal object.
 
 ## Physics
 
@@ -207,6 +281,7 @@ The **Física** (physics) page of the panel sets what the selected object does i
 
 - **Tela** (cloth): hangs, folds, and collides with other objects and with itself. It needs plenty of vertices to fold well; a few thousand is a good amount.
 - **Rígido** (rigid): falls and collides without deforming.
+- **Aguanta** (holds): stays still until something hits it, then behaves as rigid.
 - **Fijo** (fixed): the others collide with it. It can be animated with keys, in which case it pushes them.
 
 Press Space to see it. It is computed in the background, always starting at frame 0, and playback waits when it has to. The document doesn't change: you only see where everything would be. If you change something that affects the simulation, it is computed again.
@@ -215,7 +290,22 @@ Pin a cloth with **Por arriba** (from the top) or, coming from edit mode, with t
 
 When you like the result, **Convertir en claves** (convert to keys) transfers the movement of a rigid object to the timeline, and **Dejar la malla como se ve** (keep the mesh as shown) turns the cloth, at that frame, into a normal mesh. Both can be undone.
 
-Gravity and wind are on the **Mundo** (world) page. **Exportar secuencia** includes the simulation.
+Gravity and wind are on the **Mundo y cámara** (world and camera) page. Exported animations include the simulation.
+
+### Breaking an object into pieces
+
+![A chrome ball flies through a brick wall](imagenes/video-muro.gif)
+
+At the end of the same page, **Romper en pedazos** (break into pieces) cuts the selected object into 2 to 500 closed solids that fit together:
+
+- **Trozos** (chunks): similar pieces.
+- **Golpe** (hit): small pieces near the point that faces the camera, and large ones farther away.
+- **Astillas** (splinters): long vertical pieces, like broken wood.
+- **Ladrillos** (bricks): a wall, laid in rows.
+
+With **Aguantan hasta que algo les da** (they hold until something hits them) checked, the object stands whole until it is struck. Without it, the pieces are loose from the first frame: a brick wall stays up on its own weight, while a ball of chunks falls apart as it lands.
+
+To knock down a wall: break it into bricks, set the ground to **Fijo**, add a ball, also **Fijo**, give it keys so that it crosses the wall, and press Space.
 
 ## Materials
 
@@ -280,6 +370,16 @@ Extruding, beveling, cutting and the other operations preserve UVs and create th
 
 On the **Mundo** (world) page, **Atmósfera** (atmosphere) computes the color of the sky and the sun from the sun's height: blue at midday and reddish at sunset. **Bruma** (haze) adds particles to the air. **Liso** (plain) is a gradient that doesn't depend on the sun. The sky is only visible in the render.
 
+## Camera lens and finish
+
+Two sections of the **Mundo y cámara** (world and camera) page change how the render looks. They don't affect the working view.
+
+**Enfoque de la cámara** (camera focus) blurs what is out of focus, as a real lens does. Raise **Desenfoque** (blur) until you like it. The camera focuses on whatever is in the center; **A lo elegido** (on the selection) fixes the distance to the selected object.
+
+**Acabado de la imagen** (image finish) has six starting points: **Natural**, **Cine** (cinema), **Sueño** (dream), **Fría** (cold), **Dramática** (dramatic) and **Gris** (gray). Below them you can adjust exposure, contrast, color, warmth, glow around bright areas (**Resplandor**) and darkened corners (**Viñeta**).
+
+Both can be animated: see [Materials, light and camera lens](#materials-light-and-camera-lens).
+
 ## Exchanging files with other programs
 
 **Exportar modelo** (export model) saves the scene as `.glb` (glTF 2) or `.obj` with its materials and images. **Abrir** (open), or dragging the file onto the window, imports both, as well as `.gltf`.
@@ -304,28 +404,94 @@ The **Modificadores** (modifiers) page changes the result without touching the m
 
 They are applied in that order. In edit mode you work on the original mesh, and the result updates immediately. **Aplicar a la malla** (apply to mesh) turns it into editable geometry.
 
+## Hair
+
+![Hair, curls and hedgehog spines in the live render](imagenes/pelo.png)
+
+Select an object and choose **Objeto > Poner pelo** (Object > Add hair), or open the hair page in the right panel. The first settings adapt to the size of the object.
+
+| Section | Settings |
+|---|---|
+| Pelo (hair) | Number of hairs, segments, length and thickness. More segments bend more smoothly. |
+| Peinado (style) | Messiness, weight, clumps, curl and number of turns. Tight curls need 12 or more segments. |
+| Color del pelo (hair color) | Root and tip colors, variation between hairs and roughness. |
+| Dónde crece (where it grows) | The whole object, or only some faces: press Tab, select the faces and press **Selección**. |
+
+Hair falls with gravity, so it changes when you turn the object. It follows poses, animation and cloth. It is hidden while you edit the mesh.
+
+**Vaivén** (sway) makes hair lag behind when its object moves with keys, swing when it stops, and bend with the wind of the world page. At zero it stays still. You can jump to any frame: there is nothing to compute first.
+
+The working view draws fewer, thicker hairs when they would be thinner than a pixel. The render always uses all of them.
+
+### Combing
+
+![Combing mode: a parting down the middle, with symmetry](imagenes/peinado.png)
+
+Press P, or **Peinar** (comb) on the hair page, and drag over the object. If it has no hair yet, it gets some.
+
+| Key | Tool | What it does |
+|---|---|---|
+| 1 | Peinar (comb) | Lays the hair in the direction you drag. |
+| 2 | Cortar (cut) | Shortens it, down to the skin if you insist. |
+| 3 | Alargar (lengthen) | Makes it longer, up to four times. |
+| 4 | Levantar (lift) | Stands it back up. |
+| 5 | Alisar (smooth) | Evens out direction and length. |
+
+Hold Shift to smooth with any tool, or Ctrl to do the opposite: cut instead of lengthen, lift instead of comb. Shift + wheel changes the size of the brush. **Simetría en X** (X symmetry) repeats each stroke on the other side. **Quitar lo peinado** (remove combing) goes back to how the hair grows by itself. P, Tab or Esc leaves the mode.
+
+What you comb survives changing the number of hairs, their settings, or the mesh.
+
+## Particles
+
+![A campfire, sparks, confetti and dice, all particles, in the live render](imagenes/particulas.png)
+
+Select an object and choose **Objeto > Echar partículas** (Object > Emit particles), or open the particles page in the right panel. Six recipes give you a starting point: **Fuego** (fire), **Humo** (smoke), **Chispas** (sparks), **Lluvia** (rain), **Nieve** (snow) and **Confeti** (confetti). For rain and snow, use a plane high above the scene and turn it over (R X 180) so that it faces down. Press Space to see them move.
+
+| Section | Settings |
+|---|---|
+| Nacimiento (birth) | How many are born in total, how long they live, the first and last frame, their speed, how much they spread and how much they differ. Start before frame 0 to have them already in the air at the beginning. |
+| Movimiento (motion) | Weight (negative rises), how much the air and the wind carry them, swirl, bounce and whether the floor stops them. The wind is on the Mundo (world) page. |
+| Cómo se ven (looks) | Balls, flakes, sparks stretched along their path, or copies of another object; size, how much they shrink, glow, roughness, and colors at birth and at death. **Esconder el objeto** (hide the object) shows only the particles. |
+
+To use another object as the particle, click it first, then Shift + click the emitter, and press **Objeto**. Each copy keeps the material of that object, which you can then hide with its eye.
+
+Particles that glow light up the scene in the render. A moving emitter leaves a trail behind it.
+
+![Snow resting on a cube and a ring, next to a ball of fur in the wind](imagenes/choques.png)
+
+To make particles hit an object, select it and choose **Fijo** (fixed) on the physics page. It can be animated: it pushes the particles it meets.
+
 ## Command line
 
 ```
 cargo run --release --bin edilpir-cli -- render output.png [file] [samples]
-cargo run --release --bin edilpir-cli -- animate name scene.edil [samples]
+cargo run --release --bin edilpir-cli -- animate output.avi scene.edil [samples]
 cargo run --release --bin edilpir-cli -- convert input.edil output.glb
 cargo run --release --bin edilpir-cli -- bench [file]
 cargo run --release --bin edilpir-cli -- bench-render [file]
 cargo run --release --bin edilpir-stress -- [objetos | malla | pesos | caos | archivos | solidos | cambiar | cielo] [seconds] [seed]
 ```
 
+`animate` writes a video if the name ends in `.avi` or `.gif`, and a folder of images if it doesn't.
+
 The stress tests cover objects, meshes, weights, random input, damaged files, chained solid operations, import and export, and sky accuracy, in that order. Each benchmark takes about 30 seconds. Close other programs to get reliable figures.
 
 ## Current limitations
 
-- Edit mode supports meshes of up to 1,000,000 faces. With a million selected, moving them takes about 0.1 seconds per frame.
+- Linux support is an early preview: it has only been tested against a simulated display.
+- Letters outside Western European languages appear as `?` in the interface.
+- Edit mode supports meshes of up to 1,000,000 faces. With a million selected, moving them runs at about 25 frames per second.
 - Sculpting is fluid with hundreds of thousands of triangles. With a million, it runs at about 60 frames per second, or 40 with dynamic detail.
-- The position, rotation and scale of objects, the camera and bones can be animated; materials cannot.
+- Objects, the camera, bones, materials, light and the camera lens can be animated. Wind, gravity, images and the values of material nodes cannot. The keys of materials and light can be moved on the timeline, but their curves can't be edited.
+- The blur and the finish of the image are only seen in the render, and an orthographic view has no blur.
+- A curve has a single line of up to 2,000 points. What travels along it follows the shape it had when you pressed the button.
+- Breaking needs a closed object and makes up to 500 pieces. They are separate objects without a common parent, and the cut uses the same material as the outside.
 - With automatic weights, small dents may appear at armpits and groins; painting weights fixes them. Very large rotations make the joint narrower.
 - A skeleton can have up to 255 bones and belongs to a single object. If several objects share one in a glTF file, each gets its own copy.
 - Bones only rotate. If a glTF file also moves or resizes them, the rotation is imported and a warning is shown.
-- Animation is exported as separate images, not as video.
+- Video has no sound, and an `.avi` can take up to 4 GB. Its frames are compressed one by one, so it takes more space than modern formats.
+- Clones: up to 20,000 per object. Physics ignores them until you convert them to objects. While you edit or sculpt the original, only it is shown.
+- 3D text uses one font, the first suitable one found in the system, and a single line. A project keeps its letters on a computer without that font, but changing the text there uses another one.
 - Physics uses every thread. On an i5-10400, a cloth with 10,000 vertices takes 12 to 14 ms per frame, and 200 colliding boxes take 12 to 19 ms.
 - Cloth collides at its vertices: a spike finer than the mesh can poke through between them. Very fast collisions between cloths can pass through.
 - Orthographic is a property of the view: it isn't saved in the file or animated with the camera.
@@ -335,12 +501,16 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - The simulation itself isn't saved in the file, only its settings; it is computed again when you open it. Models are exported as they are at the start, except for anything converted to keys or to a mesh.
 - Computed frames can take up to 1 GB. If they don't fit, the simulation stops and says so.
 - A rigid object or an unpinned cloth ignores its keys: it starts from where it is at frame 0.
-- If several objects are selected, the panel only changes the last one.
+- With several objects selected, the panel changes the same value in all of them, but buttons that add or remove something (hair, particles, clones, pins, UVs) only act on the last one.
 - Box selection doesn't select what is covered.
 - With active modifiers, faces selected in edit mode are only marked by their edges.
 - The result of the modifiers can't exceed 4 million triangles.
 - Cameras, lights, morph targets and compressed meshes are not read from glTF. Emission and ambient occlusion images are ignored. Files that require an unknown extension are rejected with a message.
 - A material can have up to 48 nodes, and their values can't be animated. The working view shows only their color; roughness, metal, glass and relief appear in the render. Other formats don't have these nodes: `.glb` and `.obj` get the average color and values.
+- Hair sways with the keys of its object and with the wind, but not with its bones or with a physics simulation until you convert it to keys. It doesn't collide. An object can have up to 200,000 hairs, or 4 million triangles of hair. A scene with 42,000 hairs renders about three times slower than one without.
+- With unapplied solids, hair limited to some faces may lose part of its area where the cut goes through.
+- Exported models get the hair as a separate mesh with a single color, in its current pose. Particles are not exported to other formats; they do appear in images and video.
+- Particles collide with the floor and with objects set to **Fijo** (fixed) on the physics page, not with each other. Details finer than about 1/50 of the size of the object are approximated, one with bones counts as in its rest pose, and one with unapplied solids, as it is seen now. An object can emit up to 100,000. They follow the keys of the object that emits them, but not a physics simulation until you convert it to keys, and from an object with bones they leave from its rest pose.
 - When an image is placed by axes on a curved surface, the seam between projections becomes jagged if it is converted to UV or exported.
 - Images must be non-interlaced PNG, or 8-bit grayscale or RGB JPEG (not CMYK), of up to 16 million pixels. Transparency and the orientation recorded by some cameras are ignored.
 - Glass doesn't focus light (no caustics): its shadow is straight and tinted.

@@ -1,0 +1,49 @@
+BUILDING EDILPIR
+================
+
+You need two compilers in your PATH:
+
+  - Rust, a recent stable version           https://rustup.rs
+  - Zig 0.14.1                              https://ziglang.org/download
+    (or set the ZIG variable to its full path)
+
+Nothing else: Edilpir uses no external libraries, and the build downloads none.
+
+  git clone https://github.com/Brashkie/Edilpir.git
+  cd Edilpir
+  cargo run --release --bin edilpir
+
+The program ends up in target/release. It is a single file that you can move anywhere.
+
+
+TESTS
+
+  cargo test --workspace
+  cargo clippy --workspace --all-targets
+
+Every push is also built and tested on Windows and Linux by .github/workflows/ci.yml, which
+opens the window on a virtual Linux display and keeps a screenshot of it.
+
+
+OPTIONAL TOOLS
+
+None of these is needed to build Edilpir.
+
+  tools/revisor.pas
+      Checks and summarizes .edil files without sharing any code with the editor. It needs
+      Free Pascal 3.2:
+
+        fpc -O3 tools/revisor.pas
+        tools/revisor scene.edil
+
+      If Free Pascal is installed in its usual folder, or EDILPIR_FPC holds the path of its
+      compiler, "edilpir-stress archivos" also compares the two readers.
+
+  tools/cielo.f90
+      A slow, double-precision version of the sky, written separately. "edilpir-stress cielo"
+      compiles it and measures how far the editor's sky is from it. It needs a 64-bit
+      gfortran, found through EDILPIR_FORTRAN or in the usual MSYS2 folder.
+
+  tools/metal.f90, tools/vidrio.f90, tools/ondas.f90
+      Compute the tables that keep rough metals and frosted glass from losing light, and the
+      polynomials that move the particles.

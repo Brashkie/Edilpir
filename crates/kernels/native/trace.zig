@@ -692,6 +692,8 @@ inline fn worldNormal(instance: *const Instance, n: V) V {
 
 /// Lado de la tabla del cielo; debe coincidir con `SKY_SIZE` en Rust.
 const sky_size = 64;
+/// Coseno de lo que se puede apartar una normal suave de la de su cara: unos 40 grados.
+const crease = 0.77;
 /// Tamaño del sol en radianes.
 const sun_radius = 0.02;
 
@@ -829,9 +831,13 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
         var n = ng;
         if (instance.smooth_normals != 0) {
             const index = instance.blas.indices[instance.blas.tris[hit.packet].id[hit.lane]];
-            const normals = instance.blas.normals;
-            const s = @as(V, normals[index[0]]) * splat(1.0 - hit.u - hit.v) +
-                @as(V, normals[index[1]]) * splat(hit.u) + @as(V, normals[index[2]]) * splat(hit.v);
+            // Donde la superficie hace esquina, como en un corte, no se suaviza.
+            const own = normalize(flat);
+            var s = splat(0);
+            for (index, [3]f32{ 1.0 - hit.u - hit.v, hit.u, hit.v }) |v, part| {
+                const corner: V = instance.blas.normals[v];
+                s += (if (dot(corner, own) > crease) corner else own) * splat(part);
+            }
             facing = s;
             var smooth = worldNormal(instance, s);
             if (dot(smooth, ng) < 0) smooth = -smooth;
@@ -949,11 +955,23 @@ fn lead(scene: *const Scene) f32 {
     return if (away > radius * 20) away else 0;
 }
 
+/// A qué distancia se enfoca. Sin nada en el centro, muy lejos.
+fn focused(scene: *const Scene, skipped: f32) f32 {
+    if (scene.focus > 0) return scene.focus;
+    const d: V = normalize(scene.forward);
+    const hit = closest(scene, @as(V, scene.eye) + d * splat(skipped), d) orelse return 1e5;
+    return @max(hit.t + skipped, 1e-3);
+}
+
 /// Suma una muestra a cada píxel del rectángulo [x0, x1) x [y0, y1).
 fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, pixels: [*]Pixel) callconv(.c) void {
     const w: f32 = @floatFromInt(scene.width);
     const h: f32 = @floatFromInt(scene.height);
     const skipped = lead(scene);
+    // El plano enfocado se mide hacia delante, no a lo largo de cada rayo.
+    const focus = if (scene.aperture > 0) focused(scene, skipped) else 0;
+    const side = normalize(scene.right) * splat(scene.aperture);
+    const rise = normalize(scene.up) * splat(scene.aperture);
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
@@ -961,10 +979,18 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
             var r = Random.init(x, y, sample);
             const sx = (@as(f32, @floatFromInt(x)) + r.next()) / w * 2.0 - 1.0;
             const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / h * 2.0;
-            const d = normalize(@as(V, scene.forward) + @as(V, scene.right) * splat(sx) + @as(V, scene.up) * splat(sy));
+            const aim = @as(V, scene.forward) + @as(V, scene.right) * splat(sx) + @as(V, scene.up) * splat(sy);
+            var eye: V = scene.eye;
+            var d = normalize(aim);
+            if (focus > 0) {
+                const at = disk(&r);
+                const shift = side * splat(at[0]) + rise * splat(at[1]);
+                eye += shift;
+                d = normalize(aim * splat(focus) - shift);
+            }
             const pixel = &pixels[@as(usize, y) * scene.width + x];
             if (sample == 0) pixel.* = .none;
-            const color = path(scene, @as(V, scene.eye) + d * splat(skipped), d, &r, pixel);
+            const color = path(scene, eye + d * splat(skipped), d, &r, pixel);
             // Un NaN aislado estropearía el píxel para siempre.
             if (luminance(color) < infinity) pixel.color = @as(V, pixel.color) + color;
             pixel.count += 1;
