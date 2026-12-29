@@ -107,6 +107,23 @@ impl EditMesh {
         self.take(&output);
     }
 
+    /// Como `to_mesh`, cuando respecto a `old` solo han cambiado de sitio los vértices.
+    pub fn moved(&self, old: &Mesh) -> Result<Mesh, String> {
+        let output = native::run(&Input { list: old.triangles.as_flattened(), ..self.input(Op::Still) })?;
+        if output.number() != Some(1) {
+            return self.to_mesh();
+        }
+        Ok(old.placed(self.positions.clone(), &output))
+    }
+
+    /// Los vértices que añade `inset`, en su orden, sin rehacer la malla.
+    pub fn inset_points(&self, region: &[usize], amount: f32) -> Vec<Vec3> {
+        let list = indices(region);
+        let counts = [1, 0, 0, 0, 0];
+        let input = Input { list: &list, counts, numbers: [amount, 0.0, 0.0, 0.0], ..self.input(Op::Inset) };
+        Vec3::list(self.ask(input).positions())
+    }
+
     /// Sustituye cada arista por una banda de anchura `width`, plana o redondeada
     /// con varios `segments`. Devuelve la primera cara nueva; las siguientes
     /// también lo son.
@@ -222,6 +239,34 @@ pub(crate) mod tests {
         mesh.extrude_faces(&[front, top]);
         assert_closed(&mesh);
         assert_eq!(euler(&mesh), 2);
+    }
+
+    #[test]
+    fn inset_points_are_the_ones_inset_adds() {
+        let base = EditMesh::from(&crate::torus(1.0, 0.4, 7, 5));
+        for amount in [0.01, 0.1, 9.0] {
+            let mut mesh = base.clone();
+            mesh.inset(&[3, 0, 8, 3], amount);
+            assert_eq!(mesh.positions[base.positions.len()..], base.inset_points(&[3, 0, 8, 3], amount));
+        }
+    }
+
+    #[test]
+    fn moving_vertices_shares_the_rest_only_if_it_is_still_valid() {
+        let mut mesh = EditMesh::from(&cube(2.0));
+        let old = mesh.to_mesh().unwrap();
+        mesh.positions.iter_mut().for_each(|p| *p = *p * 2.0);
+        let same = mesh.moved(&old).unwrap();
+        assert_eq!(same, mesh.to_mesh().unwrap());
+        assert!(std::ptr::eq(same.triangles(), old.triangles()));
+        // Al hundir una esquina, su cara se parte por la otra diagonal.
+        let corner = mesh.faces[0][old.triangles()[0].iter().position(|v| old.triangles()[1].contains(v)).unwrap()];
+        mesh.positions[corner as usize] = mesh.positions[corner as usize] * 0.1;
+        let bent = mesh.moved(&old).unwrap();
+        assert_eq!(bent, mesh.to_mesh().unwrap());
+        assert_ne!(bent.triangles(), old.triangles());
+        mesh.positions[0].x = f32::NAN;
+        assert!(mesh.moved(&old).is_err());
     }
 
     #[test]

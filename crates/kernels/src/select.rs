@@ -80,12 +80,28 @@ unsafe extern "C" {
     fn edilpir_select_marks(s: *const RawModel, c: *const RawChosen, out: *mut Mark) -> usize;
 }
 
-/// Lista de `room` elementos como mucho, que llena `fill` diciendo cuántos son.
-fn filled<T: Clone>(empty: T, room: usize, fill: impl FnOnce(*mut T) -> usize) -> Vec<T> {
-    let mut out = vec![empty; room];
-    let count = fill(out.as_mut_ptr());
-    out.truncate(count);
+/// Lista de `room` elementos como mucho.
+///
+/// # Safety
+/// `fill` escribe los primeros, sin pasar de `room`, y devuelve cuántos son.
+unsafe fn filled<T: Copy>(room: usize, fill: impl FnOnce(*mut T) -> usize) -> Vec<T> {
+    let mut out = Vec::new();
+    // SAFETY: lo garantiza quien llama.
+    unsafe { refill(&mut out, room, fill) };
     out
+}
+
+/// Como `filled`, en una lista que puede tener ya el sitio.
+///
+/// # Safety
+/// Como `filled`.
+unsafe fn refill<T: Copy>(out: &mut Vec<T>, room: usize, fill: impl FnOnce(*mut T) -> usize) {
+    out.clear();
+    out.reserve(room);
+    let count = fill(out.as_mut_ptr());
+    assert!(count <= room);
+    // SAFETY: lo garantiza quien llama.
+    unsafe { out.set_len(count) };
 }
 
 impl Chosen<'_> {
@@ -94,8 +110,6 @@ impl Chosen<'_> {
         RawChosen { mode: self.mode, items: self.items.as_ptr(), count: self.items.len() / each }
     }
 }
-
-const NOWHERE: Mark = Mark { from: [0.0; 3], to: [0.0; 3], color: 0, width: 0 };
 
 impl Model<'_> {
     fn raw(&self) -> RawModel {
@@ -129,7 +143,7 @@ impl Model<'_> {
     /// Números de los elementos de otro modo que corresponden a lo elegido, en orden.
     pub fn select_as(&self, chosen: &Chosen, want: Mode) -> Vec<u32> {
         // SAFETY: la malla está comprobada y hay sitio para todos sus elementos.
-        filled(0, self.count(want), |out| unsafe { edilpir_select_as(&self.raw(), &chosen.raw(), want, out) })
+        unsafe { filled(self.count(want), |out| edilpir_select_as(&self.raw(), &chosen.raw(), want, out)) }
     }
 
     /// Lo que se ve bajo el ratón.
@@ -140,29 +154,34 @@ impl Model<'_> {
     }
 
     /// Marcas para saber qué elementos se ven: una por cada uno, o dos si son caras.
-    pub fn probes(&self, mode: Mode) -> Vec<Mark> {
+    pub fn probes(&self, mode: Mode, list: &mut Vec<Mark>) {
         let room = self.count(mode) * if mode == Mode::Face { 2 } else { 1 };
-        filled(NOWHERE, room, |out| {
-            // SAFETY: como en `select_as`.
-            unsafe { edilpir_select_probes(&self.raw(), mode, out) };
-            room
-        })
+        // SAFETY: como en `select_as`; las escribe todas.
+        unsafe {
+            refill(list, room, |out| {
+                edilpir_select_probes(&self.raw(), mode, out);
+                room
+            })
+        }
     }
 
     /// Por triángulo, si es de una cara elegida.
     pub fn lit(&self, chosen: &Chosen) -> Vec<bool> {
-        filled(false, self.triangles.len(), |out| {
-            // SAFETY: como en `select_as`; hay tantos triángulos como suman las caras.
-            unsafe { edilpir_select_lit(&self.raw(), &chosen.raw(), out) };
-            self.triangles.len()
-        })
+        // SAFETY: como en `select_as`; hay tantos triángulos como suman las caras, y los
+        // escribe todos.
+        unsafe {
+            filled(self.triangles.len(), |out| {
+                edilpir_select_lit(&self.raw(), &chosen.raw(), out);
+                self.triangles.len()
+            })
+        }
     }
 
     /// Lo que se dibuja encima de la malla.
-    pub fn marks(&self, chosen: &Chosen) -> Vec<Mark> {
+    pub fn marks(&self, chosen: &Chosen, list: &mut Vec<Mark>) {
         let room = self.edges.len() + self.positions.len();
         // SAFETY: como en `select_as`.
-        filled(NOWHERE, room, |out| unsafe { edilpir_select_marks(&self.raw(), &chosen.raw(), out) })
+        unsafe { refill(list, room, |out| edilpir_select_marks(&self.raw(), &chosen.raw(), out)) }
     }
 }
 
@@ -170,8 +189,10 @@ impl Model<'_> {
 /// vista: izquierda, arriba, derecha y abajo.
 pub fn inside(mode: Mode, probes: &[Mark], seen: &[bool], camera: &Camera, size: [f32; 2], area: [f32; 4]) -> Vec<u32> {
     let count = probes.len().min(seen.len());
-    filled(0, count, |out| {
-        // SAFETY: hay `count` marcas y sitio para todas.
-        unsafe { edilpir_select_inside(mode, probes.as_ptr(), seen.as_ptr(), count, camera, &size, &area, out) }
-    })
+    // SAFETY: hay `count` marcas y sitio para todas.
+    unsafe {
+        filled(count, |out| {
+            edilpir_select_inside(mode, probes.as_ptr(), seen.as_ptr(), count, camera, &size, &area, out)
+        })
+    }
 }

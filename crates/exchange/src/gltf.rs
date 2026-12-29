@@ -2,8 +2,9 @@
 
 use crate::json::Json;
 use crate::skin::{Influence, Rig, Stage, rig};
-use crate::{Finish, Imported, Welder, plain_color, with_visible_uvs};
+use crate::{Finish, Imported, plain_color, with_visible_uvs};
 use edilpir_geometry::{Mesh, Uv};
+use edilpir_kernels::geometry::unique;
 use edilpir_math::{Affine, Vec3, nearest_turn, vec3};
 use edilpir_scene::{Bone, Ease, Maps, Material, Motion, Object, Pattern, Scene, Shared, Texture, Transform, Weight};
 use std::collections::HashMap;
@@ -485,8 +486,12 @@ impl File<'_> {
         let attributes = primitive.get("attributes");
         let points = attributes.get("POSITION").index().and_then(|i| self.accessor::<3>(i)).ok_or(CUT)?;
         let vector = |p: [f64; 3]| vec3(p[0] as f32, p[1] as f32, p[2] as f32);
-        let mut welder = Welder::default();
-        let welded: Vec<u32> = points.iter().map(|&p| welder.add(vector(p))).collect();
+        // glTF repite los vértices en cada esquina con otra normal, y así la malla no se
+        // podría modelar: se unen los que están en el mismo sitio.
+        let places: Vec<Vec3> = points.iter().map(|&p| vector(p)).collect();
+        let keys: Vec<_> = places.iter().map(|p| p.to_array().map(|c| (c + 0.0).to_bits())).collect();
+        let (welded, firsts) = unique(&keys);
+        let positions: Vec<Vec3> = firsts.iter().map(|&i| places[i as usize]).collect();
         let order: Vec<u32> = match primitive.get("indices").index() {
             Some(i) => self.accessor::<1>(i).ok_or(CUT)?.iter().map(|v| v[0] as u32).collect(),
             None => (0..points.len() as u32).collect(),
@@ -528,8 +533,8 @@ impl File<'_> {
 
         let set = primitive_uv_set(self.root, primitive);
         let uvs = attributes.get(&set).index().and_then(|i| self.accessor::<2>(i));
-        let influences = self.influences(attributes, &welded, welder.positions.len()).map(Arc::new);
-        let mesh = Mesh::new(welder.positions, list.iter().map(|t| t.map(|i| welded[i as usize])).collect())?;
+        let influences = self.influences(attributes, &welded, positions.len()).map(Arc::new);
+        let mesh = Mesh::new(positions, list.iter().map(|t| t.map(|i| welded[i as usize])).collect())?;
         let mesh = match uvs.filter(|u| u.len() == points.len()) {
             Some(uvs) => {
                 // Aquí V crece hacia arriba y en glTF, hacia abajo.
@@ -735,19 +740,15 @@ impl Writer {
     /// `weights`, si no está vacío, son los huesos de cada vértice.
     fn mesh(&mut self, mesh: &Mesh, smooth: bool, weights: &[Weight]) -> (Json, Json) {
         let normals = if smooth { mesh.vertex_normals() } else { Vec::new() };
-        let mut known: HashMap<(u32, [u32; 2]), u32> = HashMap::new();
-        let mut vertices: Vec<(u32, Uv)> = Vec::new();
-        let mut indices = Vec::with_capacity(mesh.triangles().len() * 12);
-        for (t, triangle) in mesh.triangles().iter().enumerate() {
-            for (k, &v) in triangle.iter().enumerate() {
-                let uv = mesh.uvs().map_or([0.0; 2], |uvs| uvs[t][k]);
-                let index = *known.entry((v, uv.map(f32::to_bits))).or_insert_with(|| {
-                    vertices.push((v, uv));
-                    vertices.len() as u32 - 1
-                });
-                indices.extend(index.to_le_bytes());
-            }
-        }
+        let corners = mesh.triangles().as_flattened();
+        let uv = |i: usize| mesh.uvs().map_or([0.0; 2], |uvs| uvs.as_flattened()[i]);
+        let key = |(i, &v): (usize, &u32)| {
+            let [x, y] = uv(i).map(f32::to_bits);
+            [v, x, y]
+        };
+        let (numbers, firsts) = unique(&corners.iter().enumerate().map(key).collect::<Vec<_>>());
+        let vertices: Vec<(u32, Uv)> = firsts.iter().map(|&i| (corners[i as usize], uv(i as usize))).collect();
+        let indices: Vec<u8> = numbers.iter().flat_map(|i| i.to_le_bytes()).collect();
         let positions: Vec<_> =
             vertices.iter().map(|&(v, _)| mesh.positions()[v as usize].to_array()).collect();
         let mut attributes = vec![("POSITION".to_string(), self.floats(&positions, "VEC3", true, Some(34962)))];
@@ -882,7 +883,7 @@ pub fn glb(scene: &Scene) -> Result<Vec<u8>, String> {
         let weights = rest.as_mut().and_then(|o| Shared::make_mut(o).weights()).filter(|w| w.len() == mesh.positions().len());
         let skinned = weights.is_some();
         let (attributes, indices) = if let Some(weights) = weights {
-            w.mesh(&mesh, object.smooth, weights)
+            w.mesh(&mesh, object.smooth, &weights)
         } else {
             let shape = shapes.entry((Arc::as_ptr(&mesh), object.smooth));
             shape.or_insert_with(|| w.mesh(&mesh, object.smooth, &[])).clone()

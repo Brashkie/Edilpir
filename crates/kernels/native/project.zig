@@ -69,10 +69,25 @@ const Modifiers = extern struct {
     smooth: u32 = 0,
     count: u32 = 1,
     offset: [3]f32 = .{ 1.5, 0, 0 },
+    more: More = .{},
 
     fn active(m: Modifiers) bool {
         return m.mirror != 0 or m.smooth > 0 or m.count > 1;
     }
+
+    /// Redondeo, grosor, torsión y corona. Van aparte: los archivos de antes no los
+    /// tienen, y las versiones de antes se los saltan.
+    const More = extern struct {
+        round: f32 = 0,
+        steps: u32 = 3,
+        thick: f32 = 0,
+        axis: u32 = 1,
+        twist: f32 = 0,
+        taper: f32 = 0,
+        ring: u32 = 1,
+        radius: f32 = 2,
+    };
+
 };
 
 const Bone = extern struct {
@@ -264,7 +279,17 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
     try w.close();
     if (modified) {
         try w.begin("MODI");
-        for (objects) |o| try w.put(o.modifiers);
+        for (objects) |o| {
+            try w.put([3]u32{ o.modifiers.mirror, o.modifiers.smooth, o.modifiers.count });
+            try w.put(o.modifiers.offset);
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
+        if (!std.meta.eql(o.modifiers.more, Modifiers.More{})) break true;
+    } else false) {
+        try w.begin("MOD2");
+        for (objects) |o| try w.put(o.modifiers.more);
         try w.close();
     }
     if (mapped) {
@@ -491,6 +516,18 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                     .offset = try r.floats(3),
                 };
             },
+            name("MOD2") => for (objects.items) |*o| {
+                o.modifiers.more = .{
+                    .round = try r.f(),
+                    .steps = try r.u(),
+                    .thick = try r.f(),
+                    .axis = try r.u(),
+                    .twist = try r.f(),
+                    .taper = try r.f(),
+                    .ring = try r.u(),
+                    .radius = try r.f(),
+                };
+            },
             name("MAPA") => for (objects.items) |*o| {
                 o.mapped = @intFromBool(try r.u() != 0);
             },
@@ -675,7 +712,7 @@ test "ida y vuelta, cortes y daños" {
         .image = 0,
         .pattern = 3,
         .maps = .{ 1, 0, none },
-        .modifiers = .{ .mirror = 5, .count = 3 },
+        .modifiers = .{ .mirror = 5, .count = 3, .more = .{ .thick = 0.5, .ring = 6 } },
         .physics = .{ .kind = 1 },
         .pins = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }),
     };

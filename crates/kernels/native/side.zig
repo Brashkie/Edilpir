@@ -79,6 +79,10 @@ const Section = enum(u5) {
     brush,
     map,
     spread,
+    round,
+    thick,
+    bend,
+    ring,
 
     fn words(s: Section) []const u8 {
         return switch (s) {
@@ -101,6 +105,10 @@ const Section = enum(u5) {
             .brush => "Pincel",
             .map => "Sobre la imagen",
             .spread => "Repartir la imagen",
+            .round => "Redondear esquinas",
+            .thick => "Grosor",
+            .bend => "Torcer y afinar",
+            .ring => "Corona",
         };
     }
 };
@@ -537,17 +545,33 @@ const Panel = struct {
         if (p.section(.mirror)) for (p.rows.split(3), axes, &m.mirror) |r, name, *on| if (p.u.button(r, name, on.*)) {
             on.* = !on.*;
         };
+        if (p.section(.round)) {
+            const r = p.rows.split(2);
+            _ = p.u.number(r[0], "Ancho", &m.round, 0.005, .{ 0, 1000 }, false);
+            _ = p.u.whole(r[1], "Tramos", &m.steps, .{ 1, 8 }, 0);
+        }
         if (p.section(.smooth)) if (p.choice(4, .{ "No", "1", "2", "3" }, m.smooth)) |level| {
             m.smooth = level;
             e.smooth = e.smooth or level > 0;
         };
+        if (p.section(.thick)) _ = p.u.number(p.rows.next(), "Hacia dentro", &m.thick, 0.005, .{ -1000, 1000 }, false);
+        if (p.section(.bend)) {
+            if (p.choice(3, axes, m.axis)) |axis| m.axis = axis;
+            const r = p.rows.split(2);
+            _ = p.angle(r[0], "Giro", &m.twist, 1, .{ -3600, 3600 });
+            _ = p.u.number(r[1], "Afinar", &m.taper, 0.01, .{ -0.99, 0.99 }, false);
+        }
         if (p.section(.copies)) {
             _ = p.u.whole(p.rows.next(), "Ejemplares", &m.count, .{ 1, 50 }, 0);
             _ = p.three(axes, &m.offset, 0.02, null);
         }
+        if (p.section(.ring)) {
+            const r = p.rows.split(2);
+            _ = p.u.whole(r[0], "Copias", &m.ring, .{ 1, 100 }, 0);
+            _ = p.u.number(r[1], "Radio", &m.radius, 0.02, null, false);
+        }
         e.modify = !std.meta.eql(m.*, o.modifiers);
-        const now = o.modifiers;
-        if ((now.mirror[0] or now.mirror[1] or now.mirror[2] or now.smooth > 0 or now.count > 1) and p.section(.result)) {
+        if (o.modifiers.active() and p.section(.result)) {
             var room: [64]u8 = undefined;
             p.title(print(&room, "{d} -> {d} triángulos", .{ p.known.triangles, p.known.shown }));
             p.ask("Aplicar a la malla", .apply_modifiers, 0);

@@ -102,6 +102,22 @@ pub const Pool = struct {
         memory.a.destroy(p);
     }
 
+    /// El de todo el programa, con un hilo por núcleo. Se crea la primera vez que hace
+    /// falta y no se cierra. En las pruebas del núcleo no hay: lo hace todo quien llama.
+    pub fn shared() ?*Pool {
+        if (builtin.is_test) return null;
+        if (common.load(.acquire)) |p| return p;
+        opening.lock();
+        defer opening.unlock();
+        if (common.load(.acquire)) |p| return p;
+        const p = open(std.Thread.getCpuCount() catch 1);
+        common.store(p, .release);
+        return p;
+    }
+
+    var common: Atomic(?*Pool) = .init(null);
+    var opening: std.Thread.Mutex = .{};
+
     fn serve(p: *Pool) void {
         while (true) {
             // Se apunta antes de mirar: si llega algo mientras, no se duerme.
@@ -236,6 +252,10 @@ pub fn split(pool: ?*Pool, n: usize, grain: usize, context: anytype, comptime bo
 
 export fn edilpir_pool_open(threads: usize) *Pool {
     return .open(threads);
+}
+
+export fn edilpir_pool_shared() *Pool {
+    return Pool.shared().?;
 }
 
 export fn edilpir_pool_close(p: *Pool) void {

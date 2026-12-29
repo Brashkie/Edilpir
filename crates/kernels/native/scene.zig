@@ -24,8 +24,8 @@ const Hooks = extern struct {
     /// Otra referencia a lo mismo.
     share: *const fn (kind: Kind, from: *const Token) callconv(.c) Token,
     drop: *const fn (kind: Kind, token: *Token) callconv(.c) void,
-    /// Lo que ocupa una malla o un reparto.
-    bytes: *const fn (kind: Kind, token: *const Token) callconv(.c) usize,
+    /// Lo que ocupa una malla o un reparto, sin lo que comparte con otro.
+    bytes: *const fn (kind: Kind, token: *const Token, other: ?*const Token) callconv(.c) usize,
 };
 
 var hooks: Hooks = undefined;
@@ -152,7 +152,15 @@ pub const Material = extern struct {
     relief: f32,
 };
 
-pub const Modifiers = extern struct { mirror: [3]bool, smooth: u32, count: u32, offset: P };
+pub const Modifiers = extern struct { mirror: [3]bool, smooth: u32, count: u32, offset: P, round: f32, steps: u32, thick: f32, axis: u32, twist: f32, taper: f32, ring: u32, radius: f32,
+
+    pub fn active(o: Modifiers) bool {
+        return o.mirror[0] or o.mirror[1] or o.mirror[2] or o.smooth > 0 or o.count > 1 or
+            o.round > 0 or o.thick != 0 or o.twist != 0 or o.taper != 0 or o.ring > 1;
+    }
+};
+
+
 
 /// Qué es en la simulación y cómo se comporta: `Body` de `physics.zig`.
 pub const Physics = extern struct { kind: u32, values: [8]f32 };
@@ -235,11 +243,12 @@ pub const Object = extern struct {
     /// Lo que ocupa de más que la versión anterior, contando mallas y pesos.
     fn bytes(o: *const Object, last: ?*const Object) usize {
         var sum: usize = 0;
-        if (last == null or last.?.mesh != o.mesh) {
-            sum += hooks.bytes(.mesh, &o.mesh);
-            if (o.base != o.mesh) sum += hooks.bytes(.mesh, &o.base);
-        }
-        if (last == null or last.?.painted != o.painted) sum += hooks.bytes(.painted, &o.painted);
+        const mesh = if (last) |l| &l.mesh else null;
+        const base = if (last) |l| &l.base else null;
+        const painted = if (last) |l| &l.painted else null;
+        if (mesh == null or mesh.?.* != o.mesh) sum += hooks.bytes(.mesh, &o.mesh, mesh);
+        if (o.base != o.mesh and (base == null or base.?.* != o.base)) sum += hooks.bytes(.mesh, &o.base, base);
+        if (painted == null or painted.?.* != o.painted) sum += hooks.bytes(.painted, &o.painted, painted);
         return sum;
     }
 
@@ -428,45 +437,78 @@ export fn edilpir_object_unkey(o: *Object, frame: u32) bool {
 
 // --------------------------------------------------------------------- escena
 
+/// Los objetos de una escena. Las copias comparten la lista hasta que una la cambia, así
+/// que copiar una escena, guardar un paso o comparar dos iguales no depende de cuántos haya.
 const Objects = extern struct {
     items: ?[*]*Object = null,
     len: usize = 0,
     room: usize = 0,
 
+    /// Delante de la lista va la cuenta de sus dueños.
+    const head = 16;
+
+    fn block(s: Objects) []align(16) u8 {
+        const start: [*]align(16) u8 = @alignCast(@as([*]u8, @ptrCast(s.items.?)) - head);
+        return start[0 .. head + s.room * @sizeOf(*Object)];
+    }
+
+    fn refs(s: Objects) *memory.Count {
+        return @ptrCast(s.block().ptr);
+    }
+
+    fn alloc(room: usize) Objects {
+        const bytes = must(a.alignedAlloc(u8, 16, head + room * @sizeOf(*Object)));
+        const s: Objects = .{ .items = @ptrCast(@alignCast(bytes.ptr + head)), .room = room };
+        s.refs().* = .init(1);
+        return s;
+    }
+
     pub fn slice(s: Objects) []*Object {
         return if (s.items) |p| p[0..s.len] else &.{};
     }
 
-    fn reserve(s: *Objects, room: usize) void {
-        if (room <= s.room) return;
-        const size = @max(room, s.room * 2, 8);
-        const new = must(a.alloc(*Object, size));
-        @memcpy(new[0..s.len], s.slice());
-        if (s.items) |p| a.free(p[0..s.room]);
-        s.items = new.ptr;
-        s.room = size;
+    /// La lista, para cambiarla sin que lo noten los demás dueños. Hace falta también
+    /// antes de cambiar uno de los objetos.
+    fn own(s: *Objects) []*Object {
+        // Justo, porque los pasos del historial no crecen.
+        if (s.items != null and !memory.single(s.refs())) s.move(s.len);
+        return s.slice();
+    }
+
+    /// Pasa a otra lista, solo suya.
+    fn move(s: *Objects, room: usize) void {
+        var new = alloc(room);
+        @memcpy(new.items.?[0..s.len], s.slice());
+        new.len = s.len;
+        if (s.items != null) {
+            if (memory.single(s.refs())) {
+                a.free(s.block());
+            } else {
+                for (new.slice()) |o| _ = o.retain();
+                s.free();
+            }
+        }
+        s.* = new;
     }
 
     fn push(s: *Objects, o: *Object) void {
-        s.reserve(s.len + 1);
+        _ = s.own();
+        // La copia de una lista compartida es justa, y si estaba vacía no tiene sitio.
+        if (s.len == s.room) s.move(@max(s.room * 2, 8));
         s.items.?[s.len] = o;
         s.len += 1;
     }
 
     fn copy(s: Objects) Objects {
-        var new: Objects = .{};
-        if (s.len > 0) {
-            // Justo, porque los pasos del historial no crecen.
-            const own = must(a.alloc(*Object, s.len));
-            for (own, s.slice()) |*o, old| o.* = old.retain();
-            new = .{ .items = own.ptr, .len = s.len, .room = s.len };
-        }
-        return new;
+        if (s.items != null) memory.retain(s.refs());
+        return s;
     }
 
     fn free(s: *Objects) void {
-        for (s.slice()) |o| o.release();
-        if (s.items) |p| a.free(p[0..s.room]);
+        if (s.items != null and memory.release(s.refs())) {
+            for (s.slice()) |o| o.release();
+            a.free(s.block());
+        }
         s.* = .{};
     }
 };
@@ -494,7 +536,18 @@ const Scene = extern struct {
     }
 
     pub fn find(s: *const Scene, id: u32) ?usize {
-        for (s.objects.slice(), 0..) |o, i| if (o.id == id) return i;
+        const all = s.objects.slice();
+        // Los números crecen, porque los nuevos van al final.
+        var low: usize = 0;
+        var high = all.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const other = all[middle].id;
+            if (other == id) return middle;
+            if (other < id) low = middle + 1 else high = middle;
+        }
+        // Salvo que un archivo los traiga en otro orden.
+        if (id < s.next_id) for (all, 0..) |o, i| if (o.id == id) return i;
         return null;
     }
 
@@ -502,22 +555,24 @@ const Scene = extern struct {
         if (!alike(x.world, y.world) or x.next_id != y.next_id or x.objects.len != y.objects.len) return false;
         if (x.timeline.end != y.timeline.end or x.timeline.fps != y.timeline.fps) return false;
         if (!x.timeline.camera.equal(y.timeline.camera)) return false;
+        if (x.objects.items == y.objects.items) return true;
         for (x.objects.slice(), y.objects.slice()) |o, p| if (!o.savesLike(p)) return false;
         return true;
     }
 
     /// Coloca los objetos con claves, y sus huesos, donde les toca en un instante.
     fn place(s: *Scene, frame: f32) void {
-        for (s.objects.slice()) |*slot| {
+        for (0..s.objects.len) |i| {
+            const o = s.objects.slice()[i];
             var transform: [9]f32 = undefined;
-            if (slot.*.motion.sample(frame, &transform) and !alike(transform, slot.*.transform)) {
-                edilpir_object_own(slot).transform = transform;
+            if (o.motion.sample(frame, &transform) and !alike(transform, o.transform)) {
+                edilpir_object_own(&s.objects.own()[i]).transform = transform;
             }
-            const moved = for (slot.*.bones.slice()) |b| {
+            const moved = for (o.bones.slice()) |b| {
                 var turn: P = undefined;
                 if (b.track.sample(frame, &turn) and !alike(turn, b.turn)) break true;
             } else false;
-            if (moved) for (edilpir_object_own(slot).bones.own()) |*b| {
+            if (moved) for (edilpir_object_own(&s.objects.own()[i]).bones.own()) |*b| {
                 _ = b.track.sample(frame, &b.turn);
             };
         }
@@ -562,6 +617,11 @@ export fn edilpir_objects_copy(s: *const Objects) Objects {
     return s.copy();
 }
 
+/// Prepara la lista para cambiarla o cambiar alguno de sus objetos.
+export fn edilpir_objects_own(s: *Objects) void {
+    _ = s.own();
+}
+
 export fn edilpir_objects_free(s: *Objects) void {
     s.free();
 }
@@ -574,7 +634,7 @@ export fn edilpir_objects_push(s: *Objects, o: *Object) void {
 /// Quita los que no estén marcados.
 export fn edilpir_objects_keep(s: *Objects, keep: [*]const bool) void {
     var n: usize = 0;
-    for (s.slice(), keep[0..s.len]) |o, stays| {
+    for (s.own(), keep[0..s.len]) |o, stays| {
         if (stays) {
             s.items.?[n] = o;
             n += 1;
@@ -803,6 +863,20 @@ pub export fn edilpir_document_active(d: *const Document) u32 {
 export fn edilpir_document_selected(d: *const Document, count: *usize) [*]const u32 {
     const h = d.history;
     h.found.clearRetainingCapacity();
+    // Lo normal: unos pocos entre muchos.
+    if (h.selection.items.len <= 16) {
+        var places: [16]usize = undefined;
+        var n: usize = 0;
+        for (h.selection.items) |id| if (d.scene.find(id)) |at| {
+            if (std.mem.indexOfScalar(usize, places[0..n], at) != null) continue;
+            places[n] = at;
+            n += 1;
+        };
+        std.mem.sortUnstable(usize, places[0..n], {}, std.sort.asc(usize));
+        for (places[0..n]) |at| must(h.found.append(a, d.scene.objects.slice()[at].id));
+        count.* = n;
+        return h.found.items.ptr;
+    }
     var chosen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer chosen.deinit(a);
     for (h.selection.items) |id| must(chosen.put(a, id, {}));
@@ -833,7 +907,7 @@ const fake: Hooks = .{
         }
     }.f,
     .bytes = struct {
-        fn f(kind: Kind, t: *const Token) callconv(.c) usize {
+        fn f(kind: Kind, t: *const Token, _: ?*const Token) callconv(.c) usize {
             return if (kind == .mesh) 100 else t.*;
         }
     }.f,
@@ -888,7 +962,7 @@ test "deshacer, rehacer y descartar devuelven todas las referencias" {
             },
             else => if (n > 0) {
                 edilpir_document_checkpoint(&d);
-                const o = edilpir_object_own(&d.scene.objects.slice()[i % n]);
+                const o = edilpir_object_own(&d.scene.objects.own()[i % n]);
                 o.transform[0] = @floatFromInt(i);
                 o.key(frame);
                 edilpir_object_turn(o, &.{.{ 0, 0, @floatFromInt(frame) }}, 1, frame);
@@ -905,6 +979,24 @@ test "deshacer, rehacer y descartar devuelven todas las referencias" {
     }
     // Quedan referencias, y ninguna cuando se cierra. La memoria la mira el asignador.
     try testing.expect(alive[1] + alive[2] > 0);
+    edilpir_document_close(&d);
+    d.scene.free();
+    d.saved.free();
+    try testing.expect(alive[1] == 0 and alive[2] == 0);
+}
+
+test "se añade a una lista compartida que se quedó vacía" {
+    edilpir_scene_hooks(&fake);
+    @memset(&alive, 0);
+    var d = std.mem.zeroes(Document);
+    d.most_bytes = 1000;
+    edilpir_document_open(&d);
+    _ = sample(&d, "Cubo", 1);
+    edilpir_objects_keep(&d.scene.objects, &[_]bool{false});
+    var other = d.scene.objects.copy();
+    _ = sample(&d, "Cubo", 2);
+    try testing.expect(d.scene.objects.len == 1 and d.scene.objects.room >= 1 and other.len == 0);
+    other.free();
     edilpir_document_close(&d);
     d.scene.free();
     d.saved.free();

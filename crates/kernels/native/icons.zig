@@ -76,6 +76,10 @@ pub const Icon = enum(u32) {
     close,
     clean,
     dots,
+    panes,
+    join,
+    subtract,
+    common,
 
     fn drawing(comptime i: Icon) []const u8 {
         return switch (i) {
@@ -145,6 +149,10 @@ pub const Icon = enum(u32) {
             .close => "l 4 4 12 12; l 12 4 4 12",
             .clean => "o 8 8 6; l 5 8.4 7.2 10.6 11.2 5.8",
             .dots => "d 3 8 1.4; d 8 8 1.4; d 13 8 1.4",
+            .join => "l 2 2 10 2 10 6 14 6 14 14 6 14 6 10 2 10 2 2",
+            .subtract => "f 2 2 10 2 10 6 6 6 6 10 2 10; l 10 6 14 6 14 14 6 14 6 10",
+            .common => "l 2 2 10 2 10 10 2 10 2 2; l 6 6 14 6 14 14 6 14 6 6; f 6 6 10 6 10 10 6 10",
+            .panes => "l 2 2 14 2 14 14 2 14 2 2; l 8 2 8 14; l 2 8 14 8; f 9.4 3.4 12.6 3.4 12.6 6.6 9.4 6.6",
         };
     }
 };

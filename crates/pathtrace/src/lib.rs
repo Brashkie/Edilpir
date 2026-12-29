@@ -6,10 +6,8 @@
 //! Hay dos niveles de BVH: el de cada malla se construye una vez y se conserva;
 //! al mover un objeto solo se rehace el pequeño árbol de instancias.
 
-mod sky;
-
 use edilpir_geometry::Mesh;
-use edilpir_kernels::{self as kernels, Kernels, Pixel, bvh::Bvh};
+use edilpir_kernels::{self as kernels, sky, Kernels, Pixel, bvh::Bvh};
 use edilpir_math::Vec3;
 use edilpir_raster::{Camera, Image, Look, Paint};
 use edilpir_scene::{Object, Pattern, Scene, Sky, Texture};
@@ -28,7 +26,7 @@ const INSTANT_TRIANGLES: usize = 20_000;
 const FILTER_PASSES: i32 = 5;
 /// Los emisores con más triángulos no se muestrean directamente: solo iluminan
 /// cuando un rayo da con ellos.
-const MAX_LAMP_TRIANGLES: usize = 20_000;
+const MAX_LAMP_TRIANGLES: usize = 2_000_000;
 
 /// Color y dibujo de un objeto, tal como se ven en el render y en la vista.
 pub fn look(object: &Object) -> Look<'_> {
@@ -228,6 +226,7 @@ impl PathTracer {
         self.textures.clear();
         self.lamps.clear();
         let mut power = 0f64; // de las lámparas, sin escala
+        let mut shares = Vec::new(); // lo que suman hasta cada triángulo
         let mut boxes = Vec::new();
         for object in &scene.objects {
             if object.hidden {
@@ -263,11 +262,12 @@ impl PathTracer {
                     let area = e1.cross(e2).length() * 0.5;
                     if area > 0.0 && area.is_finite() {
                         power += (area * brightness) as f64;
+                        shares.push(power);
                         self.lamps.push(kernels::Lamp {
                             v0: a.to_array(),
                             e1: e1.to_array(),
                             e2: e2.to_array(),
-                            until: power as f32,
+                            until: 0,
                             instance: self.instances.len() as u32,
                             triangle: number,
                         });
@@ -292,10 +292,12 @@ impl PathTracer {
             });
         }
         self.tlas = Bvh::of_boxes(&boxes, &self.pool);
-        let scale = (1.0 / power) as f32;
-        if scale > 0.0 && scale.is_finite() {
-            self.lamps.iter_mut().for_each(|l| l.until *= scale);
-            self.instances.iter_mut().for_each(|i| i.light_density *= scale);
+        // En partes de 2^32: con menos precisión, en una lámpara de un millón de triángulos
+        // unos brillarían más que otros.
+        let scale = 1.0 / power;
+        if (scale as f32) > 0.0 && (scale as f32).is_finite() {
+            self.lamps.iter_mut().zip(&shares).for_each(|(l, s)| l.until = (s * scale * 4_294_967_296.0) as u32);
+            self.instances.iter_mut().for_each(|i| i.light_density *= scale as f32);
         } else {
             self.lamps.clear();
             self.instances.iter_mut().for_each(|i| i.light_density = 0.0);
@@ -514,14 +516,15 @@ mod tests {
     /// Detecta errores en el muestreo, los pesos y la ruleta rusa.
     #[test]
     fn white_furnace_conserves_energy() {
-        // Con rugosidad 1, GGX sin rebotes entre microfacetas solo devuelve
+        // Con rugosidad 1, GGX sin los rebotes entre microfacetas solo devolvería
         // 1 - ln 2 = 0,307 en incidencia normal, y algo más al inclinarse.
         for (metallic, roughness, low, high) in [
             (0.0, 1.0, 0.95, 1.01),
             (0.0, 0.3, 0.95, 1.01),
             (1.0, 0.1, 0.98, 1.01),
-            (1.0, 0.4, 0.95, 1.01),
-            (1.0, 1.0, 0.30, 0.35),
+            (1.0, 0.4, 0.98, 1.01),
+            (1.0, 0.7, 0.98, 1.01),
+            (1.0, 1.0, 0.98, 1.01),
         ] {
             let mut scene = Scene::default();
             let ball = scene.add("Bola", Arc::new(sphere(1.0, 128, 64)), true);
@@ -539,6 +542,30 @@ mod tests {
             let mean = sum / tracer.pixels.len() as f32;
             assert!((low..high).contains(&mean), "metal {metallic}, rugosidad {roughness}: {mean}");
         }
+    }
+
+    /// La vista ortográfica mira desde muy lejos, y eso no debe comerse las sombras
+    /// donde un objeto se apoya ni los objetos pequeños.
+    #[test]
+    fn a_very_distant_eye_sees_the_same() {
+        let mut scene = Scene::default();
+        scene.add("Pared", Arc::new(cube(1.0)), false).transform.position.z = -0.5;
+        for i in 0..5 {
+            let o = scene.add("Bola", Arc::new(sphere(0.02, 24, 12)), true);
+            o.transform.position = vec3(i as f32 * 0.09 - 0.18, 0.0, 0.02);
+        }
+        let image = |away: f32| {
+            let t = tracer(&scene, camera(3.0 * away, 0.1 / away), 48, 96);
+            t.pixels.iter().map(|p| p.color[1] / p.count).collect::<Vec<_>>()
+        };
+        // Desde 64 y 256 veces más lejos ya no queda perspectiva que las distinga.
+        let (near, far) = (image(64.0), image(256.0));
+        let apart: f32 = near.iter().zip(&far).map(|(a, b)| (a - b).abs()).sum::<f32>() / near.len() as f32;
+        let level: f32 = near.iter().sum::<f32>() / near.len() as f32;
+        assert!(apart < 0.05 * level, "{apart} de {level}");
+        // Lo que se ve es lo mismo que de cerca, salvo la perspectiva.
+        let close = image(1.0).iter().sum::<f32>() / near.len() as f32;
+        assert!((close - level).abs() < 0.03 * level, "{close} y {level}");
     }
 
     /// Un relieve con la misma inclinación en todas partes ilumina como si se
@@ -824,7 +851,7 @@ mod tests {
     #[test]
     fn sampling_lamps_changes_the_noise_but_not_the_light() {
         for (size, roughness, metallic, glass) in
-            [(0.3, 1.0, 0.0, 0.0), (1.5, 0.3, 0.0, 0.0), (1.5, 0.3, 1.0, 0.0), (1.5, 0.6, 0.0, 0.5)]
+            [(0.3, 1.0, 0.0, 0.0), (1.5, 0.3, 0.0, 0.0), (1.5, 0.3, 1.0, 0.0), (1.5, 0.6, 0.0, 0.5), (0.25, 1.0, 0.0, 0.0)]
         {
             let mut scene = Scene::default();
             scene.world.sun_strength = 0.0;
@@ -836,7 +863,9 @@ mod tests {
             wall.material.metallic = metallic;
             wall.material.glass = glass;
             for (x, pattern) in [(1.0, Pattern::Plain), (-1.4, Pattern::Checker)] {
-                let lamp = scene.add("Lámpara", Arc::new(cube(size)), false);
+                // La más pequeña, con cien mil triángulos.
+                let shape = if size == 0.25 { sphere(size, 320, 160) } else { cube(size) };
+                let lamp = scene.add("Lámpara", Arc::new(shape), false);
                 lamp.transform.position = vec3(x, 0.4, 1.2);
                 lamp.transform.rotation = vec3(0.4, 0.3, 0.0);
                 lamp.transform.scale = vec3(1.0, 0.5, 1.0);

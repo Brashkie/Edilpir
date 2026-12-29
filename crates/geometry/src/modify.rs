@@ -15,19 +15,52 @@ pub struct Modifiers {
     /// Ejemplares en total, cada uno a `offset` del anterior.
     pub count: u32,
     pub offset: Vec3,
+    /// Ancho con el que se redondean las esquinas, y en cuántos tramos.
+    pub round: f32,
+    pub steps: u32,
+    /// Grosor hacia dentro; negativo, hacia fuera.
+    pub thick: f32,
+    /// Eje a lo largo del que se tuerce (en radianes) y se afina (de -1 a 1).
+    pub axis: u32,
+    pub twist: f32,
+    pub taper: f32,
+    /// Copias en corona alrededor del eje Y, y a qué distancia.
+    pub ring: u32,
+    pub radius: f32,
 }
+
 
 impl Default for Modifiers {
     fn default() -> Self {
-        Modifiers { mirror: [false; 3], smooth: 0, count: 1, offset: vec3(1.5, 0.0, 0.0) }
+        Modifiers {
+            mirror: [false; 3],
+            smooth: 0,
+            count: 1,
+            offset: vec3(1.5, 0.0, 0.0),
+            round: 0.0,
+            steps: 3,
+            thick: 0.0,
+            axis: 1,
+            twist: 0.0,
+            taper: 0.0,
+            ring: 1,
+            radius: 2.0,
+        }
+
     }
 }
 
 impl Modifiers {
     /// Si cambian algo.
     pub fn is_active(&self) -> bool {
-        self.mirror.contains(&true) || self.smooth > 0 || self.count > 1
+        self.mirror.contains(&true) || self.smooth > 0 || self.count > 1 || self.has_more()
     }
+
+    /// Si usa algo más que espejo, suavizado y copias en fila.
+    pub fn has_more(&self) -> bool {
+        self.round > 0.0 || self.thick != 0.0 || self.twist != 0.0 || self.taper != 0.0 || self.ring > 1
+    }
+
 }
 
 impl Mesh {
@@ -39,7 +72,11 @@ impl Mesh {
         let corners = self.corner_uvs();
         let [x, y, z] = m.mirror.map(u32::from);
         let [dx, dy, dz] = m.offset.to_array();
+        let list = [m.steps, m.axis, m.ring];
+        let values = [m.round, m.thick, m.twist, m.taper, m.radius];
         let input = Input {
+            list: &list,
+            values: &values,
             counts: [x, y, z, m.smooth, m.count],
             numbers: [dx, dy, dz, 0.0],
             ..self.input(Op::Modify, &corners)
@@ -105,5 +142,43 @@ mod tests {
         let far = Modifiers { offset: vec3(f32::MAX, 0.0, 0.0), ..m };
         assert!(cube(1.0).modified(&far).is_err(), "posiciones infinitas");
         assert!(!Modifiers::default().is_active());
+    }
+
+    #[test]
+    fn rounding_and_thickness_keep_bodies_closed() {
+        let c = cube(1.0);
+        let round = c.modified(&Modifiers { round: 0.1, steps: 3, ..Default::default() }).unwrap();
+        assert_closed(&EditMesh::from(&round));
+        assert!(volume(&round) < 0.99 && volume(&round) > 0.9);
+        // Una caja con paredes de 0,1 pesa lo que la llena menos el hueco.
+        let hollow = c.modified(&Modifiers { thick: 0.1, ..Default::default() }).unwrap();
+        assert!((volume(&hollow) - (1.0 - 0.512)).abs() < 1e-4, "{}", volume(&hollow));
+        let grown = c.modified(&Modifiers { thick: -0.1, ..Default::default() }).unwrap();
+        assert!((volume(&grown) - (1.728 - 1.0)).abs() < 1e-4, "{}", volume(&grown));
+        // Una hoja abierta se convierte en un cuerpo cerrado, en los dos sentidos.
+        for thick in [0.2, -0.2] {
+            let slab = plane(1.0).modified(&Modifiers { thick, ..Default::default() }).unwrap();
+            assert_closed(&EditMesh::from(&slab));
+            assert!((volume(&slab) - 0.2).abs() < 1e-5, "{}", volume(&slab));
+        }
+        // Lo que tiene bordes abiertos se redondea donde se puede, y una bola, en nada.
+        assert!(plane(1.0).modified(&Modifiers { round: 0.1, ..Default::default() }).is_ok());
+        let ball = sphere(1.0, 32, 16);
+        assert_eq!(ball.modified(&Modifiers { round: 0.1, ..Default::default() }).unwrap().positions(), ball.positions());
+    }
+
+    #[test]
+    fn twist_taper_and_ring() {
+        let c = cube(1.0);
+        let twisted = c.modified(&Modifiers { twist: std::f32::consts::FRAC_PI_2, ..Default::default() }).unwrap();
+        assert!(twisted.positions().iter().zip(c.positions()).all(|(p, q)| p.y == q.y && (p.length() - q.length()).abs() < 1e-5));
+        let tapered = c.modified(&Modifiers { taper: 0.5, ..Default::default() }).unwrap();
+        let (low, high) = tapered.bounds().unwrap();
+        assert!((high.x - 0.75).abs() < 1e-5 && (low.y + 0.5).abs() < 1e-6 && volume(&tapered) > 1.0);
+        let ring = c.modified(&Modifiers { ring: 6, radius: 3.0, ..Default::default() }).unwrap();
+        assert_closed(&EditMesh::from(&ring));
+        assert!((volume(&ring) - 6.0).abs() < 1e-3 && (ring.bounds().unwrap().1.x - 3.5).abs() < 1e-5);
+        assert!(c.modified(&Modifiers { ring: u32::MAX, ..Default::default() }).is_err());
+        assert!(c.modified(&Modifiers { twist: f32::NAN, ..Default::default() }).is_err());
     }
 }

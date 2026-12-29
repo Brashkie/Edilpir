@@ -8,6 +8,7 @@ mod edit;
 mod faces;
 mod modify;
 mod primitives;
+mod solid;
 mod uv;
 
 pub use cut::{Crossing, Place};
@@ -15,10 +16,12 @@ pub use edit::{Edge, EditMesh, edge};
 pub use faces::Faces;
 pub use modify::Modifiers;
 pub use primitives::{cone, cube, cylinder, plane, sphere, torus};
+pub use solid::Solid;
 pub use uv::{Unwrap, Uv};
 
 use edilpir_kernels::geometry::{self as native, Input, Op, Output};
 use edilpir_math::Vec3;
+use std::sync::Arc;
 
 const VALID: &str = "índices válidos y memoria suficiente";
 
@@ -28,14 +31,16 @@ const VALID: &str = "índices válidos y memoria suficiente";
 /// Invariante: todo índice es menor que `positions().len()`, todas las
 /// posiciones son finitas y cada cara de `n` lados produce, en orden, `n - 2`
 /// triángulos seguidos.
-#[derive(Clone, Debug, Default)]
+///
+/// Las versiones de una malla en las que solo cambian las posiciones comparten el resto.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     positions: Vec<Vec3>,
-    triangles: Vec<[u32; 3]>,
+    triangles: Arc<Vec<[u32; 3]>>,
     /// `None` si cada triángulo es una cara.
     faces: Option<Faces>,
     /// Por triángulo, las de sus tres esquinas.
-    uvs: Option<Vec<[Uv; 3]>>,
+    uvs: Option<Arc<Vec<[Uv; 3]>>>,
     bounds: Option<(Vec3, Vec3)>,
 }
 
@@ -47,7 +52,7 @@ impl Mesh {
             ..Default::default()
         };
         let bounds = bounds(&native::run(&input)?, &positions);
-        Ok(Mesh { positions, triangles, faces: None, uvs: None, bounds })
+        Ok(Mesh { positions, triangles: triangles.into(), faces: None, uvs: None, bounds })
     }
 
     /// Triángulos con UV.
@@ -67,7 +72,7 @@ impl Mesh {
         if uvs.as_flattened().as_flattened().iter().any(|c| !c.is_finite()) {
             return Err("hay UV no finitas".into());
         }
-        self.uvs = Some(uvs);
+        self.uvs = Some(uvs.into());
         Ok(self)
     }
 
@@ -96,10 +101,16 @@ impl Mesh {
         Mesh {
             bounds: bounds(output, &positions),
             faces: (triangles.len() != faces.len()).then_some(faces),
-            uvs: (!uvs.is_empty()).then(|| uvs.to_vec()),
+            uvs: (!uvs.is_empty()).then(|| uvs.to_vec().into()),
             positions,
-            triangles,
+            triangles: triangles.into(),
         }
+    }
+
+    /// La misma malla con los vértices en otro sitio; lo demás se comparte.
+    fn placed(&self, positions: Vec<Vec3>, output: &Output) -> Mesh {
+        let (faces, uvs) = (self.faces.clone(), self.uvs.clone());
+        Mesh { bounds: bounds(output, &positions), triangles: self.triangles.clone(), positions, faces, uvs }
     }
 
     /// Malla nueva que devuelve una operación.
@@ -121,9 +132,14 @@ impl Mesh {
         }
     }
 
+    /// La misma malla con cada triángulo como una cara y sin UV.
+    pub fn as_triangles(&self) -> Mesh {
+        Mesh { positions: self.positions.clone(), triangles: self.triangles.clone(), faces: None, uvs: None, bounds: self.bounds }
+    }
+
     /// UV por triángulo, si las hay.
     pub fn uvs(&self) -> Option<&[[Uv; 3]]> {
-        self.uvs.as_deref()
+        self.uvs.as_ref().map(|u| &u[..])
     }
 
     /// UV de cada esquina de cada cara, seguidas; vacío si no hay.
@@ -184,11 +200,20 @@ impl Mesh {
         self.faces.as_ref().map_or(self.triangles.len(), Faces::len)
     }
 
-    /// Memoria aproximada de los datos.
-    pub fn bytes(&self) -> usize {
-        let faces = self.faces.as_ref().map_or(0, |f| (f.corners().len() + f.len()) * 4);
-        let uvs = self.uvs.as_ref().map_or(0, |u| u.len() * 24);
-        (self.positions.len() + self.triangles.len()) * 12 + faces + uvs
+    /// Memoria aproximada de los datos, sin los que comparte con otra malla.
+    pub fn bytes(&self, other: Option<&Mesh>) -> usize {
+        let old = |own: bool, size: usize| if own { 0 } else { size };
+        let same = other.is_some_and(|o| Arc::ptr_eq(&o.triangles, &self.triangles));
+        let triangles = old(same, self.triangles.len() * 12);
+        let faces = self.faces.as_ref().map_or(0, |f| {
+            let same = other.and_then(|o| o.faces.as_ref()).is_some_and(|o| o.shares(f));
+            old(same, (f.corners().len() + f.len()) * 4)
+        });
+        let uvs = self.uvs.as_ref().map_or(0, |u| {
+            let same = other.and_then(|o| o.uvs.as_ref()).is_some_and(|o| Arc::ptr_eq(o, u));
+            old(same, u.len() * 24)
+        });
+        self.positions.len() * 12 + triangles + faces + uvs
     }
 
     /// Normales por vértice, ponderadas por el área de cada cara.

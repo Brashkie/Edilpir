@@ -635,6 +635,7 @@ unsafe extern "system" fn wnd_proc(
                     0x6E => Some(Key::Pad('.')),
                     0xBC | 0xBE => Some(Key::Char('.')),
                     0x6D | 0xBD => Some(Key::Char('-')),
+                    0x6B | 0xBB => Some(Key::Char('+')),
                     0x71 => Some(Key::F2),
                     0x72 => Some(Key::F3),
                     0x7B => Some(Key::F12),

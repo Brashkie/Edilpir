@@ -10,6 +10,7 @@ pub use orbit::{Orbit, project};
 pub use png::to_png;
 
 use edilpir_geometry::{Mesh, cube, plane, sphere, torus};
+use edilpir_kernels::tasks::Pool;
 use edilpir_math::vec3;
 use edilpir_raster::{Image, Instance};
 use edilpir_scene::{ObjectId, Pattern, Scene, Sky, Texture};
@@ -98,18 +99,18 @@ pub fn demo_scene() -> Scene {
 
 /// Instancias para el rasterizador, en el orden de `scene.objects`. Las de los ocultos
 /// están vacías.
-pub fn instances<'a>(scene: &'a Scene, selected: &HashSet<ObjectId>) -> Vec<Instance<'a>> {
+pub fn instances<'a>(scene: &'a Scene, selected: &HashSet<ObjectId>, pool: &Pool) -> Vec<Instance<'a>> {
     static NOTHING: LazyLock<Mesh> = LazyLock::new(Mesh::default);
-    scene
-        .objects
-        .iter()
-        .map(|o| Instance {
+    let objects = &scene.objects[..];
+    pool.collect(objects.len(), |i| {
+        let o = &objects[i];
+        Instance {
             mesh: if o.hidden { &NOTHING } else { &o.mesh },
             transform: o.transform.matrix(),
             color: o.average_color(),
             look: (o.material.pattern != Pattern::Plain).then(|| edilpir_pathtrace::look(o)),
             selected: selected.contains(&o.id),
             highlighted: &[],
-        })
-        .collect()
+        }
+    })
 }

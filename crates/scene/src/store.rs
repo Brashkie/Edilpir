@@ -33,7 +33,7 @@ pub(crate) struct Keys {
 struct Hooks {
     share: extern "C" fn(u32, *const usize) -> usize,
     drop: extern "C" fn(u32, *mut usize),
-    bytes: extern "C" fn(u32, *const usize) -> usize,
+    bytes: extern "C" fn(u32, *const usize, *const usize) -> usize,
 }
 
 type RawTrack = *mut u8;
@@ -86,6 +86,7 @@ unsafe extern "C" {
     fn edilpir_object_unkey(object: *mut Node, frame: u32) -> bool;
 
     fn edilpir_objects_copy(objects: *const Objects) -> ManuallyDrop<Objects>;
+    fn edilpir_objects_own(objects: *mut Objects);
     fn edilpir_objects_free(objects: *mut Objects);
     fn edilpir_objects_push(objects: *mut Objects, object: *mut Node);
     fn edilpir_objects_keep(objects: *mut Objects, keep: *const bool);
@@ -130,12 +131,16 @@ extern "C" fn release(kind: u32, token: *mut usize) {
     by_kind!(kind, token, end);
 }
 
-extern "C" fn bytes(kind: u32, token: *const usize) -> usize {
-    // SAFETY: el núcleo la llama con valores vivos, cada uno con su clase.
+extern "C" fn bytes(kind: u32, token: *const usize, before: *const usize) -> usize {
+    // SAFETY: el núcleo la llama con valores vivos, cada uno con su clase; el segundo
+    // puede ser nulo.
     unsafe {
         match kind {
-            0 => (*token.cast::<Arc<Mesh>>()).bytes(),
-            3 => (*token.cast::<Option<Arc<Painted>>>()).as_ref().map_or(0, |p| p.bytes()),
+            0 => (*token.cast::<Arc<Mesh>>()).bytes(before.cast::<Arc<Mesh>>().as_ref().map(|m| &**m)),
+            3 => {
+                let before = before.cast::<Option<Arc<Painted>>>().as_ref().and_then(|p| p.as_deref());
+                (*token.cast::<Option<Arc<Painted>>>()).as_ref().map_or(0, |p| p.bytes(before))
+            }
             _ => 0,
         }
     }
@@ -575,6 +580,11 @@ impl Default for Objects {
 }
 
 impl Objects {
+    /// Si son la misma lista, sin mirar lo que contiene.
+    pub(crate) fn is(&self, o: &Objects) -> bool {
+        self.items == o.items && self.len == o.len
+    }
+
     pub fn push(&mut self, object: Shared) {
         // SAFETY: el núcleo se queda con la referencia.
         unsafe { edilpir_objects_push(self, ManuallyDrop::new(object).0) };
@@ -599,7 +609,9 @@ impl Deref for Objects {
 
 impl DerefMut for Objects {
     fn deref_mut(&mut self) -> &mut [Shared] {
-        // SAFETY: como en `deref`; la lista no se comparte.
+        // SAFETY: es una lista viva, y tras la llamada somos el único dueño.
+        unsafe { edilpir_objects_own(self) };
+        // SAFETY: como en `deref`.
         if self.items.is_null() { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.items, self.len) } }
     }
 }
@@ -624,7 +636,7 @@ impl<'a> IntoIterator for &'a mut Objects {
 
 impl Clone for Objects {
     fn clone(&self) -> Objects {
-        // SAFETY: devuelve una lista nueva con sus propias referencias.
+        // SAFETY: la lista tiene un dueño más.
         ManuallyDrop::into_inner(unsafe { edilpir_objects_copy(self) })
     }
 }

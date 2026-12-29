@@ -22,6 +22,7 @@ name = "edilpir-exchange"
 version = "0.1.0"
 dependencies = [
  "edilpir-geometry",
+ "edilpir-kernels",
  "edilpir-math",
  "edilpir-scene",
 ]

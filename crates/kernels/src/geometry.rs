@@ -19,7 +19,8 @@ pub enum Op {
     /// UV por esquina de cara; `list` son los triángulos y `values` sus UV.
     CornerUvs,
     Subdivide,
-    /// `counts`: espejos X, Y y Z, niveles y copias; `numbers`: separación.
+    /// `counts`: espejos X, Y y Z, niveles y copias; `numbers`: separación. Lo demás
+    /// va en `list` y `values`, en el orden de `More` en `geometry.zig`.
     Modify,
     /// `counts`: forma y divisiones; `numbers`: medidas.
     Primitive,
@@ -42,6 +43,11 @@ pub enum Op {
     Unwrap,
     /// `values`: las UV de las esquinas de las caras de `list`.
     Project,
+    /// Dos cuerpos seguidos en una malla. `counts`: sumar, restar o lo común, y los
+    /// puntos y las caras del primero. `number`: aristas que no cierran.
+    Solid,
+    /// Como `Finish` sin sacar los triángulos: `number` es 1 si siguen siendo los de `list`.
+    Still,
 }
 
 pub const CUBE: u32 = 0;
@@ -128,6 +134,7 @@ unsafe extern "C" {
     fn edilpir_vertex_normals(
         positions: *const Point, count: usize, triangles: *const [u32; 3], triangle_count: usize, out: *mut Point,
     );
+    fn edilpir_unique(keys: *const [u32; 3], count: usize, out: *mut u32, firsts: *mut u32) -> usize;
     fn edilpir_uv_plane(corners: *const [Point; 3], uvs: *const [Uv; 3], out: *mut [[f32; 4]; 2]) -> bool;
     fn edilpir_rotation(angles: *const Point, out: *mut Columns);
     fn edilpir_euler(matrix: *const Columns, out: *mut Point);
@@ -246,6 +253,22 @@ pub fn vertex_normals(positions: &[Point], triangles: &[[u32; 3]], out: &mut [Po
         let (p, t) = (positions.as_ptr(), triangles.as_ptr());
         edilpir_vertex_normals(p, positions.len(), t, triangles.len(), out.as_mut_ptr());
     }
+}
+
+/// Numera claves: las iguales reciben el mismo número, por orden de aparición. Devuelve
+/// el de cada una y, por número, cuál fue la primera.
+pub fn unique(keys: &[[u32; 3]]) -> (Vec<u32>, Vec<u32>) {
+    let count = keys.len();
+    assert!(count < NONE as usize);
+    let (mut out, mut firsts) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    // SAFETY: hay sitio para todas; el núcleo escribe un número por clave y dice cuántas
+    // primeras ha puesto.
+    unsafe {
+        let used = edilpir_unique(keys.as_ptr(), count, out.as_mut_ptr(), firsts.as_mut_ptr());
+        out.set_len(count);
+        firsts.set_len(used);
+    }
+    (out, firsts)
 }
 
 /// U y V como función de la posición dentro de un triángulo: tres factores y un

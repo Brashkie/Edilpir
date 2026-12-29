@@ -374,11 +374,19 @@ export fn edilpir_through(
     const inf = std.math.inf(f32);
     // Lo más cercano por delante y por detrás de la superficie: [entra, sale].
     var best: [2][2]f32 = .{ .{ inf, inf }, .{ inf, inf } };
+    var low: V = splat(inf);
+    var high: V = splat(-inf);
+    for (triangles[0..triangle_count]) |t| for (t) |i| {
+        low = @min(low, @as(V, positions[i]));
+        high = @max(high, @as(V, positions[i]));
+    };
+    const reach = 3e-4 * m.length(high - low) / @max(m.length(d), 1e-30);
     // La segunda vuelta busca la salida, ya con la entrada decidida.
     for (0..2) |round| {
         const start = @min(best[0][0], best[0][1]);
         if (round == 1 and start == inf) return false;
-        const from = if (round == 0) 0 else start * 1.0001;
+        // Con el ojo muy lejos cuenta el tamaño de la malla, no la distancia.
+        const from = if (round == 0) 0 else start + @min(start * 1e-4, reach);
         for (triangles[0..triangle_count]) |t| {
             const a: V = positions[t[0]];
             const e1 = @as(V, positions[t[1]]) - a;

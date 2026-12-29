@@ -18,6 +18,8 @@ comptime {
     _ = @import("bars.zig");
     _ = @import("bvh.zig");
     _ = @import("sculpt.zig");
+    _ = @import("solid.zig");
+    _ = @import("sky.zig");
     _ = @import("skeleton.zig");
     _ = @import("side.zig");
     _ = @import("physics.zig");
@@ -27,5 +29,6 @@ comptime {
     _ = @import("select.zig");
     _ = @import("timeline.zig");
     _ = @import("ui.zig");
+    _ = @import("unique.zig");
     _ = @import("view.zig");
 }

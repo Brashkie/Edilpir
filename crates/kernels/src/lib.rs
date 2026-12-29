@@ -6,11 +6,13 @@
 pub mod bvh;
 pub mod files;
 pub mod geometry;
+pub mod obj;
 pub mod physics;
 pub mod raster;
 pub mod sculpt;
 pub mod select;
 pub mod skeleton;
+pub mod sky;
 pub mod tasks;
 pub mod view;
 
@@ -98,7 +100,7 @@ pub struct Lamp {
     pub e1: [f32; 3],
     pub e2: [f32; 3],
     /// Probabilidad de elegir este o uno anterior.
-    pub until: f32,
+    pub until: u32,
     pub instance: u32,
     pub triangle: u32,
 }
@@ -276,7 +278,7 @@ mod tests {
                 .spawn();
             (file, child.expect("Zig"))
         };
-        for (file, child) in ["raster.zig", "sculpt.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
+        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "sculpt.zig", "files.zig", "skeleton.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
         }

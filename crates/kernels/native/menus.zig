@@ -117,7 +117,12 @@ const on_objects = transforms ++ [_]Command{
     line,
     .{ .name = "Duplicar", .icon = .copy, .order = .duplicate, .keys = "Mayús D" },
     .{ .name = "Subdividir", .icon = .grid, .order = .subdivide },
+    .{ .name = "Aplicar escala", .icon = .scale, .order = .apply_scale, .keys = "Ctrl A" },
     .{ .name = "Poner clave", .icon = .key, .order = .insert_key, .keys = "I" },
+    line,
+    .{ .name = "Unir sólidos", .icon = .join, .order = .solid, .value = 0, .keys = "Ctrl +" },
+    .{ .name = "Restar sólidos", .icon = .subtract, .order = .solid, .value = 1, .keys = "Ctrl -" },
+    .{ .name = "Dejar lo común", .icon = .common, .order = .solid, .value = 2 },
     line,
     .{ .name = "Todo o nada", .icon = .all, .order = .select_all, .keys = "A" },
     box,
@@ -195,6 +200,7 @@ pub const modes = [_]Command{
 pub const live: Command = .{ .name = "Render en vivo", .icon = .light, .order = .live, .keys = "V" };
 pub const denoise: Command = .{ .name = "Quitar ruido", .icon = .clean, .order = .denoise };
 pub const timeline: Command = .{ .name = "Animación", .icon = .film, .order = .timeline };
+pub const split: Command = .{ .name = "Cuatro vistas", .icon = .panes, .order = .split, .keys = "Q" };
 
 pub const sides = [_]Command{
     .{ .name = "Vista frontal", .order = .look, .value = 0, .keys = "Num 1" },
@@ -211,6 +217,8 @@ const seeing = [_]Command{
     .{ .name = "Reproducir o parar", .icon = .play, .order = .play, .keys = "Espacio" },
     line,
     .{ .name = "Encuadrar", .icon = .frame, .order = .focus, .keys = "F" },
+    .{ .name = "Vista ortográfica", .icon = .cube, .order = .flat, .keys = "Num 5" },
+    split,
 } ++ sides;
 
 /// Lo que se puede hacer con lo elegido.
@@ -257,6 +265,8 @@ pub fn isOn(c: Command, g: *const Given) bool {
         .denoise => g.denoise,
         .timeline => g.timeline,
         .box => g.boxing,
+        .flat => g.flat,
+        .split => g.split,
         .mode => c.value == @intFromEnum(g.mode),
         .task => c.value == @intFromEnum(g.task),
         else => false,

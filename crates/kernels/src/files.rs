@@ -6,10 +6,10 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 
 /// Memoria de una respuesta del núcleo.
-struct Arena(*mut c_void);
+pub(crate) struct Arena(*mut c_void);
 
 impl Arena {
-    fn new(arena: *mut c_void) -> Arena {
+    pub(crate) fn new(arena: *mut c_void) -> Arena {
         assert!(!arena.is_null(), "sin memoria");
         Arena(arena)
     }
@@ -248,6 +248,14 @@ pub struct Object<'a> {
     pub smoothing: u32,
     pub count: u32,
     pub offset: [f32; 3],
+    pub round: f32,
+    pub steps: u32,
+    pub thick: f32,
+    pub axis: u32,
+    pub twist: f32,
+    pub taper: f32,
+    pub ring: u32,
+    pub radius: f32,
     pub mapped: u32,
     /// Relieve, rugosidad y metal.
     pub maps: [u32; 3],

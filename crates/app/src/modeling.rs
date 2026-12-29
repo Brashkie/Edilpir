@@ -15,12 +15,12 @@ use std::sync::Arc;
 pub use edilpir_kernels::select::Mode;
 
 /// Por encima, cada operación dejaría de ser interactiva.
-pub const MAX_FACES: usize = 300_000;
+pub const MAX_FACES: usize = 1_000_000;
 
 /// Elementos del modo en el que se está, en orden: vértices, caras, o aristas con sus
 /// dos vértices.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Selection(Vec<u32>);
+pub struct Selection(pub(crate) Vec<u32>);
 
 impl Selection {
     fn of(mut items: Vec<u32>) -> Selection {
@@ -77,16 +77,6 @@ fn sides(face: &[u32]) -> impl Iterator<Item = Edge> {
     face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| edge(a, b))
 }
 
-fn marks(list: Vec<edilpir_kernels::raster::Mark>) -> Vec<Mark> {
-    let mark = |m: edilpir_kernels::raster::Mark| Mark {
-        from: Vec3::from_array(m.from),
-        to: Vec3::from_array(m.to),
-        color: m.color,
-        width: m.width,
-    };
-    list.into_iter().map(mark).collect()
-}
-
 impl EditState {
     pub fn new(id: ObjectId, source: &Arc<Mesh>) -> Result<EditState, String> {
         if source.face_count() > MAX_FACES {
@@ -138,7 +128,7 @@ impl EditState {
     /// Cambia solo posiciones, sin rehacer la lista de aristas.
     pub fn place(&mut self, moved: impl Iterator<Item = (u32, Vec3)>) -> Result<Arc<Mesh>, String> {
         moved.for_each(|(v, p)| self.mesh.positions[v as usize] = p);
-        self.source = Arc::new(self.mesh.to_mesh()?);
+        self.source = Arc::new(self.mesh.moved(&self.source)?);
         Ok(self.source.clone())
     }
 
@@ -239,8 +229,8 @@ impl EditState {
     }
 
     /// Marcas para saber qué elementos del modo actual se ven.
-    pub fn probes(&self, to_world: &Affine) -> Vec<Mark> {
-        marks(self.model(to_world).probes(self.mode))
+    pub fn probes(&self, to_world: &Affine, list: &mut Vec<Mark>) {
+        Mark::fill(list, |list| self.model(to_world).probes(self.mode, list))
     }
 
     /// Selecciona los elementos de `probes` que se ven y están en un recuadro de la
@@ -254,7 +244,8 @@ impl EditState {
         area: [f32; 4],
         add: bool,
     ) {
-        let probes = self.model(to_world).probes(self.mode);
+        let mut probes = Vec::new();
+        self.model(to_world).probes(self.mode, &mut probes);
         let mut numbers = if add { self.chosen_as(self.mode) } else { Vec::new() };
         numbers.extend(select::inside(self.mode, &probes, seen, &native(camera), size.into(), area));
         self.selection = self.items(Selection::of(numbers).0);
@@ -283,7 +274,7 @@ impl EditState {
     }
 
     /// Lo que se dibuja encima de la malla.
-    pub fn marks(&self, to_world: &Affine) -> Vec<Mark> {
-        marks(self.model(to_world).marks(&self.chosen()))
+    pub fn marks(&self, to_world: &Affine, list: &mut Vec<Mark>) {
+        Mark::fill(list, |list| self.model(to_world).marks(&self.chosen(), list))
     }
 }

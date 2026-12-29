@@ -51,6 +51,14 @@ pub struct Shape {
     pub selected: u32,
 }
 
+// SAFETY: solo se siguen los punteros en `Raster::render`, que exige que sean
+// válidos; hasta entonces son números.
+unsafe impl Send for Shape {}
+unsafe impl Sync for Shape {}
+// SAFETY: como `Shape`.
+unsafe impl Send for Level {}
+unsafe impl Sync for Level {}
+
 /// Línea o punto sobre la imagen, oculto por lo que tenga delante.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]

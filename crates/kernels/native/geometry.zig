@@ -10,6 +10,8 @@
 const std = @import("std");
 const m = @import("math.zig");
 const Plane = @import("plane.zig").Plane;
+const memory = @import("memory.zig");
+const tasks = @import("tasks.zig");
 
 const V = m.V;
 const P = m.P;
@@ -68,6 +70,8 @@ const Op = enum(u32) {
     unfold_flat,
     unwrap,
     project,
+    solid,
+    still,
     _,
 };
 
@@ -197,9 +201,13 @@ fn run(w: *Work, in: *const Input, out: *Output) Error!void {
     const faces = mesh.ends.len;
     switch (@as(Op, @enumFromInt(in.op))) {
         .finish => return finish(w, mesh, in.ends.len > 0, out),
+        .still => {
+            try measured(w, mesh, out);
+            out.number = @intFromBool(still(mesh, list));
+        },
         .corner_uvs => out.uvs = .of(try cornerUvs(w, mesh, list, in.values.get())),
         .subdivide => return finishNew(w, try subdivide(w, mesh), out),
-        .modify => return finishNew(w, try modify(w, mesh, in.counts, in.numbers[0..3].*), out),
+        .modify => return finishNew(w, try modify(w, mesh, in.counts, in.numbers[0..3].*, list, in.values.get()), out),
         .primitive => {
             const built = try primitive(w, in.counts[0], in.numbers[0], in.numbers[1], in.counts[1], in.counts[2]);
             return finishNew(w, built, out);
@@ -214,7 +222,12 @@ fn run(w: *Work, in: *const Input, out: *Output) Error!void {
             out.put(try extrudeEdges(w, mesh, try pairs(w, mesh, list), &lines));
             out.picked = .of(@ptrCast(lines.items));
         },
-        .inset => out.put(try inset(w, mesh, try region(w, list, faces), in.numbers[0])),
+        .inset => {
+            const chosen = try region(w, list, faces);
+            if (in.counts[0] == 0) {
+                out.put(try inset(w, mesh, chosen, in.numbers[0]));
+            } else out.positions = .of(try insetPoints(w, mesh, chosen, in.numbers[0]));
+        },
         .bevel => {
             out.put(try bevel(w, mesh, try pairs(w, mesh, list), in.numbers[0], @max(in.counts[0], 1)));
             out.number = @intCast(faces);
@@ -283,6 +296,7 @@ fn run(w: *Work, in: *const Input, out: *Output) Error!void {
             }
             out.uvs = .of(uvs);
         },
+        .solid => return finishNew(w, try solid(w, mesh, in.counts[0], in.counts[1], in.counts[2], &out.number), out),
         _ => return w.fail("operación desconocida"),
     }
 }
@@ -340,9 +354,16 @@ const View = struct {
         const corners = in.corners.get();
         var ends = in.ends.get();
         const uvs = in.uvs.get();
-        var top: u32 = 0;
-        for (corners) |v| top = @max(top, v);
-        if (corners.len > 0 and top >= positions.len) return w.fail("una cara usa un vértice inexistente");
+        const Top = struct { corners: []const u32, tops: [tasks.most_parts]u32 = @splat(0) };
+        var top: Top = .{ .corners = corners };
+        tasks.split(tasks.Pool.shared(), corners.len, 1 << 17, &top, struct {
+            fn part(c: *Top, i: usize, from: usize, to: usize) void {
+                var own: u32 = 0;
+                for (c.corners[from..to]) |v| own = @max(own, v);
+                c.tops[i] = own;
+            }
+        }.part);
+        if (corners.len > 0 and std.mem.max(u32, &top.tops) >= positions.len) return w.fail("una cara usa un vértice inexistente");
         if (uvs.len != 0 and uvs.len != corners.len) return w.fail("el número de UV no corresponde a la malla");
         if (corners.len > none / 2 or positions.len > none / 2) return w.fail("la malla es demasiado grande");
         if (ends.len == 0) {
@@ -351,13 +372,20 @@ const View = struct {
             for (own, 1..) |*end, i| end.* = @intCast(i * 3);
             ends = own;
         } else {
-            var start_: u32 = 0;
-            var good = true;
-            for (ends) |end| {
-                good = good and end >= start_ +| 3;
-                start_ = end;
-            }
-            if (!good or start_ != corners.len) return w.fail("las caras no son válidas");
+            const Order = struct { ends: []const u32, bad: std.atomic.Value(bool) = .init(false) };
+            var order: Order = .{ .ends = ends };
+            tasks.split(tasks.Pool.shared(), ends.len, 1 << 16, &order, struct {
+                fn part(c: *Order, _: usize, from: usize, to: usize) void {
+                    var start_ = if (from == 0) 0 else c.ends[from - 1];
+                    var good = true;
+                    for (c.ends[from..to]) |end| {
+                        good = good and end >= start_ +| 3;
+                        start_ = end;
+                    }
+                    if (!good) c.bad.store(true, .monotonic);
+                }
+            }.part);
+            if (order.bad.raw or ends[ends.len - 1] != corners.len) return w.fail("las caras no son válidas");
         }
         return .{ .positions = positions, .corners = corners, .ends = ends, .uvs = uvs };
     }
@@ -620,7 +648,33 @@ fn newellOf(points: []const V) V {
 }
 
 fn extent(positions: []const P, low: *P, high: *P) usize {
+    const Context = struct {
+        positions: []const P,
+        lows: [tasks.most_parts]P = undefined,
+        highs: [tasks.most_parts]P = undefined,
+        good: [tasks.most_parts]usize = @splat(0),
+        ends: [tasks.most_parts]usize = @splat(0),
+
+        fn part(c: *@This(), i: usize, from: usize, to: usize) void {
+            c.good[i] = from + extentOf(c.positions[from..to], &c.lows[i], &c.highs[i]);
+            c.ends[i] = to;
+        }
+    };
     if (positions.len == 0) return 0;
+    var c: Context = .{ .positions = positions };
+    const grain = 1 << 16;
+    tasks.split(tasks.Pool.shared(), positions.len, grain, &c, Context.part);
+    low.* = c.lows[0];
+    high.* = c.highs[0];
+    for (0..tasks.parts(positions.len, grain)) |i| {
+        if (c.good[i] < c.ends[i]) return c.good[i];
+        low.* = @min(@as(V, low.*), @as(V, c.lows[i]));
+        high.* = @max(@as(V, high.*), @as(V, c.highs[i]));
+    }
+    return positions.len;
+}
+
+fn extentOf(positions: []const P, low: *P, high: *P) usize {
     var lo: V = positions[0];
     var hi = lo;
     for (positions, 0..) |p, i| {
@@ -692,6 +746,30 @@ fn triangulate(a: Allocator, positions: []const P, face: []const u32, scratch: *
     out[done] = scratch.items[0..3].*;
 }
 
+/// Los triángulos de todas las caras, en orden, como sitios en `corners`.
+fn triangulated(a: Allocator, mesh: View) Error![][3]u32 {
+    const triangles = try a.alloc([3]u32, mesh.corners.len - 2 * mesh.ends.len);
+    const Context = struct { mesh: View, triangles: [][3]u32, failed: std.atomic.Value(bool) = .init(false) };
+    var context: Context = .{ .mesh = mesh, .triangles = triangles };
+    tasks.split(tasks.Pool.shared(), mesh.ends.len, 2048, &context, struct {
+        fn part(c: *Context, _: usize, from: usize, to: usize) void {
+            var scratch: List(u32) = .empty;
+            defer scratch.deinit(memory.a);
+            for (from..to) |f| {
+                const face = c.mesh.face(f);
+                const first = c.mesh.start(f);
+                // Cada cara de `n` lados da `n - 2`: se sabe dónde van sin contar las demás.
+                const own = c.triangles[first - 2 * f ..][0 .. face.len - 2];
+                triangulate(memory.a, c.mesh.positions, face, &scratch, own) catch return c.failed.store(true, .monotonic);
+                for (own) |*t| for (t) |*v| {
+                    v.* = @intCast(first + std.mem.indexOfScalar(u32, face, v.*).?);
+                };
+            }
+        }
+    }.part);
+    return if (context.failed.raw) error.OutOfMemory else triangles;
+}
+
 fn finiteUvs(uvs: []const Uv) bool {
     for (uvs) |uv| if (!std.math.isFinite(uv[0]) or !std.math.isFinite(uv[1])) return false;
     return true;
@@ -702,12 +780,40 @@ fn finishNew(w: *Work, mesh: View, out: *Output) Error!void {
     return finish(w, mesh, true, out);
 }
 
-/// Comprueba la malla, mide su caja y reparte sus caras en triángulos.
-fn finish(w: *Work, mesh: View, split: bool, out: *Output) Error!void {
+/// Si las caras se siguen repartiendo en los mismos triángulos, que son los de `list`.
+fn still(mesh: View, list: []const u32) bool {
+    if (list.len != (mesh.corners.len - 2 * mesh.ends.len) * 3) return false;
+    const Context = struct { mesh: View, old: [*]const [3]u32, changed: std.atomic.Value(bool) = .init(false) };
+    var context: Context = .{ .mesh = mesh, .old = @ptrCast(list.ptr) };
+    tasks.split(tasks.Pool.shared(), mesh.ends.len, 2048, &context, struct {
+        fn part(c: *Context, _: usize, from: usize, to: usize) void {
+            var scratch: List(u32) = .empty;
+            defer scratch.deinit(memory.a);
+            var new: List([3]u32) = .empty;
+            defer new.deinit(memory.a);
+            for (from..to) |f| {
+                const face = c.mesh.face(f);
+                new.resize(memory.a, face.len - 2) catch return c.changed.store(true, .monotonic);
+                triangulate(memory.a, c.mesh.positions, face, &scratch, new.items) catch return c.changed.store(true, .monotonic);
+                for (new.items, c.old[c.mesh.start(f) - 2 * f ..][0..new.items.len]) |a, b| {
+                    if (a[0] != b[0] or a[1] != b[1] or a[2] != b[2]) return c.changed.store(true, .monotonic);
+                }
+            }
+        }
+    }.part);
+    return !context.changed.raw;
+}
+
+fn measured(w: *Work, mesh: View, out: *Output) Error!void {
     const bad = extent(mesh.positions, &out.low, &out.high);
     if (bad < mesh.positions.len) {
         return w.fail(try std.fmt.allocPrint(w.a, "el vértice {d} no es finito", .{bad}));
     }
+}
+
+/// Comprueba la malla, mide su caja y reparte sus caras en triángulos.
+fn finish(w: *Work, mesh: View, split: bool, out: *Output) Error!void {
+    try measured(w, mesh, out);
     if (!finiteUvs(mesh.uvs)) return w.fail("hay UV no finitas");
     if (!split) return;
     if (mesh.onlyTriangles()) {
@@ -715,21 +821,20 @@ fn finish(w: *Work, mesh: View, split: bool, out: *Output) Error!void {
         out.triangle_uvs = .of(@ptrCast(mesh.uvs));
         return;
     }
-    const triangles = try w.a.alloc([3]u32, mesh.corners.len - 2 * mesh.ends.len);
+    const triangles = try triangulated(w.a, mesh);
     const uvs = try w.a.alloc([3]Uv, if (mesh.uvs.len > 0) triangles.len else 0);
-    var scratch: List(u32) = .empty;
-    var done: usize = 0;
-    for (0..mesh.ends.len) |f| {
-        const face = mesh.face(f);
-        const own = triangles[done..][0 .. face.len - 2];
-        try triangulate(w.a, mesh.positions, face, &scratch, own);
-        if (uvs.len > 0) {
-            for (own, uvs[done..][0..own.len]) |t, *o| {
-                for (t, o) |v, *uv| uv.* = mesh.uv(f)[std.mem.indexOfScalar(u32, face, v).?];
+    const Context = struct { mesh: View, triangles: [][3]u32, uvs: [][3]Uv };
+    // De sitios en `corners` a vértices.
+    tasks.split(tasks.Pool.shared(), triangles.len, 1 << 14, Context{ .mesh = mesh, .triangles = triangles, .uvs = uvs }, struct {
+        fn part(c: Context, _: usize, from: usize, to: usize) void {
+            if (c.uvs.len > 0) for (c.triangles[from..to], c.uvs[from..to]) |t, *o| {
+                o.* = .{ c.mesh.uvs[t[0]], c.mesh.uvs[t[1]], c.mesh.uvs[t[2]] };
+            };
+            for (c.triangles[from..to]) |*t| {
+                t.* = .{ c.mesh.corners[t[0]], c.mesh.corners[t[1]], c.mesh.corners[t[2]] };
             }
         }
-        done += own.len;
-    }
+    }.part);
     out.triangles = .of(triangles);
     out.triangle_uvs = .of(uvs);
 }
@@ -823,31 +928,62 @@ fn inward(mesh: View, face: []const u32, i: usize, normal: V, amount: f32) V {
     return p + cross(normal, to_after) * splat(amount);
 }
 
+/// Esquinas de las caras que se crean dentro de otras, a la distancia indicada de sus
+/// lados.
+fn insetPoints(w: *Work, old: View, chosen: []const u32, wanted: f32) Error![]const P {
+    const starts = try w.a.alloc(u32, chosen.len);
+    var used: u32 = 0;
+    for (chosen, starts) |f, *first| {
+        first.* = used;
+        used += @intCast(old.face(f).len);
+    }
+    const context: Insetting = .{ .old = old, .chosen = chosen, .starts = starts, .points = try w.a.alloc(P, used), .wanted = wanted };
+    tasks.split(tasks.Pool.shared(), chosen.len, 2048, context, Insetting.part);
+    return context.points;
+}
+
+const Insetting = struct {
+    old: View,
+    chosen: []const u32,
+    starts: []const u32,
+    points: []P,
+    wanted: f32,
+
+    fn part(c: Insetting, _: usize, from: usize, to: usize) void {
+        const old = c.old;
+        for (c.chosen[from..to], c.starts[from..to]) |f, first| {
+            const face = old.face(f);
+            const normal = normalize(newell(old.positions, face));
+            var center = m.zero;
+            for (face) |v| center += old.at(v);
+            center *= splat(1.0 / @as(f32, @floatFromInt(face.len)));
+            // Más allá del centro la cara se daría la vuelta.
+            var reach = std.math.inf(f32);
+            for (face, 0..) |v, i| {
+                const direction = normalize(old.at(after(face, i)) - old.at(v));
+                reach = @min(reach, length(cross(center - old.at(v), direction)));
+            }
+            const amount = @min(@max(c.wanted, 0), reach * 0.95);
+            for (c.points[first..][0..face.len], 0..) |*p, i| p.* = inward(old, face, i, normal, amount);
+        }
+    }
+};
+
 /// Crea dentro de cada cara otra a la distancia indicada de sus lados.
 fn inset(w: *Work, old: View, chosen: []const u32, wanted: f32) Error!View {
-    const total = cornerCount(old, chosen);
-    var new = try copied(w, old, total, total, total * 4);
+    const points = try insetPoints(w, old, chosen, wanted);
+    var new = try copied(w, old, points.len, points.len, points.len * 4);
+    var first: u32 = @intCast(old.positions.len);
+    new.positions.appendSliceAssumeCapacity(points);
     for (chosen) |f| {
         const face = old.face(f);
-        const normal = normalize(newell(old.positions, face));
-        var center = m.zero;
-        for (face) |v| center += old.at(v);
-        center *= splat(1.0 / @as(f32, @floatFromInt(face.len)));
-        // Más allá del centro la cara se daría la vuelta.
-        var reach = std.math.inf(f32);
-        for (face, 0..) |v, i| {
-            const direction = normalize(old.at(after(face, i)) - old.at(v));
-            reach = @min(reach, length(cross(center - old.at(v), direction)));
-        }
-        const amount = @min(@max(wanted, 0), reach * 0.95);
-        const first: u32 = @intCast(new.positions.items.len);
-        const inner = new.corners.items[old.start(f)..old.ends[f]];
-        for (inner, 0..) |*slot, i| slot.* = try new.add(inward(old, face, i, normal, amount));
         const n: u32 = @intCast(face.len);
+        for (new.corners.items[old.start(f)..old.ends[f]], first..) |*slot, i| slot.* = @intCast(i);
         for (face, 0..) |v, i| {
             const at: u32 = @intCast(i);
             try new.push(&.{ v, after(face, i), first + (at + 1) % n, first + at });
         }
+        first += n;
     }
     return carry(w, old, &new, .{ .count = old.ends.len });
 }
@@ -1821,9 +1957,14 @@ fn unfoldMissing(w: *Work, mesh: View, uvs: []Uv, missing: []bool) Error!void {
 fn unfoldFlat(w: *Work, mesh: View) Error![]Uv {
     const uvs = try w.a.dupe(Uv, mesh.uvs);
     const missing = try flags(w.a, mesh.ends.len);
-    for (missing, 0..) |*miss, f| {
-        miss.* = length(mesh.normal(f)) > 0 and @abs(uvArea(mesh.uv(f))) < 1e-9;
-    }
+    const Context = struct { mesh: View, missing: []bool };
+    tasks.split(tasks.Pool.shared(), missing.len, 4096, Context{ .mesh = mesh, .missing = missing }, struct {
+        fn part(c: Context, _: usize, from: usize, to: usize) void {
+            for (c.missing[from..to], from..) |*miss, f| {
+                miss.* = @abs(uvArea(c.mesh.uv(f))) < 1e-9 and length(c.mesh.normal(f)) > 0;
+            }
+        }
+    }.part);
     try unfoldMissing(w, mesh, uvs, missing);
     return uvs;
 }
@@ -2214,24 +2355,54 @@ const limit = 4_000_000;
 /// Parte del tamaño a la que un vértice cuenta como pegado al plano del espejo.
 const weld = 1e-5;
 
-/// Espejos en X, Y y Z, niveles de suavizado y copias, en ese orden. Falla, sin
-/// gastar memoria, si el resultado sería demasiado grande.
-fn modify(w: *Work, start: View, counts: [5]u32, offset: V) Error!View {
+/// Lo que va en `list` y en `values`: tramos del redondeo, eje y copias en corona;
+/// ancho del redondeo, grosor, giro, afinado y radio de la corona.
+const More = struct { steps: u32 = 1, axis: u32 = 1, ring: u32 = 1, round: f32 = 0, thick: f32 = 0, twist: f32 = 0, taper: f32 = 0, radius: f32 = 0 };
+
+/// Espejos en X, Y y Z, redondeo, niveles de suavizado, grosor, torsión y afinado,
+/// copias en fila y en corona, en ese orden. Falla, sin gastar memoria, si el resultado
+/// sería demasiado grande.
+fn modify(w: *Work, start: View, counts: [5]u32, offset: V, list: []const u32, values: []const f32) Error!View {
+    var more: More = .{};
+    if (list.len == 3 and values.len == 5) {
+        for (values) |v| if (!std.math.isFinite(v)) return w.fail("los valores no son válidos");
+        more = .{
+            .steps = std.math.clamp(list[0], 1, 16),
+            .axis = @min(list[1], 2),
+            .ring = list[2],
+            .round = values[0],
+            .thick = values[1],
+            .twist = values[2],
+            .taper = std.math.clamp(values[3], -0.99, 0.99),
+            .radius = values[4],
+        };
+    }
+
     var mesh = start;
     for (counts[0..3], 0..) |on, axis| {
         if (on == 0) continue;
         try room(w, mesh, 2);
         mesh = try mirrored(w, mesh, axis);
     }
+    if (more.round > 0) mesh = try rounded(w, mesh, more.round, more.steps);
     for (0..counts[3]) |_| {
         try room(w, mesh, 4);
         mesh = try subdivide(w, mesh);
         // Sin caras, subdividir más veces no cambia nada.
         if (mesh.ends.len == 0) break;
     }
+    if (more.thick != 0) {
+        try room(w, mesh, 4);
+        mesh = try thickened(w, mesh, more.thick);
+    }
+    if (more.twist != 0 or more.taper != 0) mesh = try bent(w, mesh, more.axis, more.twist, more.taper);
     if (counts[4] > 1) {
         try room(w, mesh, counts[4]);
         mesh = try repeated(w, mesh, counts[4], offset);
+    }
+    if (more.ring > 1) {
+        try room(w, mesh, more.ring);
+        mesh = try ringed(w, mesh, more.ring, more.radius);
     }
     return mesh;
 }
@@ -2339,6 +2510,161 @@ fn repeated(w: *Work, mesh: View, count: usize, offset: V) Error!View {
     }
     var view = new.view();
     view.uvs = uvs;
+    return view;
+}
+
+/// Bisela las aristas que forman esquina. Las que tocan un borde abierto se dejan.
+fn rounded(w: *Work, mesh: View, width: f32, segments: u32) Error!View {
+    const sides = try Sides.single(w, mesh);
+    const open = try flags(w.a, mesh.positions.len);
+    for (0..mesh.positions.len) |i| {
+        const v: u32 = @intCast(i);
+        for (sides.of(v)) |s| if (sides.find(s.to, v).len == 0) {
+            open[v] = true;
+            open[s.to] = true;
+        };
+    }
+    const normals = try w.a.alloc(P, mesh.ends.len);
+    for (normals, 0..) |*n, f| n.* = normalize(mesh.normal(f));
+    var chosen: List(u64) = .empty;
+    for (0..mesh.positions.len) |i| {
+        const v: u32 = @intCast(i);
+        for (sides.of(v)) |s| {
+            if (s.to < v or open[v] or open[s.to]) continue;
+            const other = sides.find(s.to, v)[0];
+            // Más de 30 grados.
+            if (dot(@as(V, normals[s.face]), @as(V, normals[other.face])) < 0.866) try chosen.append(w.a, key(v, s.to));
+        }
+    }
+    if (chosen.items.len == 0) return mesh;
+    const parts = @as(usize, segments) * (2 * segments + 1);
+    if (chosen.items.len *| parts > limit) return w.fail("El redondeo tendría demasiados triángulos");
+    std.sort.pdq(u64, chosen.items, {}, std.sort.asc(u64));
+    return bevel(w, mesh, chosen.items, width, segments);
+}
+
+/// Da grosor hacia dentro, o hacia fuera si es negativo: añade la otra cara y cierra
+/// los bordes abiertos.
+fn thickened(w: *Work, mesh: View, amount: f32) Error!View {
+    const a = w.a;
+    const own: u32 = @intCast(mesh.positions.len);
+    const sides = try Sides.init(a, mesh, null, true);
+    const normals = try a.alloc(P, mesh.ends.len);
+    const ways = try a.alloc(P, own);
+    @memset(ways, .{ 0, 0, 0 });
+    for (normals, 0..) |*n, f| {
+        n.* = normalize(mesh.normal(f));
+        for (mesh.face(f)) |v| ways[v] = @as(V, ways[v]) + @as(V, n.*);
+    }
+    // Para que las paredes tengan el grosor pedido hay que alejarse más en las esquinas.
+    const reach = try a.alloc(f32, own);
+    @memset(reach, 1);
+    for (ways) |*way| way.* = normalize(way.*);
+    for (normals, 0..) |n, f| {
+        for (mesh.face(f)) |v| reach[v] = @min(reach[v], @max(dot(@as(V, ways[v]), @as(V, n)), 0.25));
+    }
+    var new = try Build.init(a, own * 2, mesh.ends.len * 2, mesh.corners.len * 2);
+    new.positions.appendSliceAssumeCapacity(mesh.positions);
+    for (mesh.positions, ways, reach) |p, way, r| {
+        new.positions.appendAssumeCapacity(@as(V, p) - @as(V, way) * splat(amount / r));
+    }
+    var uvs: List(Uv) = .empty;
+    const mapped = mesh.uvs.len > 0;
+    // Hacia fuera, la que mira hacia fuera es la nueva.
+    for ([2]bool{ amount < 0, amount > 0 }, [2]u32{ 0, own }) |turn, first| for (0..mesh.ends.len) |f| {
+        const face = mesh.face(f);
+        for (0..face.len) |i| {
+            const k = if (turn) face.len - 1 - i else i;
+            try new.corners.append(a, face[k] + first);
+            if (mapped) try uvs.append(a, mesh.uv(f)[k]);
+        }
+        try new.close();
+    };
+    for (0..mesh.ends.len) |f| {
+        const face = mesh.face(f);
+        for (face, 0..) |v, i| {
+            const next = after(face, i);
+            if (sides.find(next, v).len > 0) continue;
+            const wall = [4]u32{ next, v, v + own, next + own };
+            for (0..4) |k| {
+                const at = if (amount < 0) 3 - k else k;
+                try new.corners.append(a, wall[at]);
+                if (mapped) try uvs.append(a, mesh.uv(f)[if (wall[at] % own == v) i else if (i + 1 == face.len) 0 else i + 1]);
+            }
+            try new.close();
+        }
+    }
+    var view = new.view();
+    view.uvs = uvs.items;
+    if (mapped) view.uvs = try unfoldFlat(w, view);
+    return view;
+}
+
+/// Tuerce y afina a lo largo de un eje. En medio todo se queda como está.
+fn bent(w: *Work, mesh: View, axis: u32, twist: f32, taper: f32) Error!View {
+    var low: P = undefined;
+    var high: P = undefined;
+    if (extent(mesh.positions, &low, &high) < mesh.positions.len) return w.fail("hay vértices no finitos");
+    if (mesh.positions.len == 0 or !(high[axis] > low[axis])) return mesh;
+    const u = (axis + 1) % 3;
+    const v = (axis + 2) % 3;
+    const new = try w.a.dupe(P, mesh.positions);
+    for (new) |*p| {
+        const at = (p[axis] - low[axis]) / (high[axis] - low[axis]) - 0.5;
+        const size = 1 - taper * at * 2;
+        const c = @cos(twist * at) * size;
+        const s = @sin(twist * at) * size;
+        const x = p[u];
+        p[u] = x * c - p[v] * s;
+        p[v] = x * s + p[v] * c;
+    }
+    var view = mesh;
+    view.positions = new;
+    return view;
+}
+
+/// Copias repartidas en una vuelta alrededor del eje Y.
+fn ringed(w: *Work, mesh: View, count: u32, radius: f32) Error!View {
+    const view = try repeated(w, mesh, count, m.zero);
+    const own = mesh.positions.len;
+    const new = try w.a.dupe(P, view.positions);
+    for (0..count) |i| {
+        const turn = tau * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(count));
+        const c = @cos(turn);
+        const s = @sin(turn);
+        for (new[own * i ..][0..own]) |*p| {
+            const x = p[0] + radius;
+            p.* = .{ x * c + p[2] * s, p[1], p[2] * c - x * s };
+        }
+    }
+    var out = view;
+    out.positions = new;
+    return out;
+}
+
+// ------------------------------------------------------------------ sólidos
+
+/// Suma, resta o parte común de dos cuerpos que vienen seguidos en la misma malla. Del
+/// primero son los primeros puntos y caras. En `open` deja las aristas que no cierran.
+fn solid(w: *Work, mesh: View, how: u32, own_points: u32, own_faces: u32, open: *u32) Error!View {
+    if (how > 2 or own_points > mesh.positions.len or own_faces > mesh.ends.len) return w.fail("los cuerpos no son válidos");
+    try room(w, mesh, 2);
+    var low: P = undefined;
+    var high: P = undefined;
+    if (extent(mesh.positions, &low, &high) < mesh.positions.len) return w.fail("hay vértices no finitos");
+    const out = @import("solid.zig").solve(w.a, &.{
+        .positions = mesh.positions,
+        .corners = mesh.corners,
+        .ends = mesh.ends,
+        .uvs = mesh.uvs,
+        .triangles = try triangulated(w.a, mesh),
+        .own_points = own_points,
+        .own_faces = own_faces,
+        .how = @enumFromInt(how),
+    }, tasks.Pool.shared());
+    open.* = out.open;
+    var view: View = .{ .positions = out.positions, .corners = out.corners, .ends = out.ends, .uvs = out.uvs };
+    if (view.uvs.len > 0) view.uvs = try unfoldFlat(w, view);
     return view;
 }
 

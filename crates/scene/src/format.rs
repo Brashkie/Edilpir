@@ -174,6 +174,14 @@ fn encode(scene: &Scene) -> Vec<u8> {
                 smoothing: own.smooth,
                 count: own.count,
                 offset: own.offset.to_array(),
+                round: own.round,
+                steps: own.steps,
+                thick: own.thick,
+                axis: own.axis,
+                twist: own.twist,
+                taper: own.taper,
+                ring: own.ring,
+                radius: own.radius,
                 mapped: m.mapped as u32,
                 maps: maps[i],
                 relief: m.relief,
@@ -285,6 +293,14 @@ fn build(p: &Project) -> Result<Scene, String> {
             smooth: o.smoothing,
             count: o.count,
             offset: Vec3::from_array(o.offset),
+            round: o.round,
+            steps: o.steps,
+            thick: o.thick,
+            axis: o.axis,
+            twist: o.twist,
+            taper: o.taper,
+            ring: o.ring,
+            radius: o.radius,
         };
         let same = |t: &&Shared| *t.modifiers() == m && Arc::ptr_eq(t.base(), object.base());
         if let Some(twin) = done.iter().find(same) {
@@ -342,7 +358,7 @@ mod tests {
         let copy = torus.id;
         scene.duplicate(copy);
         let row = scene.objects[1].id;
-        let m = Modifiers { mirror: [true, false, true], smooth: 1, count: 3, ..Default::default() };
+        let m = Modifiers { mirror: [true, false, true], smooth: 1, count: 3, thick: 0.1, ring: 4, ..Default::default() };
         scene.get_mut(row).unwrap().set_modifiers(m).unwrap();
         scene.duplicate(row);
         let mut mapped = edilpir_geometry::EditMesh::from(&cube(1.0));

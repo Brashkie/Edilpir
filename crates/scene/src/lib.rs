@@ -212,6 +212,35 @@ impl Object {
         self.modify(self.base().clone(), modifiers)
     }
 
+    pub fn is_unscaled(&self) -> bool {
+        let s = self.transform.scale;
+        [s.x, s.y, s.z].iter().all(|s| s.abs() == 1.0)
+    }
+
+    /// Pasa la escala a la malla y a los huesos, que se ven igual. Los ejes reflejados
+    /// se quedan reflejados. Si falla, el objeto no cambia.
+    pub fn apply_scale(&mut self) -> Result<(), String> {
+        if !self.motion.is_empty() {
+            return Err("está animado; quita antes sus claves".into());
+        }
+        let s = self.transform.scale;
+        let by = |p: Vec3| vec3(p.x * s.x.abs(), p.y * s.y.abs(), p.z * s.z.abs());
+        let base = self.base.with_positions(self.base.positions().iter().map(|&p| by(p)).collect())?;
+        let old = self.bones.clone();
+        let mut bones = old.to_vec();
+        for bone in &mut bones {
+            (bone.head, bone.tail) = (by(bone.head), by(bone.tail));
+        }
+        let modifiers = Modifiers { offset: by(self.modifiers.offset), ..self.modifiers };
+        self.bones = Bones::from(bones);
+        if let Err(error) = self.modify(Arc::new(base), modifiers) {
+            self.bones = old;
+            return Err(error);
+        }
+        self.transform.scale = vec3(1f32.copysign(s.x), 1f32.copysign(s.y), 1f32.copysign(s.z));
+        Ok(())
+    }
+
     fn modify(&mut self, base: Arc<Mesh>, modifiers: Modifiers) -> Result<(), String> {
         let (posed, shown) = self.posed(&base);
         let mesh = if modifiers.is_active() { Arc::new(posed.modified(&modifiers)?) } else { posed };
@@ -228,6 +257,11 @@ impl Object {
             // La postura se le vuelve a dar a la malla nueva.
             let _ = self.modify(Arc::new(rest), Modifiers::default());
         }
+    }
+
+    /// Pone una malla ya terminada: los modificadores estaban en ella y se quitan.
+    pub fn replace_mesh(&mut self, mesh: Arc<Mesh>) -> Result<(), String> {
+        self.modify(mesh, Modifiers::default())
     }
 
     /// Color representativo, para lo que no necesita el dibujo.
@@ -316,7 +350,7 @@ pub struct Scene {
 
 impl PartialEq for Scene {
     fn eq(&self, o: &Scene) -> bool {
-        self.saves_like(o) && self.objects.iter().zip(&o.objects).all(|(a, b)| a == b)
+        self.saves_like(o) && (self.objects.is(&o.objects) || self.objects.iter().zip(&o.objects).all(|(a, b)| a == b))
     }
 }
 

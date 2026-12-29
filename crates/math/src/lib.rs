@@ -191,6 +191,14 @@ impl Affine {
     }
 }
 
+/// Primero `o` y luego `self`.
+impl Mul for Affine {
+    type Output = Affine;
+    fn mul(self, o: Affine) -> Affine {
+        Affine { x: self.vector(o.x), y: self.vector(o.y), z: self.vector(o.z), t: self.point(o.t) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

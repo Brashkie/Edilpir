@@ -64,8 +64,8 @@ const Lamp = extern struct {
     v0: [3]f32,
     e1: [3]f32,
     e2: [3]f32,
-    /// Probabilidad de elegir este o uno anterior.
-    until: f32,
+    /// Probabilidad de elegir este o uno anterior, en partes de 2^32.
+    until: u32,
     instance: u32,
     triangle: u32,
 };
@@ -325,11 +325,14 @@ const Random = struct {
 
     /// PCG32, en [0, 1).
     fn next(self: *Random) f32 {
+        return @as(f32, @floatFromInt(self.whole() >> 8)) * (1.0 / 16777216.0);
+    }
+
+    fn whole(self: *Random) u32 {
         const old = self.state;
         self.state = old *% 6364136223846793005 +% 1442695040888963407;
         const xored: u32 = @truncate(((old >> 18) ^ old) >> 27);
-        const bits = std.math.rotr(u32, xored, @as(u32, @intCast(old >> 59)));
-        return @as(f32, @floatFromInt(bits >> 8)) * (1.0 / 16777216.0);
+        return std.math.rotr(u32, xored, @as(u32, @intCast(old >> 59)));
     }
 };
 
@@ -608,19 +611,59 @@ const Spot = struct {
 
 // ----------------------------------------------------------------- material
 
+/// Parte de la luz que devuelve un espejo rugoso perfecto con un solo rebote entre sus
+/// microfacetas: por filas, la rugosidad, y por columnas, la raíz del coseno con el que se
+/// mira. La escribe `tools/metal.f90`.
+const returned = [16][16]f32{
+    .{ 0.9526, 0.9953, 0.9999, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 },
+    .{ 0.9953, 0.8921, 0.9646, 0.9928, 0.9979, 0.9992, 0.9998, 0.9999, 0.9999, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 },
+    .{ 0.9988, 0.9525, 0.8920, 0.9221, 0.9645, 0.9846, 0.9927, 0.9962, 0.9979, 0.9987, 0.9992, 0.9994, 0.9998, 0.9999, 1.0, 1.0 },
+    .{ 0.9995, 0.9771, 0.9239, 0.8907, 0.9046, 0.9374, 0.9634, 0.9788, 0.9872, 0.9918, 0.9944, 0.9960, 0.9970, 0.9976, 0.9981, 0.9983 },
+    .{ 0.9997, 0.9860, 0.9499, 0.9091, 0.8876, 0.8946, 0.9177, 0.9420, 0.9608, 0.9733, 0.9814, 0.9865, 0.9898, 0.9920, 0.9935, 0.9945 },
+    .{ 0.9998, 0.9896, 0.9632, 0.9282, 0.8970, 0.8815, 0.8848, 0.9011, 0.9215, 0.9403, 0.9551, 0.9660, 0.9736, 0.9789, 0.9827, 0.9853 },
+    .{ 0.9998, 0.9912, 0.9692, 0.9393, 0.9079, 0.8829, 0.8703, 0.8714, 0.8828, 0.8994, 0.9167, 0.9322, 0.9449, 0.9547, 0.9622, 0.9677 },
+    .{ 0.9998, 0.9914, 0.9709, 0.9435, 0.9132, 0.8850, 0.8637, 0.8523, 0.8515, 0.8592, 0.8723, 0.8876, 0.9027, 0.9163, 0.9278, 0.9372 },
+    .{ 0.9998, 0.9907, 0.9700, 0.9427, 0.9124, 0.8825, 0.8563, 0.8367, 0.8253, 0.8225, 0.8270, 0.8368, 0.8497, 0.8637, 0.8774, 0.8900 },
+    .{ 0.9997, 0.9896, 0.9671, 0.9383, 0.9064, 0.8743, 0.8444, 0.8189, 0.7995, 0.7872, 0.7821, 0.7833, 0.7896, 0.7996, 0.8116, 0.8245 },
+    .{ 0.9996, 0.9880, 0.9628, 0.9310, 0.8962, 0.8608, 0.8271, 0.7966, 0.7707, 0.7504, 0.7361, 0.7280, 0.7255, 0.7278, 0.7340, 0.7430 },
+    .{ 0.9996, 0.9861, 0.9574, 0.9216, 0.8826, 0.8430, 0.8047, 0.7692, 0.7374, 0.7101, 0.6879, 0.6708, 0.6590, 0.6520, 0.6495, 0.6508 },
+    .{ 0.9995, 0.9839, 0.9511, 0.9104, 0.8663, 0.8216, 0.7782, 0.7373, 0.6998, 0.6662, 0.6368, 0.6120, 0.5915, 0.5754, 0.5634, 0.5552 },
+    .{ 0.9994, 0.9814, 0.9440, 0.8979, 0.8481, 0.7976, 0.7485, 0.7019, 0.6587, 0.6192, 0.5837, 0.5521, 0.5244, 0.5005, 0.4801, 0.4631 },
+    .{ 0.9993, 0.9788, 0.9363, 0.8842, 0.8282, 0.7716, 0.7165, 0.6642, 0.6154, 0.5706, 0.5296, 0.4926, 0.4593, 0.4295, 0.4030, 0.3794 },
+    .{ 0.9992, 0.9760, 0.9281, 0.8697, 0.8071, 0.7442, 0.6830, 0.6251, 0.5712, 0.5215, 0.4762, 0.4350, 0.3978, 0.3642, 0.3340, 0.3069 },
+};
+
 /// Capa especular GGX sobre base difusa. Vectores en el espacio de la normal.
 const Surface = struct {
     diffuse: V,
     f0: V,
     alpha: f32,
+    /// Lo que crece el brillo por los rebotes entre microfacetas que no se siguen.
+    gain: V = splat(1),
 
-    fn init(rough: f32, metallic: f32, color: V) Surface {
+    /// `up` es el coseno con el que se mira.
+    fn init(rough: f32, metallic: f32, color: V, up: f32) Surface {
         const roughness = @max(rough, 0.08);
+        const f0 = mix(splat(0.04), color, metallic);
+        // La luz que falta sale teñida otra vez por el metal (Turquin, 2019).
+        const back = share(@min(roughness, 1), @sqrt(std.math.clamp(up, 0, 1)));
         return .{
             .diffuse = color * splat(1.0 - metallic),
-            .f0 = mix(splat(0.04), color, metallic),
+            .f0 = f0,
             .alpha = roughness * roughness,
+            .gain = splat(1) + f0 * splat(1.0 / back - 1.0),
         };
+    }
+
+    fn share(roughness: f32, root: f32) f32 {
+        const x = root * 15;
+        const y = roughness * 15;
+        const i: usize = @min(@as(usize, @intFromFloat(x)), 14);
+        const j: usize = @min(@as(usize, @intFromFloat(y)), 14);
+        const u = x - @as(f32, @floatFromInt(i));
+        const low = returned[j][i] * (1 - u) + returned[j][i + 1] * u;
+        const high = returned[j + 1][i] * (1 - u) + returned[j + 1][i + 1] * u;
+        return low + (high - low) * (y - @as(f32, @floatFromInt(j)));
     }
 
     fn fresnel(s: Surface, cosine: f32) V {
@@ -669,7 +712,7 @@ const Surface = struct {
         const shine = d / (4.0 * wo[2]);
         const cosine = wi[2] / std.math.pi;
         return .{
-            .specular = s.fresnel(dot(wo, h)) * splat(shine * g),
+            .specular = s.fresnel(dot(wo, h)) * s.gain * splat(shine * g),
             .diffuse = s.diffuse * (splat(1) - f) * splat(cosine),
             .specular_pdf = p * shine / (1.0 + lo),
             .diffuse_pdf = (1.0 - p) * cosine,
@@ -718,7 +761,7 @@ const Surface = struct {
         const shine = a2 / (std.math.pi * k * k) / (4.0 * wo[2]);
         return .{
             .wi = wi,
-            .weight = s.fresnel(dot(wo, h)) * splat(visible / p),
+            .weight = s.fresnel(dot(wo, h)) * s.gain * splat(visible / p),
             .pdf = p * shine / (1.0 + lo),
         };
     }
@@ -853,7 +896,7 @@ noinline fn lampLight(
     throughput: V,
     r: *Random,
 ) V {
-    const choice = r.next();
+    const choice = r.whole();
     var low: u32 = 0;
     var high = scene.lamp_count - 1;
     while (low < high) {
@@ -978,7 +1021,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
         const frame = Frame.init(n);
         var wo = frame.toLocal(-d);
         wo[2] = @max(wo[2], 1e-4);
-        const surface = Surface.init(roughness, metallic, color);
+        const surface = Surface.init(roughness, metallic, color, wo[2]);
         const offset = ng * splat(margin(at, hit.t));
         const outside = at + offset;
 
@@ -1029,10 +1072,27 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
     }
 }
 
+/// Tramo vacío que se puede saltar entre el ojo y la escena. Con un teleobjetivo, los
+/// márgenes en proporción a la distancia recorrida serían mayores que los objetos.
+fn lead(scene: *const Scene) f32 {
+    const root = &scene.tlas[0];
+    var low: V = splat(infinity);
+    var high: V = splat(-infinity);
+    for (root.child, 0..) |child, i| if (child != empty_child) {
+        low = @min(low, V{ root.lo[0][i], root.lo[1][i], root.lo[2][i] });
+        high = @max(high, V{ root.hi[0][i], root.hi[1][i], root.hi[2][i] });
+    };
+    const half = (high - low) * splat(0.5);
+    const radius = @sqrt(dot(half, half));
+    const away = dot(low + half - @as(V, scene.eye), scene.forward) - radius * 1.01;
+    return if (away > radius * 20) away else 0;
+}
+
 /// Suma una muestra a cada píxel del rectángulo [x0, x1) x [y0, y1).
 fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, pixels: [*]Pixel) callconv(.c) void {
     const w: f32 = @floatFromInt(scene.width);
     const h: f32 = @floatFromInt(scene.height);
+    const skipped = lead(scene);
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
@@ -1042,7 +1102,7 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
             const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / h * 2.0;
             const d = normalize(@as(V, scene.forward) + @as(V, scene.right) * splat(sx) + @as(V, scene.up) * splat(sy));
             const pixel = &pixels[@as(usize, y) * scene.width + x];
-            const color = path(scene, scene.eye, d, &r, pixel);
+            const color = path(scene, @as(V, scene.eye) + d * splat(skipped), d, &r, pixel);
             // Un NaN aislado estropearía el píxel para siempre.
             if (luminance(color) < infinity) pixel.color = @as(V, pixel.color) + color;
             pixel.count += 1;

@@ -215,10 +215,25 @@ impl Editor {
             return;
         }
         let task = if object.bones().is_empty() { Task::Build } else { Task::Pose };
-        let id = object.id;
+        let (id, scale) = (object.id, object.transform.scale);
+        // Los huesos giran dentro del objeto: estirado, doblarían mal.
+        let stretched = scale.x.abs() != scale.y.abs() || scale.y.abs() != scale.z.abs();
         self.skeleton = Some(Skeleton { id, task, chosen: None, start: None, drag: None, stroke: None, view: None });
         (self.edit, self.sculpt, self.knife) = (None, None, None);
         self.message.clear();
+        if stretched && task == Task::Pose {
+            self.message = "El objeto está estirado y doblará mal: sal y pulsa Ctrl + A".into();
+        } else if stretched {
+            self.document.checkpoint();
+            match self.document.scene.get_mut(id).map(|o| o.apply_scale()) {
+                Some(Ok(())) => self.message = "Escala aplicada a la malla, para que los huesos la doblen bien".into(),
+                Some(Err(error)) => {
+                    self.document.rollback();
+                    self.message = error;
+                }
+                None => self.document.rollback(),
+            }
+        }
     }
 
     pub(super) fn set_task(&mut self, task: Task) {

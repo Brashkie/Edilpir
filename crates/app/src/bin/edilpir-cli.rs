@@ -120,7 +120,7 @@ fn bench(scene: &Scene) {
     println!(
         "hilos  caras  fotogr.  mediana      p95      FPS   (vértices + triángulos + baldosas)"
     );
-    let list = instances(scene, &HashSet::new());
+    let list = instances(scene, &HashSet::new(), &Pool::with_all_cores());
     for threads in [1, Pool::with_all_cores().threads()] {
         let mut renderer = Renderer::new(Arc::new(Pool::new(threads)));
         for cull_backfaces in [false, true] {

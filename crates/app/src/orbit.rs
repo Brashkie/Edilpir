@@ -1,7 +1,7 @@
 //! La cámara de la vista de trabajo. Las cuentas son del núcleo
 //! (`crates/kernels/native/view.zig`).
 
-use edilpir_kernels::view;
+use edilpir_kernels::view::{self, Lens};
 use edilpir_math::Vec3;
 use edilpir_raster::Camera;
 
@@ -45,6 +45,31 @@ impl Orbit {
     /// Se coloca según `values`.
     pub fn follow(&mut self, values: [f32; 6]) {
         self.0.follow(&values);
+    }
+
+    pub fn is_flat(&self) -> bool {
+        self.0.lens != Lens::Perspective
+    }
+
+    /// Cambia entre perspectiva y ortográfica.
+    pub fn toggle_flat(&mut self) {
+        self.0.lens = if self.is_flat() { Lens::Perspective } else { Lens::Flat };
+    }
+
+    /// Ortográfica solo mientras no se gire.
+    pub fn align(&mut self) {
+        if !self.is_flat() {
+            self.0.lens = Lens::Aligned;
+        }
+    }
+
+    /// La misma, de frente a un eje y ortográfica.
+    pub fn facing(mut self, (yaw, pitch): (f32, f32)) -> Orbit {
+        let mut values = self.values();
+        (values[4], values[5]) = (yaw, pitch);
+        self.follow(values);
+        self.0.lens = Lens::Flat;
+        self
     }
 
     pub fn camera(&self) -> Camera {

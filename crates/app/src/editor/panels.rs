@@ -7,7 +7,7 @@
 use super::skeleton::{Joint, Task};
 use super::{Axis, Editor, MAX_PASSES, Modal, Request, Slot, sculpt, skeleton, uv};
 use crate::orbit::native;
-use edilpir_geometry::{Mesh, Modifiers, Unwrap, cone, cube, cylinder, plane, sphere, torus};
+use edilpir_geometry::{Mesh, Modifiers, Solid, Unwrap, cone, cube, cylinder, plane, sphere, torus};
 use edilpir_kernels::view::{MotionKind, Tool};
 use edilpir_math::Vec3;
 use edilpir_scene::{
@@ -82,6 +82,10 @@ enum Order {
     InsertKey,
     Brush,
     Paint,
+    Flat,
+    ApplyScale,
+    Split,
+    Solid,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,6 +127,9 @@ struct Given {
     denoise: bool,
     timeline: bool,
     boxing: bool,
+    flat: bool,
+    split: bool,
+    side: bool,
 }
 
 /// Página del panel derecho.
@@ -263,6 +270,8 @@ pub(super) struct Look {
     handle: Handle,
     text: f32,
     mouse: [i32; 2],
+    /// Si tiene la bola de ejes.
+    turns: bool,
 }
 
 /// Lo que recuerda el panel. Lo cambia el núcleo.
@@ -442,6 +451,9 @@ impl Editor {
             denoise: self.live.denoise,
             timeline: self.strip.open,
             boxing: self.box_armed,
+            flat: self.main_orbit().is_flat(),
+            split: self.panes.is_split(),
+            side: self.panes.is_side(),
         }
     }
 
@@ -476,6 +488,7 @@ impl Editor {
             handle: if busy || self.pivot.is_none() { Handle::None } else { self.shell.handle },
             text: self.font.height as f32,
             mouse: self.input.mouse,
+            turns: !self.panes.is_side(),
         }
     }
 
@@ -509,7 +522,7 @@ impl Editor {
     }
 
     /// Lo que se dibuja sobre la escena: qué se ve y con qué se puede transformar.
-    pub(super) fn view_overlay(&mut self, ui: &mut Ui) {
+    pub(super) fn view_overlay(&mut self, ui: &mut Ui, active: bool) {
         let mut look = self.look();
         // La letra está prestada a la interfaz mientras se dibuja.
         look.text = ui.font.height as f32;
@@ -522,7 +535,7 @@ impl Editor {
         if self.strip.open {
             name = format!("({}) {name}", self.now());
         }
-        let what = self.modal.as_ref().and_then(|m| self.said(m)).unwrap_or_default();
+        let what = self.modal.as_ref().filter(|_| active).and_then(|m| self.said(m)).unwrap_or_default();
         let (name, what) = (Text::from(name.as_str()), Text::from(what.as_str()));
         // SAFETY: véase la nota de este bloque; los textos viven hasta el final.
         ui.native(|ui| unsafe { edilpir_view_overlay(ui, &look, &name, &what) });
@@ -683,7 +696,8 @@ impl Editor {
         }
         match edit.act.order {
             Order::Unwrap => self.edit_uvs(|mesh| mesh.unwrap(faces, UNWRAPS[edit.act.value as usize])),
-            Order::UvsFromView => self.project_uvs(faces),
+            // Al llegar al panel se ha pasado por otras vistas.
+            Order::UvsFromView => self.in_main(|e| e.project_uvs(faces)),
             Order::FitUvs => self.edit_uvs(|mesh| uv::fit(mesh, faces)),
             _ => return self.obey(edit.act),
         }
@@ -831,6 +845,10 @@ impl Editor {
             Order::Show => self.show(ObjectId(act.value)),
             Order::SelectAll => self.select_all(),
             Order::Look => self.look_from(STANDPOINTS[act.value as usize]),
+            Order::Flat => self.main_orbit_mut().toggle_flat(),
+            Order::Split => self.toggle_split(),
+            Order::Solid => self.combine([Solid::Join, Solid::Subtract, Solid::Intersect][act.value as usize]),
+            Order::ApplyScale => self.apply_scale(),
             Order::Focus => self.focus(),
             Order::Play => self.toggle_playback(),
             Order::InsertKey => self.insert_key(),

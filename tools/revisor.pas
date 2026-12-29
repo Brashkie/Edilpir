@@ -1,0 +1,702 @@
+{ Revisor de proyectos `.edil`.
+
+  Lee el formato por su cuenta, sin compartir código con Edilpir, para que un fallo
+  del lector o del escritor principal no se tape a sí mismo. No modifica nada.
+
+    revisor archivo.edil          resumen de lo que contiene
+    revisor -b uno.edil dos.edil  una línea por archivo
+
+  Termina con 0 si todo está bien, 1 si algún archivo no es válido, 2 si alguno se
+  puede abrir pero tiene cosas que Edilpir nunca escribe, y 3 si se usa mal. }
+program revisor;
+
+{$mode objfpc}{$H+}{$modeswitch advancedrecords}
+{ Los contadores vienen del archivo: se comprueban siempre. }
+{$R+}{$Q+}
+
+uses
+  {$ifdef windows} Windows, {$endif}
+  SysUtils;
+
+const
+  Magic: array[0..7] of AnsiChar = 'EDILPIR'#0;
+  None = $FFFFFFFF;
+  MaxFrame = 100000;
+  MaxBones = 255;
+
+type
+  EBad = class(Exception);
+
+  { Parte del archivo que queda por leer. }
+  TReader = record
+    Data: PByte;
+    Left: Int64;
+    function Take(Size: Int64): PByte;
+    function Whole: LongWord;
+    function Many(Size: Int64): PByte;
+    procedure Numbers(Count: Int64);
+    function Text: AnsiString;
+  end;
+
+  TMesh = record
+    Positions, Triangles, Sizes, Corners: PByte;
+    Vertices, TriangleCount, Faces, CornerCount, Uvs: Int64;
+    Polygons, Mapped, Used: Boolean;
+  end;
+
+  TObject = record
+    Name: AnsiString;
+    Id, Mesh: LongWord;
+    Keys, Bones: LongWord;
+    Hidden, Modified, Weighted, Physical: Boolean;
+  end;
+
+  TChecker = record
+    Meshes: array of TMesh;
+    Objects: array of TObject;
+    Images: array of AnsiString;
+    Notes: array of AnsiString;
+    Version, Next, Last, Rate, CameraKeys: LongWord;
+    Seen: AnsiString;
+    procedure Note(const What: AnsiString);
+    function Track(var R: TReader; Width: Integer): LongWord;
+    procedure Slope(var R: TReader; Width: Integer);
+    procedure Image(Index: LongWord);
+    procedure ReadMesh(var R: TReader);
+    procedure ReadPolygons(var R: TReader);
+    procedure ReadObjects(var R: TReader);
+    procedure ReadLook(var R: TReader);
+    procedure ReadMotion(var R: TReader);
+    procedure ReadSlopes(var R: TReader);
+    procedure ReadBones(var R: TReader);
+    procedure ReadWeights(var R: TReader);
+    procedure ReadPhysics(var R: TReader);
+    procedure Block(const Tag: AnsiString; var R: TReader);
+    procedure CheckMesh(Index: Integer);
+    procedure Check(Data: PByte; Size: Int64);
+    function Summary: AnsiString;
+  end;
+
+var
+  Table: array[Byte] of LongWord;
+
+procedure Bad(const Why: AnsiString);
+begin
+  raise EBad.Create(Why);
+end;
+
+{ ------------------------------------------------------------------- lectura }
+
+{ Por bytes: sirve igual en un procesador que los ordene al revés. }
+function WordAt(P: PByte; Index: Int64): LongWord; inline;
+begin
+  P := P + Index * 4;
+  Result := P[0] or LongWord(P[1]) shl 8 or LongWord(P[2]) shl 16 or LongWord(P[3]) shl 24;
+end;
+
+function NumberAt(P: PByte; Index: Int64): Single; inline;
+var
+  Bits: LongWord;
+begin
+  Bits := WordAt(P, Index);
+  Move(Bits, Result, 4);
+end;
+
+function TReader.Take(Size: Int64): PByte;
+begin
+  if (Size < 0) or (Size > Left) then Bad('el archivo está incompleto');
+  Result := Data;
+  Data := Data + Size;
+  Left := Left - Size;
+end;
+
+function TReader.Whole: LongWord;
+begin
+  Result := WordAt(Take(4), 0);
+end;
+
+{ Datos de 32 bits seguidos. }
+function TReader.Many(Size: Int64): PByte;
+begin
+  Result := Take(Size * 4);
+end;
+
+procedure Finite(P: PByte; Count: Int64);
+var
+  I: Int64;
+begin
+  I := 0;
+  while I < Count do
+  begin
+    if WordAt(P, I) and $7F800000 = $7F800000 then Bad('número no finito');
+    Inc(I);
+  end;
+end;
+
+procedure TReader.Numbers(Count: Int64);
+begin
+  Finite(Many(Count), Count);
+end;
+
+function TReader.Text: AnsiString;
+var
+  Size: LongWord;
+begin
+  Size := Whole;
+  if Size > Left then Bad('el archivo está incompleto');
+  SetString(Result, PAnsiChar(Take(Size)), Size);
+end;
+
+procedure MakeTable;
+var
+  I, K: Integer;
+  C: LongWord;
+begin
+  for I := 0 to 255 do
+  begin
+    C := I;
+    for K := 1 to 8 do
+      if Odd(C) then C := (C shr 1) xor $EDB88320 else C := C shr 1;
+    Table[I] := C;
+  end;
+end;
+
+function Crc(Start: LongWord; P: PByte; Size: Int64): LongWord;
+var
+  Stop: PByte;
+begin
+  Result := not Start;
+  Stop := P + Size;
+  while P < Stop do
+  begin
+    Result := Table[(Result xor P^) and $FF] xor (Result shr 8);
+    Inc(P);
+  end;
+  Result := not Result;
+end;
+
+{ ------------------------------------------------------------------- bloques }
+
+procedure TChecker.Note(const What: AnsiString);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Notes) do if Notes[I] = What then Exit;
+  SetLength(Notes, Length(Notes) + 1);
+  Notes[High(Notes)] := What;
+end;
+
+function TChecker.Track(var R: TReader; Width: Integer): LongWord;
+var
+  I: Int64;
+  Key: PByte;
+  Frame, Before: LongWord;
+begin
+  Result := R.Whole;
+  Before := 0;
+  I := 0;
+  while I < Result do
+  begin
+    Key := R.Many(2 + Width);
+    Frame := WordAt(Key, 0);
+    if (I > 0) and (Frame <= Before) then Note('claves desordenadas o repetidas');
+    if Frame > MaxFrame then Note('clave fuera del tiempo admitido');
+    if WordAt(Key, 1) > 2 then Note('clave con una transición desconocida');
+    Finite(Key + 8, Width);
+    Before := Frame;
+    Inc(I);
+  end;
+end;
+
+procedure TChecker.Slope(var R: TReader; Width: Integer);
+var
+  P: PByte;
+begin
+  P := R.Many(4);
+  if WordAt(P, 1) >= Width then Note('pendiente de un valor que no existe');
+  if WordAt(P, 2) > 1 then Note('pendiente de un lado que no existe');
+  Finite(P + 12, 1);
+end;
+
+procedure TChecker.Image(Index: LongWord);
+begin
+  if (Index <> None) and (Index >= Length(Images)) then Bad('falta una imagen');
+end;
+
+procedure TChecker.ReadMesh(var R: TReader);
+var
+  M: TMesh;
+begin
+  M := Default(TMesh);
+  M.Vertices := R.Whole;
+  M.TriangleCount := R.Whole;
+  if (M.Vertices + M.TriangleCount) * 12 <> R.Left then Bad('malla con tamaño incorrecto');
+  M.Positions := R.Many(M.Vertices * 3);
+  Finite(M.Positions, M.Vertices * 3);
+  M.Triangles := R.Many(M.TriangleCount * 3);
+  SetLength(Meshes, Length(Meshes) + 1);
+  Meshes[High(Meshes)] := M;
+end;
+
+procedure TChecker.ReadPolygons(var R: TReader);
+var
+  I, Total: Int64;
+  Sides: LongWord;
+begin
+  if Length(Meshes) = 0 then Bad('polígonos sin malla');
+  with Meshes[High(Meshes)] do
+  begin
+    Faces := R.Whole;
+    Sizes := R.Many(Faces);
+    Total := 0;
+    I := 0;
+    while I < Faces do
+    begin
+      Sides := WordAt(Sizes, I);
+      if Sides < 3 then Bad('polígono con menos de tres lados');
+      Total := Total + Sides;
+      Inc(I);
+    end;
+    if Total * 4 <> R.Left then Bad('polígonos con tamaño incorrecto');
+    CornerCount := Total;
+    Corners := R.Many(Total);
+    Polygons := True;
+  end;
+end;
+
+procedure TChecker.ReadObjects(var R: TReader);
+var
+  I, Stop: Int64;
+  K: Integer;
+  O: TObject;
+  Look, Top: LongWord;
+begin
+  Next := R.Whole;
+  I := Length(Objects);
+  Stop := I + R.Whole;
+  Top := 0;
+  while I < Stop do
+  begin
+    O := Default(TObject);
+    O.Id := R.Whole;
+    O.Name := R.Text;
+    O.Mesh := R.Whole;
+    if O.Mesh >= Length(Meshes) then Bad('objeto sin malla');
+    if O.Id >= Next then Bad('identificador de objeto no válido');
+    { Suelen ir de menor a mayor: solo se compara con todos si no es así. }
+    if (I > 0) and (O.Id <= Top) then
+      for K := 0 to Integer(I) - 1 do
+        if Objects[K].Id = O.Id then Bad('identificador de objeto repetido');
+    if O.Id > Top then Top := O.Id;
+    Look := R.Whole;
+    if Look > 3 then Note('objeto con marcas desconocidas');
+    O.Hidden := Look and 2 <> 0;
+    R.Numbers(15);
+    Meshes[O.Mesh].Used := True;
+    if Length(Objects) = I then SetLength(Objects, I * 2 + 8);
+    Objects[I] := O;
+    Inc(I);
+  end;
+  SetLength(Objects, I);
+end;
+
+procedure TChecker.ReadLook(var R: TReader);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    R.Numbers(6);
+    if R.Whole > 3 then Bad('dibujo de material desconocido');
+    Image(R.Whole);
+  end;
+end;
+
+procedure TChecker.ReadMotion(var R: TReader);
+var
+  I: Integer;
+begin
+  Last := R.Whole;
+  Rate := R.Whole;
+  if (Last < 1) or (Last > MaxFrame) then Note('duración fuera de lo admitido');
+  if (Rate < 1) or (Rate > 240) then Note('fotogramas por segundo fuera de lo admitido');
+  CameraKeys := Track(R, 6);
+  for I := 0 to High(Objects) do Objects[I].Keys := Track(R, 9);
+end;
+
+procedure TChecker.ReadSlopes(var R: TReader);
+var
+  Which: LongWord;
+begin
+  while R.Left > 0 do
+  begin
+    Which := R.Whole;
+    if Which = 0 then
+    begin
+      Slope(R, 6);
+      if CameraKeys = 0 then Note('pendientes de una cámara sin animación');
+      Continue;
+    end;
+    Slope(R, 9);
+    if (Which > Length(Objects)) or (Objects[Which - 1].Keys = 0) then
+      Bad('pendientes de una animación que no existe');
+  end;
+end;
+
+procedure TChecker.ReadBones(var R: TReader);
+var
+  I: Integer;
+  K, S, Parent, Count: LongWord;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Count := R.Whole;
+    if Count > MaxBones then Bad('demasiados huesos');
+    Objects[I].Bones := Count;
+    K := 0;
+    while K < Count do
+    begin
+      R.Text;
+      Parent := R.Whole;
+      if (Parent <> None) and (Parent >= K) then Bad('un hueso va antes que su padre');
+      R.Numbers(9);
+      Track(R, 3);
+      S := R.Whole;
+      while S > 0 do
+      begin
+        if (R.Left >= 16) and (WordAt(R.Data, 2) > 1) then Bad('esqueleto no válido');
+        Slope(R, 3);
+        Dec(S);
+      end;
+      Inc(K);
+    end;
+  end;
+end;
+
+procedure TChecker.ReadWeights(var R: TReader);
+var
+  I, K: Integer;
+  Left: LongWord;
+  P: PByte;
+  Part, Sum: Single;
+begin
+  for I := 0 to High(Objects) do
+  begin
+    Left := R.Whole;
+    if Left = 0 then Continue;
+    if (Objects[I].Bones = 0) or (Left <> Meshes[Objects[I].Mesh].Vertices) then
+      Bad('los pesos no corresponden a la malla');
+    Objects[I].Weighted := True;
+    while Left > 0 do
+    begin
+      P := R.Take(20);
+      Finite(P + 4, 4);
+      Sum := 0;
+      for K := 0 to 3 do
+      begin
+        Part := NumberAt(P + 4, K);
+        if (Part < 0) or ((Part > 0) and (P[K] >= Objects[I].Bones)) then Bad('pesos no válidos');
+        Sum := Sum + Part;
+      end;
+      if not ((Sum > 0.5) and (Sum < 2)) then Bad('pesos no válidos');
+      if Abs(Sum - 1) > 0.001 then Note('pesos que no suman uno');
+      Dec(Left);
+    end;
+  end;
+end;
+
+procedure TChecker.ReadPhysics(var R: TReader);
+var
+  I: Integer;
+  Kind: LongWord;
+begin
+  R.Numbers(3);
+  for I := 0 to High(Objects) do
+  begin
+    Kind := R.Whole;
+    if Kind > 3 then Bad('física desconocida');
+    Objects[I].Physical := Kind > 0;
+    R.Numbers(8);
+    R.Numbers(Int64(R.Whole) * 3);
+  end;
+end;
+
+procedure TChecker.Block(const Tag: AnsiString; var R: TReader);
+var
+  I, K: Integer;
+  P: PByte;
+begin
+  { Una malla o una imagen es un bloque; de lo demás solo hay uno. }
+  if Pos(Tag, 'MALL POLI UVS  IMAG') = 0 then
+  begin
+    if Pos(Tag, Seen) > 0 then Note('bloque «' + Trim(Tag) + '» repetido');
+    Seen := Seen + Tag + ' ';
+  end;
+  case Tag of
+    'MALL': ReadMesh(R);
+    'POLI': ReadPolygons(R);
+    'UVS ':
+      begin
+        if Length(Meshes) = 0 then Bad('UV sin malla');
+        with Meshes[High(Meshes)] do
+        begin
+          if R.Left <> TriangleCount * 24 then Bad('UV con tamaño incorrecto');
+          Uvs := TriangleCount;
+          Mapped := True;
+          R.Numbers(Uvs * 6);
+        end;
+      end;
+    'OBJS': ReadObjects(R);
+    'IMAG':
+      begin
+        SetLength(Images, Length(Images) + 1);
+        Images[High(Images)] := R.Text;
+        P := R.Data;
+        if (R.Left < 4) or ((WordAt(P, 0) <> $474E5089) and (WordAt(P, 0) and $FFFFFF <> $FFD8FF)) then
+          Bad('la imagen «' + Images[High(Images)] + '» no es PNG ni JPEG');
+        R.Take(R.Left);
+      end;
+    'ASPE': ReadLook(R);
+    'MODI':
+      for I := 0 to High(Objects) do
+      begin
+        P := R.Many(3);
+        Objects[I].Modified := (WordAt(P, 0) and 7 <> 0) or (WordAt(P, 1) > 0) or (WordAt(P, 2) > 1);
+        if WordAt(P, 0) > 7 then Note('espejo por un eje que no existe');
+        R.Numbers(3);
+      end;
+    'MOD2':
+      for I := 0 to High(Objects) do
+      begin
+        P := R.Many(8);
+        for K := 0 to 7 do if not (K in [1, 3, 6]) then Finite(P + K * 4, 1);
+        if WordAt(P, 3) > 2 then Note('eje que no existe');
+        if (NumberAt(P, 0) > 0) or (NumberAt(P, 2) <> 0) or (NumberAt(P, 4) <> 0) or (NumberAt(P, 5) <> 0)
+          or (WordAt(P, 6) > 1) then Objects[I].Modified := True;
+      end;
+    'MAPA': for I := 0 to High(Objects) do if R.Whole > 1 then Note('marca de UV desconocida');
+    'MAPS':
+      for I := 0 to High(Objects) do
+      begin
+        for K := 1 to 3 do Image(R.Whole);
+        R.Numbers(1);
+      end;
+    'ANIM': ReadMotion(R);
+    'CURV': ReadSlopes(R);
+    'HUES': ReadBones(R);
+    'PESO': ReadWeights(R);
+    'MUND': R.Numbers(4);
+    'AIRE': R.Numbers(1);
+    'FISI': ReadPhysics(R);
+    'FIN ': ;
+  else
+    Note('bloque desconocido «' + Trim(Tag) + '»');
+    Exit;
+  end;
+  if R.Left > 0 then Note('sobran datos en «' + Trim(Tag) + '»');
+end;
+
+{ --------------------------------------------------------------- comprobación }
+
+procedure TChecker.CheckMesh(Index: Integer);
+
+  procedure Within(P: PByte; Count, Limit: Int64);
+  var
+    I: Int64;
+  begin
+    I := 0;
+    while I < Count do
+    begin
+      if WordAt(P, I) >= Limit then Bad('una cara usa un vértice inexistente');
+      Inc(I);
+    end;
+  end;
+
+begin
+  with Meshes[Index] do
+  begin
+    if not Used then Note('malla que no usa ningún objeto');
+    if not Polygons then
+    begin
+      Within(Triangles, TriangleCount * 3, Vertices);
+      Exit;
+    end;
+    Within(Corners, CornerCount, Vertices);
+    { Un polígono de n lados son n - 2 triángulos. }
+    if TriangleCount <> CornerCount - 2 * Faces then
+    begin
+      if Mapped then Bad('el número de UV no corresponde a la malla');
+      Note('los triángulos no corresponden a los polígonos');
+    end;
+  end;
+end;
+
+procedure TChecker.Check(Data: PByte; Size: Int64);
+var
+  F, R: TReader;
+  Tag: AnsiString;
+  Head, Body: PByte;
+  Length_: QWord;
+  Sum: LongWord;
+  I: Integer;
+begin
+  if (Size < 8) or (CompareByte(Data^, Magic, 8) <> 0) then Bad('no es un proyecto de Edilpir');
+  F.Data := Data + 8;
+  F.Left := Size - 8;
+  Version := F.Whole;
+  if (Version < 1) or (Version > 2) then Bad('versión de formato no compatible');
+  Last := 100;
+  Rate := 24;
+  repeat
+    Head := F.Take(12);
+    SetString(Tag, PAnsiChar(Head), 4);
+    Length_ := QWord(WordAt(Head, 2)) shl 32 or WordAt(Head, 1);
+    if Length_ > QWord(F.Left) then Bad('el archivo está incompleto');
+    R.Left := Length_;
+    Body := F.Take(R.Left);
+    R.Data := Body;
+    Sum := 0;
+    { La versión 1 no incluía la etiqueta. }
+    if Version > 1 then Sum := Crc(0, Head, 4);
+    if Crc(Sum, Body, R.Left) <> F.Whole then Bad('los datos están dañados (CRC incorrecto)');
+    Block(Tag, R);
+  until Tag = 'FIN ';
+  if F.Left > 0 then Note('sobran datos al final');
+  for I := 0 to High(Meshes) do CheckMesh(I);
+end;
+
+function TChecker.Summary: AnsiString;
+var
+  I: Integer;
+  Points, Sides, Pieces: Int64;
+  Line: AnsiString;
+
+  procedure Say(const S: AnsiString);
+  begin
+    Result := Result + S + LineEnding;
+  end;
+
+begin
+  Result := '';
+  Points := 0;
+  Sides := 0;
+  Pieces := 0;
+  for I := 0 to High(Meshes) do with Meshes[I] do
+  begin
+    Points := Points + Vertices;
+    Pieces := Pieces + TriangleCount;
+    if Polygons then Sides := Sides + Faces else Sides := Sides + TriangleCount;
+  end;
+  Say(Format('  mallas: %d (%d vértices, %d caras, %d triángulos)', [Length(Meshes), Points, Sides, Pieces]));
+  Say(Format('  tiempo: %d fotogramas a %d por segundo, %d claves de cámara', [Last, Rate, CameraKeys]));
+  for I := 0 to High(Images) do Say('  imagen: ' + Images[I]);
+  Say(Format('  objetos: %d', [Length(Objects)]));
+  for I := 0 to High(Objects) do with Objects[I] do
+  begin
+    if I = 40 then
+    begin
+      Say(Format('    … y %d más', [Length(Objects) - I]));
+      Break;
+    end;
+    Line := Format('    %s: malla %d', [Name, Mesh + 1]);
+    if Hidden then Line := Line + ', oculto';
+    if Modified then Line := Line + ', con modificadores';
+    if Keys > 0 then Line := Line + Format(', %d claves', [Keys]);
+    if Bones > 0 then Line := Line + Format(', %d huesos', [Bones]);
+    if Weighted then Line := Line + ' con pesos a mano';
+    if Physical then Line := Line + ', con física';
+    Say(Line);
+  end;
+end;
+
+{ ------------------------------------------------------------------ programa }
+
+function Load(const Path: AnsiString): TBytes;
+var
+  F: THandle;
+  Size, Done, Step: Int64;
+begin
+  Result := nil;
+  F := FileOpen(Path, fmOpenRead or fmShareDenyNone);
+  if F = THandle(-1) then Bad('no se puede abrir');
+  try
+    Size := FileSeek(F, Int64(0), fsFromEnd);
+    FileSeek(F, Int64(0), fsFromBeginning);
+    { Uno más, para que también haya dónde apuntar si está vacío. }
+    SetLength(Result, Size + 1);
+    Done := 0;
+    while Done < Size do
+    begin
+      Step := Size - Done;
+      if Step > 1 shl 26 then Step := 1 shl 26;
+      Step := FileRead(F, Result[Done], Step);
+      if Step <= 0 then Bad('no se puede leer');
+      Done := Done + Step;
+    end;
+  finally
+    FileClose(F);
+  end;
+end;
+
+{ Tal cual, sin que se cambie la codificación. }
+procedure Print(const S: AnsiString);
+begin
+  FileWrite(StdOutputHandle, S[1], Length(S));
+end;
+
+function Review(const Path: AnsiString; Brief: Boolean): Integer;
+var
+  C: TChecker;
+  Data: TBytes;
+  I: Integer;
+begin
+  C := Default(TChecker);
+  try
+    Data := Load(Path);
+    C.Check(@Data[0], Length(Data) - 1);
+  except
+    on E: Exception do
+    begin
+      Print('mal: ' + Path + ': ' + E.Message + LineEnding);
+      Exit(1);
+    end;
+  end;
+  Result := 0;
+  if Length(C.Notes) > 0 then
+  begin
+    Result := 2;
+    Print('raro: ' + Path + ': ' + C.Notes[0] + LineEnding);
+    if not Brief then for I := 1 to High(C.Notes) do Print('  aviso: ' + C.Notes[I] + LineEnding);
+  end
+  else Print('bien: ' + Path + LineEnding);
+  if not Brief then Print(C.Summary);
+end;
+
+var
+  I, First, Worst, One: Integer;
+  {$ifdef windows} Page: UINT; {$endif}
+begin
+  MakeTable;
+  First := 1;
+  if ParamStr(1) = '-b' then First := 2;
+  if First > ParamCount then
+  begin
+    Print('uso: revisor [-b] archivo.edil ...' + LineEnding);
+    Halt(3);
+  end;
+  {$ifdef windows}
+  Page := GetConsoleOutputCP;
+  if Page <> 0 then SetConsoleOutputCP(CP_UTF8);
+  {$endif}
+  Worst := 0;
+  for I := First to ParamCount do
+  begin
+    One := Review(ParamStr(I), First = 2);
+    { Un archivo no válido pesa más que uno raro. }
+    if (Worst = 0) or (One = 1) then Worst := One;
+  end;
+  {$ifdef windows}
+  if Page <> 0 then SetConsoleOutputCP(Page);
+  {$endif}
+  Halt(Worst);
+end.

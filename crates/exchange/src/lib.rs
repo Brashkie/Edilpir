@@ -8,9 +8,7 @@ mod skin;
 mod validate;
 
 use edilpir_geometry::{EditMesh, Mesh, Unwrap};
-use edilpir_math::Vec3;
 use edilpir_scene::{Maps, Material, Object, Pattern, Scene, Texture};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,7 +51,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     };
     let result = match extension(path).as_str() {
         "gltf" | "glb" => gltf::read(&bytes, &name, &read),
-        "obj" => obj::read(&String::from_utf8_lossy(&bytes), &name, &read),
+        "obj" => obj::read(&bytes, &name, &read),
         _ => Err("tipo de archivo desconocido".into()),
     };
     let imported = result.map_err(fail)?;
@@ -114,24 +112,6 @@ fn plain_color(object: &Object) -> [f32; 3] {
     match object.material.pattern {
         Pattern::Image if object.texture.is_some() => object.material.color,
         _ => object.average_color(),
-    }
-}
-
-/// Une los vértices que están en el mismo sitio. Muchos formatos los repiten en
-/// cada esquina, y así la malla no se podría modelar.
-#[derive(Default)]
-struct Welder {
-    positions: Vec<Vec3>,
-    known: HashMap<[u32; 3], u32>,
-}
-
-impl Welder {
-    fn add(&mut self, p: Vec3) -> u32 {
-        let key = p.to_array().map(|c| (c + 0.0).to_bits());
-        *self.known.entry(key).or_insert_with(|| {
-            self.positions.push(p);
-            self.positions.len() as u32 - 1
-        })
     }
 }
 

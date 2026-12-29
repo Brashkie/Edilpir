@@ -7,6 +7,7 @@
 const std = @import("std");
 const m = @import("math.zig");
 const memory = @import("memory.zig");
+const tasks = @import("tasks.zig");
 const Camera = @import("view.zig").Camera;
 const F2 = @import("view.zig").F2;
 const V = m.V;
@@ -14,6 +15,14 @@ const P = m.P;
 const splat = m.splat;
 const a = memory.a;
 const must = memory.must;
+
+/// Elementos que hace cada parte cuando hay muchos.
+const grain = 1 << 14;
+
+/// `body(context, parte, desde, hasta)` con todos, repartidos entre hilos.
+fn split(n: usize, context: anytype, comptime body: fn (@TypeOf(context), usize, usize, usize) void) void {
+    tasks.split(tasks.Pool.shared(), n, grain, context, body);
+}
 
 const Edge = [2]u32;
 const Mode = enum(u32) { vertex, edge, face };
@@ -57,18 +66,34 @@ const Model = extern struct {
         return m.point(&s.to_world, s.positions[v]);
     }
 
+    fn firstTriangle(s: *const Model, f: usize) usize {
+        return if (f == 0) 0 else s.ends[f - 1] - 2 * f;
+    }
+
     fn face(s: *const Model, f: usize) []const u32 {
         return s.corners[if (f == 0) 0 else s.ends[f - 1]..s.ends[f]];
     }
 
-    fn edgeIndex(s: *const Model, e: Edge) ?usize {
-        const order = struct {
-            fn order(x: Edge, y: Edge) std.math.Order {
-                const first = std.math.order(x[0], y[0]);
-                return if (first == .eq) std.math.order(x[1], y[1]) else first;
-            }
-        }.order;
-        return std.sort.binarySearch(Edge, s.edges[0..s.edge_count], e, order);
+    /// Dónde empiezan en `edges` las de cada vértice menor.
+    fn edgeStarts(s: *const Model) []const u32 {
+        const starts = must(a.alloc(u32, s.count + 1));
+        var next: usize = 0;
+        for (s.edges[0..s.edge_count], 0..) |e, i| {
+            while (next <= e[0]) : (next += 1) starts[next] = @intCast(i);
+        }
+        @memset(starts[next..], @intCast(s.edge_count));
+        return starts;
+    }
+
+    /// El número de una arista. Las de cada vértice son casi siempre muy pocas.
+    inline fn edgeNear(s: *const Model, starts: []const u32, e: Edge) ?usize {
+        for (starts[e[0]]..starts[e[0] + 1]) |i| if (s.edges[i][1] == e[1]) return i;
+        return null;
+    }
+
+    fn order(x: Edge, y: Edge) std.math.Order {
+        const first = std.math.order(x[0], y[0]);
+        return if (first == .eq) std.math.order(x[1], y[1]) else first;
     }
 
     /// Lado de una cara, como se guardan las aristas.
@@ -97,15 +122,32 @@ const Chosen = extern struct {
     /// Una marca por elemento del modo. Se salta los que ya no están en la malla.
     fn marks(c: *const Chosen, s: *const Model) []bool {
         const on = flags(s.size(c.mode));
-        for (0..c.count) |i| {
-            const at: ?usize = if (c.mode == .edge) s.edgeIndex(c.items[i * 2 ..][0..2].*) else c.items[i];
-            if (at) |x| if (x < on.len) {
-                on[x] = true;
-            };
-        }
+        const Context = struct { c: *const Chosen, s: *const Model, on: []bool };
+        split(c.count, Context{ .c = c, .s = s, .on = on }, struct {
+            fn part(x: Context, _: usize, from: usize, to: usize) void {
+                if (x.c.mode != .edge) {
+                    for (x.c.items[from..to]) |i| if (i < x.on.len) set(&x.on[i]);
+                    return;
+                }
+                if (from == to) return;
+                // Las dos listas van en orden: se recorren a la vez.
+                const items: [*]const Edge = @ptrCast(x.c.items);
+                const edges = x.s.edges[0..x.s.edge_count];
+                var at = std.sort.lowerBound(Edge, edges, items[from], Model.order);
+                for (items[from..to]) |e| {
+                    while (at < edges.len and Model.order(edges[at], e) == .lt) at += 1;
+                    if (at < edges.len and Model.order(edges[at], e) == .eq) set(&x.on[at]);
+                }
+            }
+        }.part);
         return on;
     }
 };
+
+/// Varios hilos pueden marcar lo mismo a la vez.
+inline fn set(on: *bool) void {
+    @atomicStore(bool, on, true, .monotonic);
+}
 
 fn flags(n: usize) []bool {
     const on = must(a.alloc(bool, n));
@@ -120,29 +162,46 @@ fn converted(s: *const Model, c: *const Chosen, want: Mode) []bool {
     if (want == c.mode) return own;
     defer a.free(own);
     const out = flags(s.size(want));
-    switch (want) {
-        .vertex => if (c.mode == .edge) {
-            for (own, 0..) |on, i| if (on) for (s.edges[i]) |v| {
-                out[v] = true;
+    const sides = want == .edge and c.mode == .face or want == .face and c.mode == .edge;
+    const starts: []const u32 = if (sides) s.edgeStarts() else &.{};
+    defer a.free(starts);
+    const Context = struct { s: *const Model, own: []const bool, out: []bool, starts: []const u32 };
+    const x: Context = .{ .s = s, .own = own, .out = out, .starts = starts };
+    const Parts = struct {
+        fn edgePoints(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.own[from..to], k.s.edges[from..to]) |on, e| if (on) for (e) |v| set(&k.out[v]);
+        }
+        fn facePoints(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.own[from..to], from..) |on, f| if (on) for (k.s.face(f)) |v| set(&k.out[v]);
+        }
+        fn pointEdges(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.s.edges[from..to], k.out[from..to]) |e, *on| on.* = k.own[e[0]] and k.own[e[1]];
+        }
+        fn faceEdges(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.own[from..to], from..) |on, f| if (on) {
+                const face = k.s.face(f);
+                for (0..face.len) |i| if (k.s.edgeNear(k.starts, Model.side(face, i))) |e| set(&k.out[e]);
             };
-        } else for (own, 0..) |on, f| if (on) for (s.face(f)) |v| {
-            out[v] = true;
-        },
-        .edge => if (c.mode == .vertex) {
-            for (s.edges, out) |e, *on| on.* = own[e[0]] and own[e[1]];
-        } else for (own, 0..) |on, f| if (on) {
-            const face = s.face(f);
-            for (0..face.len) |i| if (s.edgeIndex(Model.side(face, i))) |x| {
-                out[x] = true;
-            };
-        },
-        .face => for (out, 0..) |*on, f| {
-            const face = s.face(f);
-            on.* = for (0..face.len) |i| {
-                const in = if (c.mode == .vertex) own[face[i]] else if (s.edgeIndex(Model.side(face, i))) |x| own[x] else false;
-                if (!in) break false;
+        }
+        fn pointFaces(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.out[from..to], from..) |*on, f| on.* = for (k.s.face(f)) |v| {
+                if (!k.own[v]) break false;
             } else true;
-        },
+        }
+        fn edgeFaces(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.out[from..to], from..) |*on, f| {
+                const face = k.s.face(f);
+                on.* = for (0..face.len) |i| {
+                    const e = k.s.edgeNear(k.starts, Model.side(face, i)) orelse break false;
+                    if (!k.own[e]) break false;
+                } else true;
+            }
+        }
+    };
+    switch (want) {
+        .vertex => if (c.mode == .edge) split(own.len, x, Parts.edgePoints) else split(own.len, x, Parts.facePoints),
+        .edge => if (c.mode == .vertex) split(out.len, x, Parts.pointEdges) else split(own.len, x, Parts.faceEdges),
+        .face => if (c.mode == .vertex) split(out.len, x, Parts.pointFaces) else split(out.len, x, Parts.edgeFaces),
     }
     return out;
 }
@@ -185,12 +244,21 @@ fn hit(s: *const Model, t: [3]u32, origin: V, ray: V) ?f32 {
 }
 
 /// Si desde el ojo se ve un punto que está en la propia malla.
-fn visible(s: *const Model, eye: V, p: V) bool {
+fn visible(s: *const Model, c: *const Camera, p: V) bool {
+    const eye: V = c.eye;
+    const before = 1 - 0.002 * m.narrowing(c.tan_half_fov);
     // El propio elemento está en 1.
-    for (s.triangles[0..s.triangle_count]) |t| if (hit(s, t, eye, p - eye)) |far| {
-        if (far <= 0.998) return false;
-    };
-    return true;
+    const Context = struct { s: *const Model, eye: V, ray: V, before: f32, hidden: std.atomic.Value(bool) = .init(false) };
+    var x: Context = .{ .s = s, .eye = eye, .ray = p - eye, .before = before };
+    split(s.triangle_count, &x, struct {
+        fn part(k: *Context, _: usize, from: usize, to: usize) void {
+            if (k.hidden.load(.monotonic)) return;
+            for (k.s.triangles[from..to]) |t| if (hit(k.s, t, k.eye, k.ray)) |far| {
+                if (far <= k.before) return k.hidden.store(true, .monotonic);
+            };
+        }
+    }.part);
+    return !x.hidden.raw;
 }
 
 const Near = struct { distance: f32, point: V, index: u32 };
@@ -262,7 +330,7 @@ export fn edilpir_select_pick(s: *const Model, p: *const Pointer, mode: Mode, ou
             return false;
         },
     }
-    for (near.list[0..near.count]) |n| if (visible(s, c.eye, n.point)) {
+    for (near.list[0..near.count]) |n| if (visible(s, c, n.point)) {
         out.* = n.index;
         return true;
     };
@@ -282,26 +350,33 @@ export fn edilpir_select_probes(s: *const Model, mode: Mode, out: [*]Mark) void 
             return sum / splat(@floatFromInt(list.len));
         }
     }.mean;
+    const Context = struct { s: *const Model, out: [*]Mark };
+    const x: Context = .{ .s = s, .out = out };
     switch (mode) {
-        .vertex => for (0..s.count) |v| {
-            out[v] = .dot(s.at(@intCast(v)), chosen_color, 3);
-        },
-        // Sin las puntas: las de una arista oculta asoman en la silueta.
-        .edge => for (s.edges[0..s.edge_count], out) |e, *mark| {
-            const x = s.at(e[0]);
-            const y = s.at(e[1]);
-            const tip = (y - x) * splat(edge_tip);
-            mark.* = .{ .from = x + tip, .to = y - tip, .color = chosen_color, .width = 1 };
-        },
-        .face => {
-            var first: usize = 0;
-            for (0..s.face_count) |f| {
-                const face = s.face(f);
-                out[f * 2] = .dot(mean(s, face), chosen_color, 3);
-                out[f * 2 + 1] = .dot(mean(s, &s.triangles[first]), chosen_color, 3);
-                first += face.len - 2;
+        .vertex => split(s.count, x, struct {
+            fn part(k: Context, _: usize, from: usize, to: usize) void {
+                for (from..to) |v| k.out[v] = .dot(k.s.at(@intCast(v)), chosen_color, 3);
             }
-        },
+        }.part),
+        // Sin las puntas: las de una arista oculta asoman en la silueta.
+        .edge => split(s.edge_count, x, struct {
+            fn part(k: Context, _: usize, from: usize, to: usize) void {
+                for (k.s.edges[from..to], k.out[from..to]) |e, *mark| {
+                    const start = k.s.at(e[0]);
+                    const end = k.s.at(e[1]);
+                    const tip = (end - start) * splat(edge_tip);
+                    mark.* = .{ .from = start + tip, .to = end - tip, .color = chosen_color, .width = 1 };
+                }
+            }
+        }.part),
+        .face => split(s.face_count, x, struct {
+            fn part(k: Context, _: usize, from: usize, to: usize) void {
+                for (from..to) |f| {
+                    k.out[f * 2] = .dot(mean(k.s, k.s.face(f)), chosen_color, 3);
+                    k.out[f * 2 + 1] = .dot(mean(k.s, &k.s.triangles[k.s.firstTriangle(f)]), chosen_color, 3);
+                }
+            }
+        }.part),
     }
 }
 
@@ -337,12 +412,12 @@ export fn edilpir_select_inside(mode: Mode, probes: [*]const Mark, seen: [*]cons
 export fn edilpir_select_lit(s: *const Model, c: *const Chosen, out: [*]bool) void {
     const on = converted(s, c, .face);
     defer a.free(on);
-    var first: usize = 0;
-    for (on, 0..) |x, f| {
-        const n = s.face(f).len - 2;
-        @memset(out[first..][0..n], x);
-        first += n;
-    }
+    const Context = struct { s: *const Model, on: []const bool, out: [*]bool };
+    split(on.len, Context{ .s = s, .on = on, .out = out }, struct {
+        fn part(k: Context, _: usize, from: usize, to: usize) void {
+            for (k.on[from..to], from..) |x, f| @memset(k.out[k.s.firstTriangle(f)..k.s.firstTriangle(f + 1)], x);
+        }
+    }.part);
 }
 
 /// Todas las aristas y, si se eligen vértices, también ellos. Devuelve cuántas marcas
@@ -350,20 +425,46 @@ export fn edilpir_select_lit(s: *const Model, c: *const Chosen, out: [*]bool) vo
 export fn edilpir_select_marks(s: *const Model, c: *const Chosen, out: [*]Mark) usize {
     const on = converted(s, c, .edge);
     defer a.free(on);
-    var n: usize = 0;
-    // Lo elegido, al final para que quede encima.
-    for ([2]bool{ false, true }) |pass| for (on, s.edges) |x, e| if (x == pass) {
-        out[n] = .{ .from = s.at(e[0]), .to = s.at(e[1]), .color = if (x) chosen_color else wire_color, .width = if (x) 2 else 1 };
-        n += 1;
-    };
-    if (c.mode != .vertex) return n;
+    paint(on, s, out, struct {
+        fn mark(own: *const Model, i: usize, x: bool) Mark {
+            const e = own.edges[i];
+            return .{ .from = own.at(e[0]), .to = own.at(e[1]), .color = if (x) chosen_color else wire_color, .width = if (x) 2 else 1 };
+        }
+    }.mark);
+    if (c.mode != .vertex) return on.len;
     const points = c.marks(s);
     defer a.free(points);
-    for ([2]bool{ false, true }) |pass| for (points, 0..) |x, v| if (x == pass) {
-        out[n] = .dot(s.at(@intCast(v)), if (x) chosen_color else wire_color, if (x) 7 else 5);
-        n += 1;
-    };
-    return n;
+    paint(points, s, out + on.len, struct {
+        fn mark(own: *const Model, i: usize, x: bool) Mark {
+            return .dot(own.at(@intCast(i)), if (x) chosen_color else wire_color, if (x) 7 else 5);
+        }
+    }.mark);
+    return on.len + points.len;
+}
+
+/// Una marca por elemento. Lo elegido, al final para que quede encima.
+fn paint(on: []const bool, s: *const Model, out: [*]Mark, comptime mark: fn (*const Model, usize, bool) Mark) void {
+    const Context = struct { on: []const bool, s: *const Model, out: [*]Mark, chosen: [tasks.most_parts + 1]usize = @splat(0) };
+    var x: Context = .{ .on = on, .s = s, .out = out };
+    split(on.len, &x, struct {
+        fn count(k: *Context, i: usize, from: usize, to: usize) void {
+            var n: usize = 0;
+            for (k.on[from..to]) |y| n += @intFromBool(y);
+            k.chosen[i + 1] = n;
+        }
+    }.count);
+    for (1..x.chosen.len) |i| x.chosen[i] += x.chosen[i - 1];
+    split(on.len, &x, struct {
+        fn put(k: *Context, i: usize, from: usize, to: usize) void {
+            var last = k.on.len - k.chosen[tasks.most_parts] + k.chosen[i];
+            var first = from - k.chosen[i];
+            for (k.on[from..to], from..) |y, e| {
+                const at = if (y) &last else &first;
+                k.out[at.*] = mark(k.s, e, y);
+                at.* += 1;
+            }
+        }
+    }.put);
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -400,6 +501,7 @@ test "lo elegido se pasa de un modo a otro" {
     try expectAs(.vertex, &.{ 1, 4, 5 }, .edge, &.{ 3, 6 });
     try expectAs(.edge, &.{ 0, 1, 0, 3, 1, 4, 3, 4 }, .face, &.{0});
     try expectAs(.edge, &.{ 1, 4 }, .vertex, &.{ 1, 4 });
+    try expectAs(.edge, &.{}, .vertex, &.{});
     // Lo que ya no existe no cuenta.
     try expectAs(.edge, &.{ 0, 5, 1, 4 }, .edge, &.{3});
     try expectAs(.vertex, &.{ 2, 99 }, .vertex, &.{2});

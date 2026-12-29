@@ -25,7 +25,7 @@ pub(crate) struct Painted {
     /// La malla a la que corresponde. Si se edita, cada vértice nuevo toma el del
     /// más cercano de los viejos.
     base: Arc<Mesh>,
-    list: Vec<Weight>,
+    weights: Weights,
     /// De los huesos, que así se pueden añadir y quitar.
     names: Vec<String>,
 }
@@ -42,9 +42,9 @@ pub struct WeightStroke {
 }
 
 impl Painted {
-    /// Con la copia que hace falta para deformar.
-    pub fn bytes(&self) -> usize {
-        2 * size_of_val(self.list.as_slice())
+    /// Lo que ocupa sin lo que comparte con otro.
+    pub fn bytes(&self, other: Option<&Painted>) -> usize {
+        self.weights.bytes(other.map(|p| &p.weights))
     }
 
     /// El reparto de otra malla con otros huesos. Donde ya no quede ninguno de los
@@ -53,11 +53,6 @@ impl Painted {
         let (from, to) = (Vec3::arrays(self.base.positions()), Vec3::arrays(base.positions()));
         let same = Arc::ptr_eq(&self.base, base)
             || (from.len() == to.len() && self.base.triangles() == base.triangles());
-        let mut list = if same || from.is_empty() {
-            self.list.clone()
-        } else {
-            skeleton::nearest(from, to).into_iter().map(|i| self.list[i as usize]).collect()
-        };
         // Si hay nombres repetidos, cada uno con el que va en el mismo puesto.
         let slot = |(i, name): (usize, &String)| {
             let before = self.names[..i].iter().filter(|n| *n == name).count();
@@ -65,7 +60,15 @@ impl Painted {
             all.nth(before).map(|(i, _)| i as u8)
         };
         let slots: Vec<Option<u8>> = self.names.iter().enumerate().map(slot).collect();
-        if slots.iter().enumerate().any(|(i, s)| *s != Some(i as u8)) {
+        let moved = slots.iter().enumerate().any(|(i, s)| *s != Some(i as u8));
+        if same && !moved {
+            return self.weights.with_bones(bones.len());
+        }
+        let mut list = self.weights.list();
+        if !same && !from.is_empty() {
+            list = skeleton::nearest(from, to).into_iter().map(|i| list[i as usize]).collect();
+        }
+        if moved {
             let mut automatic = None;
             for (v, w) in list.iter_mut().enumerate() {
                 for (b, p) in w.bones.iter_mut().zip(&mut w.parts) {
@@ -131,7 +134,7 @@ impl Object {
     }
 
     /// Reparto de la malla sin modificadores entre los huesos, si los hay.
-    pub fn weights(&mut self) -> Option<&[Weight]> {
+    pub fn weights(&mut self) -> Option<Vec<Weight>> {
         let base = self.base().clone();
         self.bind(&base).map(|s| s.weights.list())
     }
@@ -169,7 +172,7 @@ impl Object {
     /// Fija un reparto que ya corresponde a la malla y a los huesos.
     fn keep_weights(&mut self, weights: Weights) {
         let names = self.bones.iter().map(|b| b.name.to_string()).collect();
-        let painted = Arc::new(Painted { base: self.base.clone(), list: weights.list().to_vec(), names });
+        let painted = Arc::new(Painted { base: self.base.clone(), weights: weights.clone(), names });
         let (base, joints) = (self.base.clone(), joints(&self.bones, false));
         self.skin = Some(Arc::new(Skin { base, joints, painted: Some(painted.clone()), weights }));
         self.painted = Some(painted);
@@ -179,7 +182,7 @@ impl Object {
     /// Los pesos hechos a mano, si los hay, para la malla y los huesos actuales.
     pub(crate) fn painted_weights(&self) -> Option<Vec<Weight>> {
         let painted = self.painted.as_ref().filter(|_| !self.bones.is_empty())?;
-        Some(painted.resolve(&self.base, &self.bones, &joints(&self.bones, false)).list().to_vec())
+        Some(painted.resolve(&self.base, &self.bones, &joints(&self.bones, false)).list())
     }
 
     /// Pinta los pesos. Devuelve si ha cambiado algo.

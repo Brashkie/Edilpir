@@ -129,7 +129,7 @@ impl Editor {
     pub fn export_sequence(&mut self, path: &Path) {
         self.finish_modal(true);
         let (size, samples) = (self.strip.size(), self.strip.panel.samples);
-        let new = Sequence::new(&self.document.scene, self.orbit, self.pool.clone(), path, size, samples);
+        let new = Sequence::new(&self.document.scene, *self.main_orbit(), self.pool.clone(), path, size, samples);
         match new {
             Ok(sequence) => {
                 self.strip.stop();

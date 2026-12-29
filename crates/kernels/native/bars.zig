@@ -75,6 +75,11 @@ pub const Order = enum(u32) {
     insert_key,
     brush,
     paint,
+    flat,
+    apply_scale,
+    split,
+    /// Sumar, restar o lo común con los demás elegidos.
+    solid,
 };
 
 /// Lo que hay que hacer.
@@ -120,6 +125,12 @@ pub const Given = extern struct {
     timeline: bool,
     /// El próximo arrastre será un recuadro.
     boxing: bool,
+    /// Sin perspectiva.
+    flat: bool,
+    /// Hay cuatro vistas.
+    split: bool,
+    /// La activa mira de frente a un eje y no gira.
+    side: bool,
 };
 
 /// Pinceles de escultura. Se recuerdan de una vez para otra.
@@ -234,7 +245,7 @@ export fn edilpir_top_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menus
     // Lo de la derecha se coloca primero: lo que sobra decide si los modos llevan nombre.
     const w = h + 4;
     var right = r.x + r.w - g.gap;
-    for ([_]menus.Command{ menus.live, menus.denoise, menus.timeline, .{}, menus.change[1], menus.change[0] }) |c| {
+    for ([_]menus.Command{ menus.live, menus.denoise, menus.timeline, menus.split, .{}, menus.change[1], menus.change[0] }) |c| {
         if (c.name.len == 0) {
             right -= text;
             continue;
@@ -412,7 +423,7 @@ const Status = extern struct {
                     "Clic en la malla: empezar un hueso, en mitad de su grosor · Clic en una articulación: elegirla · 2: posturas · Tab: salir",
             },
             .edit => "1/2/3: vértices, aristas, caras · Mayús + clic: sumar · Ctrl + arrastrar: recuadro · E: extruir · I: insertar · B: biselar · K: bucle · L: cuchillo · Tab: salir",
-            else => "Arrastrar: girar · Derecho: menú, o desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F3: buscar · Tab: editar malla · V: render",
+            else => if (g.side) "Arrastrar: desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F: encuadrar · F3: buscar · Q: una sola vista" else "Arrastrar: girar · Derecho: menú, o desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F3: buscar · Tab: editar malla · V: render",
         };
     }
 

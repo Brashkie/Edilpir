@@ -69,8 +69,20 @@ impl Mark {
         Mark { from: at, to: at, color, width }
     }
 
+    /// Deja que el núcleo rellene la lista, aprovechando el sitio que ya tuviera.
+    pub fn fill(marks: &mut Vec<Mark>, fill: impl FnOnce(&mut Vec<native::Mark>)) {
+        let mut own = std::mem::ManuallyDrop::new(std::mem::take(marks));
+        // SAFETY: es el mismo tipo en memoria, como en `native`, y cada lista tiene un
+        // solo dueño. Si `fill` falla, la memoria la suelta `list`.
+        let mut list = unsafe { Vec::from_raw_parts(own.as_mut_ptr().cast(), own.len(), own.capacity()) };
+        fill(&mut list);
+        let mut own = std::mem::ManuallyDrop::new(list);
+        // SAFETY: como antes.
+        *marks = unsafe { Vec::from_raw_parts(own.as_mut_ptr().cast(), own.len(), own.capacity()) };
+    }
+
     fn native(marks: &[Mark]) -> &[native::Mark] {
-        const { assert!(size_of::<Mark>() == size_of::<native::Mark>()) };
+        const { assert!(size_of::<Mark>() == size_of::<native::Mark>() && align_of::<Mark>() == align_of::<native::Mark>()) };
         // SAFETY: los mismos campos en el mismo orden, y `Vec3` es `repr(C)`.
         unsafe { std::slice::from_raw_parts(marks.as_ptr().cast(), marks.len()) }
     }
@@ -165,8 +177,15 @@ impl Renderer {
             return Stats::default();
         }
         let start = Instant::now();
-        let levels: Vec<Vec<native::Level>> = instances.iter().map(|i| look::levels(i.look)).collect();
-        let shapes: Vec<_> = instances.iter().zip(&levels).map(|(i, levels)| shape(i, levels)).collect();
+        let levels: Vec<Vec<native::Level>> =
+            if instances.iter().any(|i| i.look.is_some()) {
+                self.pool.collect(instances.len(), |i| look::levels(instances[i].look))
+            } else {
+                Vec::new()
+            };
+        let shapes = self.pool.collect(instances.len(), |i| {
+            shape(&instances[i], levels.get(i).map_or(&[], |l| l))
+        });
         let view = native::View {
             eye: camera.eye.to_array(),
             right: camera.right.to_array(),

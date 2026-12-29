@@ -227,7 +227,7 @@ const MarkChunk = struct {
 /// Objeto que puede verse, con dónde empiezan sus datos en los búferes.
 const Visible = struct { index: u32, first_vertex: usize, first_triangle: usize };
 
-const Batch = struct { visible: u32, first: usize, count: usize };
+/// Vértices por tarea, contando seguidos los de todos los objetos.
 const batch_size = 8192;
 const mark_batch = 8192;
 
@@ -240,7 +240,7 @@ const Raster = struct {
     chunk_size: usize,
     vertices: Buffer(Vertex) = .{},
     visible: Buffer(Visible) = .{},
-    batches: Buffer(Batch) = .{},
+    vertex_count: usize = 0,
     chunks: Buffer(Chunk) = .{},
     mark_chunks: Buffer(MarkChunk) = .{},
     /// Por objeto, la cámara vista desde él; vacío si ninguno lleva dibujo.
@@ -250,6 +250,17 @@ const Raster = struct {
 
     fn shape(r: *const Raster, i: u32) *const Shape {
         return &r.frame.shapes[i];
+    }
+
+    /// Posición en `visible` del objeto al que pertenece el elemento `at`.
+    fn holder(r: *const Raster, comptime first: []const u8, at: usize) usize {
+        var low: usize = 0;
+        var high = r.visible.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (@field(r.visible.items[middle], first) <= at) low = middle + 1 else high = middle;
+        }
+        return low -| 1;
     }
 };
 
@@ -272,7 +283,6 @@ fn destroy(r: *Raster) callconv(.c) void {
     }
     r.vertices.free();
     r.visible.free();
-    r.batches.free();
     r.chunks.free();
     r.mark_chunks.free();
     r.places.free();
@@ -301,7 +311,6 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     r.columns = std.math.divCeil(usize, frame.width, tile_size) catch unreachable;
     r.rows = std.math.divCeil(usize, frame.height, tile_size) catch unreachable;
     r.visible.clear();
-    r.batches.clear();
     var vertices: usize = 0;
     var triangles: usize = 0;
     var painted = false;
@@ -310,16 +319,12 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
         painted = painted or s.paint != paint_none;
         outlined = outlined or s.selected != 0;
         if (s.position_count == 0 or !r.view.maySee(s)) continue;
-        var first: usize = 0;
-        while (first < s.position_count) : (first += batch_size) {
-            const count = @min(batch_size, s.position_count - first);
-            try r.batches.push(.{ .visible = @intCast(r.visible.items.len), .first = first, .count = count });
-        }
         try r.visible.push(.{ .index = @intCast(i), .first_vertex = vertices, .first_triangle = triangles });
         vertices += s.position_count;
         triangles += s.triangle_count;
     }
     try r.vertices.resize(vertices);
+    r.vertex_count = vertices;
     r.triangle_count = triangles;
     const count = @max(@min(frame.threads * 4, (triangles + 511) / 512), 1);
     r.chunk_size = @max((triangles + count - 1) / count, 1);
@@ -336,7 +341,7 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     const words = (@as(usize, frame.width) + 63) / 64;
     if (has_outline) try r.outline.resize(words * frame.height);
     plan.* = .{
-        .vertices = r.batches.items.len,
+        .vertices = (vertices + batch_size - 1) / batch_size,
         .triangles = count,
         .marks = r.mark_chunks.items.len,
         .tiles = r.columns * r.rows,
@@ -450,16 +455,21 @@ const View = struct {
 
     /// Falso solo si la caja del objeto queda entera fuera de la vista.
     fn maySee(s: *const View, shape: *const Shape) bool {
-        var every: u32 = code_outside;
-        for (0..8) |i| {
-            const p: V = .{
-                if (i & 1 == 0) shape.low[0] else shape.high[0],
-                if (i & 2 == 0) shape.low[1] else shape.high[1],
-                if (i & 4 == 0) shape.low[2] else shape.high[2],
-            };
-            every &= s.project(m.point(&shape.transform, p)).code;
+        const half = (@as(V, shape.high) - @as(V, shape.low)) * splat(0.5);
+        const center = m.point(&shape.transform, @as(V, shape.low) + half) - s.eye;
+        const x = @as(V, shape.transform[0]) * splat(half[0]);
+        const y = @as(V, shape.transform[1]) * splat(half[1]);
+        const z = @as(V, shape.transform[2]) * splat(half[2]);
+        // De cada plano basta la esquina que más se adentra. El margen cubre el
+        // redondeo, y negar la comparación deja pasar lo que no sea un número.
+        const planes = [5]V{ s.forward, s.forward + s.right, s.forward - s.right, s.forward + s.up, s.forward - s.up };
+        for (planes, 0..) |plane, i| {
+            const reach = @abs(dot(x, plane)) + @abs(dot(y, plane)) + @abs(dot(z, plane));
+            const middle = dot(center, plane);
+            const limit = if (i == 0) s.near else 0;
+            if (middle + reach < limit - 1e-4 * (@abs(middle) + reach)) return false;
         }
-        return every == 0;
+        return true;
     }
 
     /// Iluminación de una cara, de 0 a 255. `normal` va sin normalizar y `at` es
@@ -513,13 +523,18 @@ const View = struct {
 };
 
 fn projectBatch(r: *Raster, job: usize) callconv(.c) void {
-    const batch = r.batches.items[job];
-    const visible = r.visible.items[batch.visible];
-    const s = r.shape(visible.index);
+    const from = job * batch_size;
+    const to = @min(from + batch_size, r.vertex_count);
     const view = r.view;
-    const transform = s.transform;
-    const out = r.vertices.items[visible.first_vertex + batch.first ..][0..batch.count];
-    for (out, s.positions[batch.first..][0..batch.count]) |*o, p| o.* = view.project(m.point(&transform, p));
+    for (r.visible.items[r.holder("first_vertex", from)..]) |v| {
+        if (v.first_vertex >= to) break;
+        const s = r.shape(v.index);
+        const transform = s.transform;
+        const first = from -| v.first_vertex;
+        const end = @min(to - v.first_vertex, s.position_count);
+        const out = r.vertices.items[v.first_vertex + first .. v.first_vertex + end];
+        for (out, s.positions[first..end]) |*o, p| o.* = view.project(m.point(&transform, p));
+    }
 }
 
 // ------------------------------------------------------------------ triángulos
@@ -660,7 +675,7 @@ fn fillTriangles(r: *Raster, chunk: *Chunk, job: usize) Error!void {
     const from = @min(job * r.chunk_size, r.triangle_count);
     const to = @min(from + r.chunk_size, r.triangle_count);
     try chunk.triangles.reserve((to - from) / 2);
-    for (r.visible.items) |v| {
+    for (r.visible.items[r.holder("first_triangle", from)..]) |v| {
         const s = r.shape(v.index);
         if (v.first_triangle >= to) break;
         if (v.first_triangle + s.triangle_count <= from) continue;
@@ -815,7 +830,7 @@ fn clip(near: f32, triangle: [3]P, polygon: *[8]P) usize {
 // ------------------------------------------------------------------ marcas
 
 /// Acerca un poco las marcas para que no las tape la superficie que recorren.
-const bias = 1.004;
+const bias = 0.004;
 
 const ScreenMark = struct { from: P, to: P, color: u32, width: i32, index: u32 };
 
@@ -831,8 +846,11 @@ fn fillMarks(r: *Raster, job: usize) callconv(.c) void {
 fn placeMarks(r: *Raster, chunk: *MarkChunk, job: usize) Error!void {
     const first = job * mark_batch;
     const end = @min(first + mark_batch, r.frame.mark_count);
+    const closer = 1 + bias * m.narrowing(r.frame.tan_half_fov);
     for (r.frame.marks[first..end], first..) |mark, index| {
-        const from, const to = r.view.segment(mark.from, mark.to) orelse continue;
+        var from, var to = r.view.segment(mark.from, mark.to) orelse continue;
+        from[2] *= closer;
+        to[2] *= closer;
         const margin: f32 = @floatFromInt(mark.width);
         const spot = struct {
             fn spot(v: f32, count: usize) u8 {
@@ -871,7 +889,7 @@ fn drawMark(tile: *Tile, mark: *const ScreenMark) bool {
         var at: [2]i32 = undefined;
         for (&at, 0..) |*o, i| o.* = whole(mark.from[i] + delta[i] * t, -far, far);
         at[long] = pixel;
-        const z = (mark.from[2] + (mark.to[2] - mark.from[2]) * t) * bias;
+        const z = mark.from[2] + (mark.to[2] - mark.from[2]) * t;
         const x = at[0] - @divTrunc(width, 2) - origin[0];
         const y = at[1] - @divTrunc(width, 2) - origin[1];
         var row = @max(y, 0);
@@ -1072,32 +1090,42 @@ fn drawGrid(tile: *Tile, view: *const View) void {
     const width: f32 = @floatFromInt(c.width);
     const step_x = @as(V, c.right) * splat(2.0 * c.tan_half_fov / height);
     const step_y = @as(V, c.up) * splat(-2.0 * c.tan_half_fov / height);
+    const lens = m.narrowing(c.tan_half_fov);
+    // La del suelo o, sin perspectiva y de frente a un eje, la que queda de cara: las
+    // coordenadas de sus líneas y la que no cambia.
+    const flat = m.isFlat(c.tan_half_fov);
+    const n: usize = if (flat and @abs(c.forward[2]) > 0.99999) 2 else if (flat and @abs(c.forward[0]) > 0.99999) 0 else 1;
+    const u: usize = if (n == 0) 2 else 0;
+    const v: usize = if (n == 1) 2 else 1;
+    const colors = [3]P{ .{ 235, 70, 85 }, .{ 125, 195, 75 }, .{ 70, 130, 245 } };
     for (0..tile.h) |y| {
         const row = @as(V, c.forward) + step_y * splat(real(tile.oy + y) + 0.5 - height * 0.5);
         var x: usize = 0;
         while (x < tile.w) : (x += lanes) {
             const at = ramp + all(real(tile.ox + x)) + all(0.5) - all(width * 0.5);
             // `d` avanza 1 en profundidad, por lo que `t` es la profundidad.
-            const dx = all(row[0]) + all(step_x[0]) * at;
-            const dy = all(row[1]) + all(step_x[1]) * at;
-            const dz = all(row[2]) + all(step_x[2]) * at;
-            const t = all(-c.eye[1]) / dy;
+            const dx = all(row[u]) + all(step_x[u]) * at;
+            const dy = all(row[n]) + all(step_x[n]) * at;
+            const dz = all(row[v]) + all(step_x[v]) * at;
+            const t = all(-c.eye[n]) / dy;
             const depth: F = tile.depth[y][x..][0..lanes].*;
             // El margen evita que parpadee sobre un suelo a la misma altura.
-            const shown = both(both(t > all(c.near), t < all(1e6)), all(c.near) / t > depth * all(1.001));
+            const reached = both(t > all(c.near), t < all(1e6 / lens));
+            // La que queda de cara va detrás de todo.
+            const shown = both(reached, if (n == 1) all(c.near) / t > depth * all(1 + 0.001 * lens) else depth == all(0));
             if (!@reduce(.Or, shown)) continue;
-            const px = all(c.eye[0]) + dx * t;
-            const pz = all(c.eye[2]) + dz * t;
+            const px = all(c.eye[u]) + dx * t;
+            const pz = all(c.eye[v]) + dz * t;
             // Cuánto cambia cada coordenada al moverse un píxel.
             const kx = dx / dy;
             const kz = dz / dy;
-            const fx = t * (@abs(all(step_x[0]) - kx * all(step_x[1])) + @abs(all(step_y[0]) - kx * all(step_y[1])));
-            const fz = t * (@abs(all(step_x[2]) - kz * all(step_x[1])) + @abs(all(step_y[2]) - kz * all(step_y[1])));
+            const fx = t * (@abs(all(step_x[u]) - kx * all(step_x[n])) + @abs(all(step_y[u]) - kx * all(step_y[n])));
+            const fz = t * (@abs(all(step_x[v]) - kz * all(step_x[n])) + @abs(all(step_y[v]) - kz * all(step_y[n])));
             const fine = @max(line(px, fx, 1), line(pz, fz, 1)) * all(0.16);
             const coarse = @max(line(px, fx, 10), line(pz, fz, 10)) * all(0.3);
             var alpha = @max(fine, coarse);
             var color = [3]F{ all(190), all(195), all(205) };
-            for ([2]F{ pz, px }, [2]F{ fz, fx }, [2]P{ .{ 235, 70, 85 }, .{ 70, 130, 245 } }) |p, f, axis| {
+            for ([2]F{ pz, px }, [2]F{ fz, fx }, [2]P{ colors[u], colors[v] }) |p, f, axis| {
                 const a = @max(all(1) - @abs(p) / f, all(0)) * all(0.8);
                 const over = a > alpha;
                 alpha = @select(f32, over, a, alpha);

@@ -16,8 +16,10 @@ Desktop.ini
 # Configuración local y claves
 .env
 .env.*
-.claude/
 
 # Registros y temporales
 *.log
 *.tmp
+/tools/*
+!/tools/*.pas
+!/tools/*.f90

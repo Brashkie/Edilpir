@@ -27,6 +27,8 @@ const Look = extern struct {
     /// Altura de la letra, que da la escala de todo.
     text: f32,
     mouse: [2]i32,
+    /// Si tiene la bola de ejes.
+    turns: bool = true,
 
     fn size(l: *const Look) F2 {
         return .{ @floatFromInt(l.area.w), @floatFromInt(l.area.h) };
@@ -156,6 +158,7 @@ const Look = extern struct {
     // ---- la bola de ejes
 
     fn ball(l: *const Look) ?struct { F2, f32 } {
+        if (!l.turns) return null;
         const radius = l.text * 2.5;
         const s = l.size();
         if (s[0] < radius * 5 or s[1] < radius * 4) return null;
@@ -247,7 +250,7 @@ fn circle(c: Canvas, center: F2, radius: f32, width: f32, color: u32) void {
 fn standpoint(forward: V) []const u8 {
     const names = [_][2][]const u8{ .{ "Izquierda", "Derecha" }, .{ "Abajo", "Arriba" }, .{ "Detrás", "Frente" } };
     for (names, 0..) |pair, i| if (@abs(forward[i]) > 0.99999) return pair[@intFromBool(forward[i] < 0)];
-    return "Perspectiva";
+    return "";
 }
 
 export fn edilpir_gizmo_hit(l: *const Look) u32 {
@@ -267,7 +270,11 @@ export fn edilpir_view_overlay(u: *interface.Ui, l: *const Look, name: *const ba
     l.compass(u);
     const text: i32 = @intCast(u.font.height);
     var r: Rect = .{ .x = l.area.x + @divTrunc(text * 2, 3), .y = l.area.y + @divTrunc(text, 2), .w = l.area.w, .h = text + 2 };
-    for ([_][]const u8{ standpoint(l.camera.forward), name.slice(), what.slice() }, [_]u32{ 0xE4E6EA, 0xC9CCD3, lit }) |words, color| {
+    var room: [64]u8 = undefined;
+    const side = standpoint(l.camera.forward);
+    const flat = m.isFlat(l.camera.tan_half_fov);
+    const seen = if (side.len == 0) (if (flat) "Ortográfica" else "Perspectiva") else std.fmt.bufPrint(&room, "{s} · {s}", .{ side, if (flat) "ortográfica" else "perspectiva" }) catch side;
+    for ([_][]const u8{ seen, name.slice(), what.slice() }, [_]u32{ 0xE4E6EA, 0xC9CCD3, lit }) |words, color| {
         u.label(.{ .x = r.x + 1, .y = r.y + 1, .w = r.w, .h = r.h }, words, 0x101113);
         u.label(r, words, color);
         r.y += r.h;

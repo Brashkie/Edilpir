@@ -4,10 +4,12 @@
 comptime {
     _ = @import("picture.zig");
     _ = @import("project.zig");
+    _ = @import("obj.zig");
 }
 
 test {
     _ = @import("picture.zig");
     _ = @import("jpeg.zig");
     _ = @import("project.zig");
+    _ = @import("obj.zig");
 }

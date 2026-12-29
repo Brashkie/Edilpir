@@ -101,3 +101,16 @@ pub fn nearestTurn(turn: *const P, last: *const P, out: *P) callconv(.c) void {
     const b = near(.{ turn[0] + pi, pi - turn[1], turn[2] + pi }, goal);
     out.* = if (length(a - goal) <= length(b - goal)) a else b;
 }
+
+/// Tangente de la mitad del campo de visión vertical, de unos 45 grados.
+pub const half_fov: f32 = 0.414;
+
+/// Lo que se estrecha el campo de visión respecto al normal. Los márgenes que se dan en
+/// proporción a la profundidad se multiplican por él para que no crezcan con la distancia.
+pub fn narrowing(tan_half_fov: f32) f32 {
+    return @min(tan_half_fov / half_fov, 1);
+}
+
+pub fn isFlat(tan_half_fov: f32) bool {
+    return tan_half_fov < half_fov * 0.5;
+}

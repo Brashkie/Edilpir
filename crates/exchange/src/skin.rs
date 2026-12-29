@@ -475,7 +475,7 @@ mod tests {
             bad[i] ^= [0x01, 0x02, 0x08, 0x10, 0x80][n % 5];
             if let Ok(mut back) = read(&bad, "x", &nothing) {
                 back.scene.pose(5.0);
-                _ = back.scene.objects.iter_mut().map(|o| Shared::make_mut(o).weights().map(<[_]>::len)).count();
+                _ = back.scene.objects.iter_mut().map(|o| Shared::make_mut(o).weights().map(|w| w.len())).count();
             }
         }
     }

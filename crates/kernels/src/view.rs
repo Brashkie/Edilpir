@@ -13,6 +13,15 @@ pub struct Camera {
     pub near: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Lens {
+    Perspective,
+    /// Ortográfica hasta que se gire la vista.
+    Aligned,
+    Flat,
+}
+
 /// Cámara que gira alrededor de un punto.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -22,6 +31,7 @@ pub struct Orbit {
     pub yaw: f32,
     pub pitch: f32,
     radius: f32,
+    pub lens: Lens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +74,7 @@ pub enum MotionKind {
 }
 
 /// Lo que indica el ratón, ya en unidades del mundo.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Motion {
     pub kind: MotionKind,
@@ -101,7 +111,7 @@ unsafe extern "C" {
 impl Orbit {
     /// Encuadra una caja con la orientación de costumbre.
     pub fn new(low: Point, high: Point) -> Orbit {
-        let mut o = Orbit { target: [0.0; 3], distance: 1.0, yaw: 0.7, pitch: 0.5, radius: 1.0 };
+        let mut o = Orbit { target: [0.0; 3], distance: 1.0, yaw: 0.7, pitch: 0.5, radius: 1.0, lens: Lens::Perspective };
         o.frame(low, high);
         o
     }

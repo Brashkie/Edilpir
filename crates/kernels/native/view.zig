@@ -7,14 +7,18 @@ const V = m.V;
 const P = m.P;
 const splat = m.splat;
 const dot = m.dot;
+const half_fov = m.half_fov;
+const narrowing = m.narrowing;
 
 pub const F2 = [2]f32;
 
-/// Tangente de la mitad del campo de visión vertical, de unos 45 grados.
-const half_fov: f32 = 0.414;
 /// Inclinación al mirar desde arriba. Con la mitad exacta de pi, que se redondea hacia
 /// arriba, la cámara quedaría boca abajo.
 const steepest: f32 = 1.5707962;
+/// La vista ortográfica es un teleobjetivo: la misma imagen desde este número de veces
+/// más lejos. En pantalla se aparta menos de un píxel de unas paralelas perfectas, y
+/// todo lo que parte del ojo sirve igual.
+const telephoto: f32 = 256;
 
 pub const Camera = extern struct {
     eye: P,
@@ -38,6 +42,13 @@ pub const Camera = extern struct {
     }
 };
 
+const Lens = enum(u32) {
+    perspective,
+    /// Ortográfica mientras se mire de frente a un eje; al girar vuelve la perspectiva.
+    aligned,
+    flat,
+};
+
 /// Cámara que gira alrededor de un punto.
 const Orbit = extern struct {
     target: P,
@@ -46,6 +57,7 @@ const Orbit = extern struct {
     pitch: f32,
     /// Tamaño de lo que se ha encuadrado.
     radius: f32,
+    lens: Lens = .perspective,
 
     fn camera(o: *const Orbit) Camera {
         const sy = @sin(o.yaw);
@@ -54,13 +66,14 @@ const Orbit = extern struct {
         const cp = @cos(o.pitch);
         const forward: V = .{ -sy * cp, -sp, -cy * cp };
         const right: V = .{ cy, 0, -sy };
+        const away = if (o.lens == .perspective) o.distance else @min(o.distance * telephoto, 1e18);
         return .{
-            .eye = @as(V, o.target) - forward * splat(o.distance),
+            .eye = @as(V, o.target) - forward * splat(away),
             .right = right,
             .up = m.cross(right, forward),
             .forward = forward,
-            .tan_half_fov = half_fov,
-            .near = o.distance * 0.01,
+            .tan_half_fov = if (o.lens == .perspective) half_fov else half_fov * (o.distance / away),
+            .near = away * 0.01,
         };
     }
 };
@@ -80,6 +93,7 @@ export fn edilpir_orbit_frame(o: *Orbit, low: *const P, high: *const P) void {
 export fn edilpir_orbit_rotate(o: *Orbit, dx: f32, dy: f32) void {
     o.yaw = @rem(o.yaw - dx * 0.008, std.math.tau);
     o.pitch = std.math.clamp(o.pitch + dy * 0.008, -steepest, steepest);
+    if (o.lens == .aligned) o.lens = .perspective;
 }
 
 /// Desplaza el objetivo para que siga al cursor.
@@ -183,13 +197,13 @@ const Drag = extern struct {
                     return .{ .kind = .move, .vector = by };
                 };
                 // Cuántos píxeles recorre en pantalla una unidad del eje.
-                const step = depth * 0.05;
+                const step = depth * 0.05 * narrowing(c.tan_half_fov);
                 const tip = c.project(pivot + axis * splat(step), d.size) orelse return null;
                 const ax = (tip[0] - center[0]) / step;
                 const ay = (tip[1] - center[1]) / step;
                 const square = ax * ax + ay * ay;
                 // Si el eje apunta a la cámara vale el movimiento vertical.
-                const far = if (@sqrt(square) * depth > d.size[1] * 0.02) (dx * ax + dy * ay) / square else -dy * unit;
+                const far = if (@sqrt(square) * depth * narrowing(c.tan_half_fov) > d.size[1] * 0.02) (dx * ax + dy * ay) / square else -dy * unit;
                 return .{ .kind = .move, .vector = axis * splat(far) };
             },
             .rotate => {
@@ -200,7 +214,10 @@ const Drag = extern struct {
             .scale => {
                 const from = std.math.hypot(d.start[0] - center[0], d.start[1] - center[1]);
                 const to = std.math.hypot(d.now[0] - center[0], d.now[1] - center[1]);
-                return d.scaled(to / @max(from, 10));
+                // Desde muy cerca del centro cualquier paso sería enorme: se cuenta como si
+                // se empezara a diez píxeles, para que sin moverse no cambie nada.
+                const more = @max(10 - from, 0);
+                return d.scaled((to + more) / (from + more));
             },
             .inset, .bevel => return .{ .kind = .amount, .amount = @max(dx * unit, 0) },
         }
@@ -305,6 +322,32 @@ test "la cámara siempre es ortonormal y lo que mira queda en el centro" {
     }
     edilpir_orbit_zoom(&o, 1e9);
     try testing.expectApproxEqRel(o.radius * 0.01, o.distance, 1e-5);
+}
+
+test "la vista ortográfica no hace más pequeño lo lejano" {
+    var o: Orbit = .{ .target = .{ 1, 2, 3 }, .distance = 5, .yaw = 0.7, .pitch = 0.5, .radius = 1.8, .lens = .flat };
+    const size = F2{ 800, 600 };
+    const c = o.camera();
+    const look: V = c.forward;
+    const side = @as(V, o.target) + @as(V, c.right) * splat(1.5);
+    const middle = c.project(side, size).?;
+    // El centro mide lo mismo que en perspectiva.
+    o.lens = .perspective;
+    try testing.expectApproxEqAbs(o.camera().project(side, size).?[0], middle[0], 0.05);
+    for ([_]f32{ -1.8, 1.8 }) |away| {
+        const p = c.project(side + look * splat(away), size).?;
+        try testing.expect(@abs(p[0] - middle[0]) < 0.5 and @abs(p[1] - middle[1]) < 0.5);
+    }
+    // La de los ejes se quita al girar; la elegida a propósito, no.
+    o.lens = .aligned;
+    edilpir_orbit_rotate(&o, 3, 0);
+    try testing.expect(o.lens == .perspective);
+    o.lens = .flat;
+    edilpir_orbit_rotate(&o, 3, 0);
+    try testing.expect(o.lens == .flat);
+    // Ni a la mayor distancia deja de haber cámara.
+    o.distance = 1e17;
+    try testing.expect(m.finite(o.camera().eye) and o.camera().tan_half_fov > 0);
 }
 
 test "arrastrar mueve justo lo que recorre el ratón, y lo escrito manda" {

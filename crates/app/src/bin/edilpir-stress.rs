@@ -1,12 +1,15 @@
-//! Prueba de estrés: `edilpir-stress [objetos | malla | caos | archivos] [segundos] [semilla]`
+//! Prueba de estrés: `edilpir-stress [objetos | malla | caos | archivos | solidos | cielo | cambiar | pesos] [segundos] [semilla]`
 //!
 //! Sin argumentos las ejecuta todas. Termina con error si algo no se cumple.
 
 use edilpir::{Editor, demo_scene};
-use edilpir_geometry::{cube, torus};
+use edilpir_geometry::{Mesh, Solid, cube, cylinder, sphere, torus};
 use edilpir_math::vec3;
+use edilpir_kernels::{sky::Air, tasks::Pool};
 use edilpir_platform::{Button, Event, Key, Modifiers, memory_use};
 use edilpir_scene::{Physics, PhysicsKind, Bone, Curves, Side, Maps, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,10 +26,14 @@ fn main() {
     }
     if wants("malla") {
         [1000, 3000].into_iter().for_each(big_mesh);
-        [200, 700].into_iter().for_each(big_edit);
+        [200, 700, 1400].into_iter().for_each(big_edit);
         [300, 1000].into_iter().for_each(big_sculpt);
         [300, 1000].into_iter().for_each(big_pose);
         big_weights(1000);
+        [200, 700].into_iter().for_each(big_solid);
+    }
+    if wants("cambiar") {
+        [300, 1000].into_iter().for_each(big_exchange);
     }
     if which == "pesos" {
         big_weights(1000);
@@ -36,6 +43,12 @@ fn main() {
     }
     if wants("archivos") {
         damaged_files(seconds, seed);
+    }
+    if wants("cielo") {
+        sky_reference();
+    }
+    if wants("solidos") {
+        endless_solids(seconds, seed);
     }
 }
 
@@ -70,6 +83,17 @@ fn mouse(editor: &mut Editor, x: i32, y: i32) {
 fn report(editor: &mut Editor, name: &str, create: f64) {
     draw(editor);
     let view = median(|| draw(editor));
+    key(editor, 'Q');
+    draw(editor);
+    let mut turn = 0.0;
+    let four = median(|| {
+        turn += 1.0;
+        // En la principal: las otras tres no deben volver a dibujarse.
+        mouse(editor, 900, 300);
+        editor.event(Event::Wheel(turn % 2.0 - 0.5, Modifiers::default()));
+        draw(editor);
+    });
+    key(editor, 'Q');
     let first = editor.document.scene.objects[0].id;
     editor.document.select(Some(first));
     mouse(editor, 700, 400);
@@ -106,7 +130,7 @@ fn report(editor: &mut Editor, name: &str, create: f64) {
     }
     let history = memory_use().saturating_sub(before);
     println!(
-        "{name:<24} crear {create:>6.0} ms | vista {view:>6.1} | mover {moving:>6.1} | render: \
+        "{name:<24} crear {create:>6.0} ms | vista {view:>6.1} | cuatro {four:>6.1} | mover {moving:>6.1} | render: \
          listo {first_render:>6.0}, fotograma más largo {longest:>5.0}, mover {live:>6.1} ms | 200 pasos {:>4} MB | total {:>5} MB",
         mb(history),
         mb(memory_use()),
@@ -178,6 +202,110 @@ fn big_weights(n: u32) {
         mb(history),
         if painted { "" } else { " | NO HA PINTADO" },
     );
+}
+
+/// Dos toros enlazados: lo que tarda en unirlos, restarlos y dejar lo común.
+fn big_solid(n: u32) {
+    let ring = torus(1.0, 0.4, n, n / 2);
+    let mut place = edilpir_math::Affine::IDENTITY;
+    (place.y, place.z, place.t) = (vec3(0.0, 0.0, 1.0), vec3(0.0, -1.0, 0.0), vec3(0.7, 0.03, 0.02));
+    let times = [Solid::Join, Solid::Subtract, Solid::Intersect].map(|how| {
+        let start = Instant::now();
+        let (mesh, open) = ring.combined(&ring, &place, how).expect("sólido");
+        assert!(open == 0 && mesh.face_count() > 0, "{how:?}: {open} aristas abiertas");
+        format!("{:.0}", start.elapsed().as_secs_f64() * 1e3)
+    });
+    println!("sólidos  {:>7} caras cada uno | unir, restar, común: {} ms", n * (n / 2), times.join(", "));
+}
+
+fn volume(mesh: &Mesh) -> f64 {
+    let p = mesh.positions();
+    let at = |i: u32| p[i as usize];
+    let six = |t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| [at(i).x, at(i).y, at(i).z].map(f64::from));
+        a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+    };
+    mesh.triangles().iter().map(six).sum::<f64>() / 6.0
+}
+
+/// Encadena operaciones al azar entre cuerpos, la mitad alineados y a ras. No puede quedar
+/// ninguna arista abierta, y los volúmenes tienen que cuadrar: lo que suman los dos es lo
+/// que ocupan juntos más lo que comparten.
+fn endless_solids(limit: Duration, seed: u64) {
+    let start = Instant::now();
+    let work = &|thread: u64| {
+        let mut r = Random(seed.wrapping_mul(1000).wrapping_add(thread));
+        let bodies = [
+            cube(1.0), cube(0.5), sphere(0.6, 16, 8), sphere(0.7, 48, 24), cylinder(0.3, 2.0, 12), cylinder(0.5, 1.0, 64),
+            torus(0.5, 0.2, 16, 8), torus(0.6, 0.25, 40, 20),
+        ];
+        let (mut count, mut worst, mut a) = (0u32, 0f64, bodies[0].clone());
+        let mut left = 0;
+        while start.elapsed() < limit {
+            if left == 0 {
+                a = bodies[r.next(8) as usize].clone();
+                left = 1 + r.next(10);
+            }
+            left -= 1;
+            let b = &bodies[r.next(8) as usize];
+            let aligned = r.next(2) == 0;
+            let mut some = |steps: u32, size: f32| {
+                let n = if aligned { steps } else { 1 << 20 };
+                (r.next(n + 1) as f32 / n as f32 - 0.5) * size
+            };
+            let turn = vec3(some(4, 1.0), some(4, 1.0), some(4, 1.0)) * std::f32::consts::TAU;
+            let t = vec3(some(16, 2.0), some(16, 2.0), some(16, 2.0));
+            let mut place = edilpir_math::Affine { t, ..edilpir_math::Affine::rotation(turn) };
+            if r.next(5) == 0 {
+                place.x = -place.x;
+            }
+            let ways = [Solid::Join, Solid::Subtract, Solid::Intersect];
+            let all = ways.map(|how| a.combined(b, &place, how).expect("sólido"));
+            let [join, less, common] = all.each_ref().map(|(mesh, _)| volume(mesh));
+            let (va, vb) = (volume(&a), volume(b));
+            let wrong = (join + common - va - vb).abs().max((less + common - va).abs()) / (va + vb);
+            let open = all.each_ref().map(|(_, open)| *open);
+            assert!(open == [0; 3] && wrong < 1e-3, "semilla {seed}, hilo {thread}, operación {count}: {open:?} abiertas, error {wrong:e}");
+            worst = worst.max(wrong);
+            count += 3;
+            let [join, less, _] = all;
+            let new = if r.next(2) == 0 { join.0 } else { less.0 };
+            if new.face_count() == 0 || new.face_count() > 20_000 {
+                left = 0;
+            } else {
+                a = new;
+            }
+        }
+        (count, worst)
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u64 / 2).max(1);
+    let done: Vec<(u32, f64)> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|t| s.spawn(move || work(t))).collect();
+        all.into_iter().map(|t| t.join().expect("sólidos")).collect()
+    });
+    let (count, worst) = done.iter().fold((0, 0f64), |(n, w), d| (n + d.0, w.max(d.1)));
+    println!("sólidos  {count} operaciones encadenadas | ninguna arista abierta, error de volumen máximo {worst:.0e}");
+}
+
+/// Guardar y abrir un modelo de otros programas.
+fn big_exchange(n: u32) {
+    let mut scene = Scene::default();
+    scene.add("Toro", Arc::new(torus(1.0, 0.4, n, n / 2)), true);
+    let folder = std::env::temp_dir().join(format!("edilpir-cambio-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("carpeta");
+    let mut line = format!("cambiar  {:>7} caras", n * (n / 2));
+    for kind in ["obj", "glb"] {
+        let path = folder.join(format!("toro.{kind}"));
+        let write = median(|| edilpir_exchange::export(&scene, &path).expect("exportar"));
+        let read = median(|| {
+            let back = edilpir_exchange::import(&path).expect("importar");
+            assert_eq!(back.scene.objects[0].mesh.triangles().len(), scene.objects[0].mesh.triangles().len());
+        });
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
+        line += &format!(" | {kind} ({} MB): guardar {write:.0}, abrir {read:.0} ms", mb(size));
+    }
+    println!("{line}");
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 /// Modo edición: lo que tarda cada fotograma al mover y extruir toda la malla.
@@ -403,10 +531,10 @@ fn chaos(limit: Duration, seed: u64) {
             let (x, y) = (r.next(size.0 + 40) as i32 - 20, r.next(size.1 + 40) as i32 - 20);
             let modifiers = Modifiers { ctrl: r.next(6) == 0, shift: r.next(4) == 0 };
             let button = [Button::Left, Button::Left, Button::Middle, Button::Right][r.next(4) as usize];
-            let keys = b"GRSXYZGRSXYZVFDNOSZY123AEIBKFMEIB123CACLTLTLTIIIEE12345E0123456789.-H12HXR3H3";
+            let keys = b"GRSXYZGRSXYZVFDNOSZY123AEIBKFMEIB123CACLTLTLTIIIEE12345E0123456789.-H12HXR3H3QQ+-+-";
             let event = match r.next(13) {
                 0 if r.next(4) == 0 => {
-                    let keys = [Key::F2, Key::F3, Key::Up, Key::Down, Key::Left, Key::Right, Key::Pad('1'), Key::Pad('7'), Key::Pad('.')];
+                    let keys = [Key::F2, Key::F3, Key::Up, Key::Down, Key::Left, Key::Right, Key::Pad('1'), Key::Pad('7'), Key::Pad('5'), Key::Pad('.')];
                     Event::Key(keys[r.next(keys.len() as u32) as usize], modifiers)
                 }
                 12 => Event::Text(char::from_u32(r.next(300)).unwrap_or(' ')),
@@ -560,7 +688,7 @@ fn damaged_files(limit: Duration, seed: u64) {
     save(&scene, &path).expect("guardar");
     let good = std::fs::read(&path).expect("leer");
     let (start, mut tried, mut accepted) = (Instant::now(), 0, 0);
-    while start.elapsed() < limit / 2 {
+    while start.elapsed() < limit / 3 {
         let bad = r.damage(&good);
         std::fs::write(&path, &bad).expect("escribir");
         tried += 1;
@@ -571,8 +699,172 @@ fn damaged_files(limit: Duration, seed: u64) {
         }
     }
     let _ = std::fs::remove_file(&path);
-    damaged_models(&scene, limit / 2, &mut r);
+    damaged_models(&scene, limit / 3, &mut r);
+    second_opinion(&good, limit / 3, &mut r);
     println!("archivos (semilla {seed}): {tried} dañados, {accepted} con todos sus datos intactos");
+}
+
+/// Compilador de Pascal que haya en el equipo, si hay: el que diga `EDILPIR_FPC` o el
+/// de su carpeta habitual.
+fn pascal() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("EDILPIR_FPC") {
+        return Some(path.into());
+    }
+    let places = if cfg!(windows) { &["C:/FPC"][..] } else { &["/usr/bin/fpc", "/usr/local/bin/fpc"] };
+    places.iter().map(PathBuf::from).filter(|p| p.exists()).find_map(|place| {
+        if place.is_file() {
+            return Some(place);
+        }
+        let versions = std::fs::read_dir(place).ok()?.flatten();
+        let compiler = |v: std::fs::DirEntry| v.path().join("bin/i386-win32/ppcrossx64.exe");
+        versions.map(compiler).filter(|p| p.is_file()).max()
+    })
+}
+
+/// Compilador de Fortran: el que diga `EDILPIR_FORTRAN` o el de su carpeta habitual.
+fn fortran() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("EDILPIR_FORTRAN") {
+        return Some(path.into());
+    }
+    let places = if cfg!(windows) {
+        &["C:/msys64/ucrt64/bin/gfortran.exe", "C:/msys64/mingw64/bin/gfortran.exe"][..]
+    } else {
+        &["/usr/bin/gfortran", "/usr/local/bin/gfortran", "/opt/homebrew/bin/gfortran"]
+    };
+    places.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+/// Compara el cielo con `tools/cielo.f90`, que hace las mismas cuentas despacio y con
+/// mucha más precisión.
+fn sky_reference() {
+    let pool = Pool::with_all_cores();
+    let once = median(|| drop(Air::new(0.5, 1.0, None, &pool)));
+    let mut air = Some(Air::new(0.5, 1.0, None, &pool));
+    let again = median(|| air = Some(Air::new(0.4, 1.0, air.take(), &pool)));
+    println!("cielo    otra bruma {once:.1} ms | mover el sol {again:.1} ms");
+    let Some(compiler) = fortran() else {
+        return println!("cielo: sin comparar, no se encuentra gfortran");
+    };
+    let folder = std::env::temp_dir().join(format!("edilpir-cielo-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("carpeta");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/cielo.f90");
+    let tool = folder.join(format!("cielo{}", std::env::consts::EXE_SUFFIX));
+    // En Windows sus propias bibliotecas están junto al compilador.
+    let mut path = compiler.parent().unwrap_or(Path::new("")).as_os_str().to_owned();
+    path.push(if cfg!(windows) { ";" } else { ":" });
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let mut build = Command::new(&compiler);
+    build.args(["-std=f2018", "-O3", "-Wall", "-Wextra", "-Werror", "-fopenmp"]);
+    if cfg!(windows) {
+        build.arg("-static");
+    }
+    let built = build.arg("-J").arg(&folder).arg("-o").arg(&tool).arg(source).env("PATH", path).output().expect("gfortran");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    // Mediodía, tarde, ocaso, crepúsculo y aire sucio.
+    for (sun, haze) in [(1.0, 1.0), (0.3, 1.0), (0.1, 3.0), (0.03, 1.0), (0.0, 1.0), (-0.05, 0.0), (-0.08, 1.0), (0.3, 10.0)] {
+        let air = Air::new(sun, haze, None, &pool);
+        let told = Command::new(&tool).args([sun.to_string(), haze.to_string()]).output().expect("cielo");
+        let told = String::from_utf8_lossy(&told.stdout);
+        let real: Vec<f32> = told.split_ascii_whitespace().map(|w| w.parse().expect("número")).collect();
+        assert_eq!(real.len(), (22 * 22 + 1) * 3, "el patrón no ha terminado");
+        // Lo que no llega a una milésima de lo más claro no se ve.
+        let faint = real[..22 * 22 * 3].iter().fold(0f32, |a, &b| a.max(b)) * 1e-3;
+        let (mut sum, mut worst) = (0.0, 0f32);
+        for (i, expected) in real[..22 * 22 * 3].iter().enumerate() {
+            let (y, x, c) = (i / 66 * 3, i / 3 % 22 * 3, i % 3);
+            let wrong = (air.colors[y * 64 + x][c] - expected).abs() / (expected + faint);
+            sum += wrong;
+            worst = worst.max(wrong);
+        }
+        let mean = sum / (22.0 * 22.0 * 3.0);
+        let direct = (0..3).map(|c| (air.sun[c] - real[22 * 22 * 3 + c]).abs()).fold(0f32, f32::max);
+        println!(
+            "cielo    sol {sun:>5} bruma {haze:>2} | error medio {:.2} %, mayor {:.1} % | luz del sol {direct:.5}",
+            mean * 100.0, worst * 100.0
+        );
+        assert!(mean < 0.02 && worst < 0.1 && direct < 0.01);
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |sum, &byte| {
+        (0..8).fold(sum ^ byte as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 })
+    })
+}
+
+/// Compara el lector con `tools/revisor.pas`, escrito aparte. Los archivos llevan datos
+/// cambiados y el CRC rehecho: solo se notan si se comprueba lo que dicen.
+fn second_opinion(good: &[u8], limit: Duration, r: &mut Random) {
+    let Some(compiler) = pascal() else {
+        return println!("revisor: sin comparar, no se encuentra Free Pascal");
+    };
+    let folder = std::env::temp_dir().join(format!("edilpir-revisor-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("carpeta");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/revisor.pas");
+    let mut out = std::ffi::OsString::from("-FE");
+    out.push(&folder);
+    let built = Command::new(compiler).arg("-O3").arg("-Xs").arg(out).arg(source).output().expect("Free Pascal");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stdout));
+    let tool = folder.join(format!("revisor{}", std::env::consts::EXE_SUFFIX));
+    let ask = |files: &[PathBuf]| {
+        let told = Command::new(&tool).arg("-b").args(files).output().expect("revisor");
+        let told = String::from_utf8_lossy(&told.stdout).into_owned();
+        let lines: Vec<String> = told.lines().map(String::from).collect();
+        assert!(lines.len() == files.len(), "el revisor no ha terminado: {told}");
+        lines
+    };
+
+    // Dónde empieza cada bloque y cuánto mide lo que contiene.
+    let mut blocks = Vec::new();
+    let mut at = 12;
+    while at < good.len() {
+        let size = u64::from_le_bytes(good[at + 4..at + 12].try_into().expect("longitud")) as usize;
+        if size > 0 && &good[at..at + 4] != b"IMAG" {
+            blocks.push((at, size));
+        }
+        at += size + 16;
+    }
+    let files: Vec<PathBuf> = (0..100).map(|i| folder.join(format!("{i}.edil"))).collect();
+    std::fs::write(&files[0], good).expect("escribir");
+    let own = ask(&files[..1]);
+    assert!(own[0].starts_with("bien: "), "{}", own[0]);
+
+    let (start, mut tried, mut accepted) = (Instant::now(), 0, 0);
+    while start.elapsed() < limit {
+        for file in &files {
+            let mut bad = good.to_vec();
+            for _ in 0..1 + r.next(2) {
+                let (at, size) = blocks[r.next(blocks.len() as u32) as usize];
+                let body = at + 12..at + 12 + size;
+                let odd = [0, 1, 2, 3, 4, 200, u32::MAX, f32::NAN.to_bits(), (-1f32).to_bits(), 1 << 31];
+                match r.next(3) {
+                    0 => bad[body.start + r.next(size as u32) as usize] = r.next(256) as u8,
+                    _ => {
+                        let word = body.start + r.next(size as u32 / 4) as usize * 4;
+                        let value = odd[r.next(odd.len() as u32) as usize];
+                        bad[word..word + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                let sum = crc32(&[&bad[at..at + 4], &bad[body.clone()]].concat());
+                bad[body.end..body.end + 4].copy_from_slice(&sum.to_le_bytes());
+            }
+            std::fs::write(file, bad).expect("escribir");
+        }
+        for (file, told) in files.iter().zip(ask(&files)) {
+            let fine = !told.starts_with("mal: ");
+            let agree = match load(file) {
+                Ok(_) => fine,
+                // El revisor no calcula los modificadores.
+                Err(e) => !fine || ["demasiados", "no es finito", "no son válidos"].iter().any(|t| e.contains(t)),
+            };
+            assert!(agree, "no coinciden en {}: {told:?} y {:?}", file.display(), load(file).err());
+            tried += 1;
+            accepted += fine as u32;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    println!("revisor: {tried} archivos con datos cambiados, los dos lectores de acuerdo en todos ({accepted} válidos)");
 }
 
 /// Un modelo de otro programa puede venir mal: se rechaza o se puede usar.

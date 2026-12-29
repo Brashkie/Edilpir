@@ -66,8 +66,7 @@ fn colored(mesh: &Mesh, weights: &[Weight], bone: usize) -> Option<Arc<Mesh>> {
     let all: Vec<[f32; 2]> = weights.iter().map(at).collect();
     let uvs = mesh.triangles().iter().map(|t| t.map(|v| all[v as usize])).collect();
     // Sin las caras, que para verla no hacen falta.
-    let shown = Mesh::new(mesh.positions().to_vec(), mesh.triangles().to_vec()).ok()?;
-    Some(Arc::new(shown.with_uvs(uvs).ok()?))
+    Some(Arc::new(mesh.as_triangles().with_uvs(uvs).ok()?))
 }
 
 /// El hueso del otro lado, o el mismo si no lo hay.
@@ -116,7 +115,7 @@ impl Editor {
                     None => {
                         // La copia guarda el reparto sin tocar el documento.
                         let mut own = object.clone();
-                        Shared::make_mut(&mut own).weights()?.to_vec()
+                        Shared::make_mut(&mut own).weights()?
                     }
                 };
                 View { mesh: colored(object.base(), &weights, bone)?, object, weights, bone, shape }

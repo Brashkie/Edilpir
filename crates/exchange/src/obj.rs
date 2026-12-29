@@ -1,8 +1,10 @@
-//! OBJ y su archivo de materiales, MTL.
+//! OBJ y su archivo de materiales, MTL. La geometría la leen y la escriben los núcleos
+//! (`crates/kernels/native/obj.zig`); aquí están los materiales y las imágenes.
 
 use crate::{Finish, Imported, plain_color, with_visible_uvs};
-use edilpir_geometry::{Faces, Mesh, Uv};
-use edilpir_math::{Vec3, vec3};
+use edilpir_geometry::{Faces, Mesh};
+use edilpir_kernels::obj as native;
+use edilpir_math::Vec3;
 use edilpir_scene::{Pattern, Scene, Texture};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -10,130 +12,28 @@ use std::sync::Arc;
 
 type Read<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, String>;
 
-/// Caras con el mismo objeto y material.
-#[derive(Default)]
-struct Group {
-    name: String,
-    material: String,
-    faces: Faces,
-    corners: Vec<Uv>,
-    mapped: bool,
-    smooth: bool,
-}
-
 /// Admite índices negativos y polígonos, también cóncavos.
-pub fn read(text: &str, name: &str, read: Read) -> Result<Imported, String> {
-    let (mut positions, mut uvs): (Vec<Vec3>, Vec<Uv>) = Default::default();
-    let mut groups: Vec<Group> = Vec::new();
-    let mut slots: HashMap<(String, String), usize> = HashMap::new();
-    let mut current: Option<usize> = None;
-    let (mut object, mut material) = (name.to_string(), String::new());
-    let mut smooth = false;
-    let mut materials = HashMap::new();
-    let mut warnings = Vec::new();
-    let (mut face, mut corners): (Vec<u32>, Vec<Uv>) = Default::default();
-
-    for (number, line) in text.lines().enumerate() {
-        let fail = |what: &str| format!("OBJ, línea {}: {what}", number + 1);
-        let line = line.split('#').next().unwrap_or("").trim();
-        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let rest = rest.trim();
-        let mut words = rest.split_ascii_whitespace();
-        let mut next = || {
-            let word = words.next().ok_or_else(|| fail("faltan coordenadas"))?;
-            let value: f32 = word.parse().map_err(|_| fail("coordenada no válida"))?;
-            if value.is_finite() { Ok(value) } else { Err(fail("coordenada no finita")) }
-        };
-        match word {
-            "v" => positions.push(vec3(next()?, next()?, next()?)),
-            "vt" => uvs.push([next()?, next().unwrap_or(0.0)]),
-            "f" => {
-                face.clear();
-                corners.clear();
-                let mut mapped = true;
-                for word in words {
-                    let mut parts = word.split('/');
-                    // Los positivos empiezan en 1; los negativos cuentan desde el final.
-                    let resolve = |index: i64, count: usize| {
-                        let index = if index < 0 { count as i64 + index } else { index - 1 };
-                        u32::try_from(index).ok().filter(|&i| (i as usize) < count)
-                    };
-                    let index = parts.next().and_then(|s| s.parse().ok());
-                    let index = index.ok_or_else(|| fail("índice no válido"))?;
-                    face.push(
-                        resolve(index, positions.len()).ok_or_else(|| fail("índice fuera de rango"))?,
-                    );
-                    let uv = parts.next().and_then(|s| s.parse().ok());
-                    let uv = uv.and_then(|i| resolve(i, uvs.len())).map(|i| uvs[i as usize]);
-                    mapped &= uv.is_some();
-                    corners.push(uv.unwrap_or_default());
-                }
-                if face.len() < 3 {
-                    return Err(fail("una cara necesita al menos 3 vértices"));
-                }
-                let slot = *current.get_or_insert_with(|| {
-                    *slots.entry((object.clone(), material.clone())).or_insert_with(|| {
-                        groups.push(Group {
-                            name: object.clone(),
-                            material: material.clone(),
-                            smooth,
-                            ..Default::default()
-                        });
-                        groups.len() - 1
-                    })
-                });
-                let group = &mut groups[slot];
-                group.faces.push(&face);
-                group.corners.extend(&corners);
-                group.mapped |= mapped;
-            }
-            "o" | "g" if !rest.is_empty() => (object, current) = (rest.into(), None),
-            "usemtl" => (material, current) = (rest.into(), None),
-            "s" => {
-                smooth = !matches!(rest, "off" | "0");
-                if let Some(i) = current {
-                    groups[i].smooth |= smooth;
-                }
-            }
-            "mtllib" => match read(rest) {
+pub fn read(text: &[u8], name: &str, read: Read) -> Result<Imported, String> {
+    native::read(text, name, |groups, libraries| {
+        let (mut scene, mut materials, mut warnings) = (Scene::default(), HashMap::new(), Vec::new());
+        for file in String::from_utf8_lossy(libraries).lines() {
+            match read(file) {
                 Ok(bytes) => {
                     parse_materials(&String::from_utf8_lossy(&bytes), read, &mut materials, &mut warnings);
                 }
                 Err(error) => warnings.push(error),
-            },
-            _ => {}
+            }
         }
-    }
-
-    let mut scene = Scene::default();
-    for group in groups {
-        // Cada objeto se queda solo con los vértices que usa.
-        let mut own = HashMap::new();
-        let mut kept = Vec::new();
-        let mut faces = Faces::with_capacity(group.faces.len(), group.faces.corners().len());
-        for f in group.faces.iter() {
-            let f: Vec<u32> = f
-                .iter()
-                .map(|&v| {
-                    *own.entry(v).or_insert_with(|| {
-                        kept.push(positions[v as usize]);
-                        kept.len() as u32 - 1
-                    })
-                })
-                .collect();
-            faces.push(&f);
+        for group in groups {
+            let faces = Faces::from_lists(group.corners.to_vec(), group.ends.to_vec());
+            let mesh = Mesh::from_mapped_faces(Vec3::list(&group.positions), faces, &group.uvs)?;
+            let object = scene.add(&String::from_utf8_lossy(&group.name), Arc::new(mesh), group.is_smooth());
+            if let Some(finish) = materials.get(&*String::from_utf8_lossy(&group.material)) {
+                finish.apply(object);
+            }
         }
-        let mesh = if group.mapped {
-            Mesh::from_mapped_faces(kept, faces, &group.corners)?
-        } else {
-            Mesh::from_faces(kept, faces)?
-        };
-        let object = scene.add(&group.name, Arc::new(mesh), group.smooth);
-        if let Some(finish) = materials.get(&group.material) {
-            finish.apply(object);
-        }
-    }
-    Ok(Imported { scene, warnings })
+        Ok(Imported { scene, warnings })
+    })?
 }
 
 type Materials = HashMap<String, Finish>;
@@ -223,39 +123,28 @@ pub fn files(
 ) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut images: HashMap<*const Texture, String> = HashMap::new();
-    let mut obj = format!("# Edilpir\nmtllib {name}.mtl\n");
+    let mut obj = format!("# Edilpir\nmtllib {name}.mtl\n").into_bytes();
     let mut mtl = String::from("# Edilpir\n");
     let (mut first, mut first_uv) = (1, 1);
     for (number, o) in scene.objects.iter().enumerate() {
         let mesh = with_visible_uvs(o);
         let matrix = o.transform.matrix();
-        let mirrored = matrix.determinant() < 0.0;
         let label = o.name.replace(['\n', '\r', '#'], "_");
-        _ = writeln!(obj, "o {label}");
-        for &p in mesh.positions() {
-            let p = matrix.point(p);
-            _ = writeln!(obj, "v {} {} {}", p.x, p.y, p.z);
-        }
+        obj.extend(format!("o {label}\n").bytes());
         let uvs = mesh.corner_uvs();
-        uvs.iter().for_each(|[u, v]| _ = writeln!(obj, "vt {u} {v}"));
-        _ = writeln!(obj, "usemtl m{number}\ns {}", if o.smooth { "1" } else { "off" });
-        let mut corner = 0;
-        let mut write_face = |face: &[u32]| {
-            obj.push('f');
-            for k in 0..face.len() {
-                let k = if mirrored { face.len() - 1 - k } else { k };
-                _ = write!(obj, " {}", first + face[k] as usize);
-                if !uvs.is_empty() {
-                    _ = write!(obj, "/{}", first_uv + corner + k);
-                }
-            }
-            obj.push('\n');
-            corner += face.len();
+        let middle = format!("usemtl m{number}\ns {}\n", if o.smooth { "1" } else { "off" });
+        let object = native::Object {
+            positions: Vec3::arrays(mesh.positions()).into(),
+            corners: mesh.polygons().map_or(mesh.triangles().as_flattened(), Faces::corners).into(),
+            ends: mesh.polygons().map_or(&[][..], Faces::ends).into(),
+            uvs: uvs[..].into(),
+            matrix: [matrix.x, matrix.y, matrix.z, matrix.t].map(Vec3::to_array),
+            middle: middle.as_bytes().into(),
+            first,
+            first_uv,
+            mirrored: (matrix.determinant() < 0.0) as u32,
         };
-        match mesh.polygons() {
-            Some(faces) => faces.iter().for_each(&mut write_face),
-            None => mesh.triangles().iter().for_each(|t| write_face(t)),
-        }
+        native::write(&object, &mut obj);
         first += mesh.positions().len();
         first_uv += uvs.len();
 
@@ -285,7 +174,7 @@ pub fn files(
         }
     }
     files.push((format!("{name}.mtl"), mtl.into_bytes()));
-    files.push((format!("{name}.obj"), obj.into_bytes()));
+    files.push((format!("{name}.obj"), obj));
     files
 }
 
@@ -300,7 +189,7 @@ mod tests {
     #[test]
     fn quads_slashes_and_negative_indices() {
         let text = "# plano\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 4//1\nf -4 -3 -2\n";
-        let scene = read(text, "plano", &nothing).unwrap().scene;
+        let scene = read(text.as_bytes(), "plano", &nothing).unwrap().scene;
         let mesh = &scene.objects[0].mesh;
         assert_eq!((scene.objects.len(), scene.objects[0].name.as_str()), (1, "plano"));
         assert_eq!(mesh.positions().len(), 4);
@@ -312,7 +201,7 @@ mod tests {
     #[test]
     fn malformed_input_is_an_error() {
         for bad in ["v 1 2", "v 1 2 x", "v nan 0 0", "v 0 0 0\nf 1 1", "f 1 2 3", "f 0 0 0", "f -1 -2 -3"] {
-            assert!(read(bad, "x", &nothing).is_err(), "{bad:?} debería fallar");
+            assert!(read(bad.as_bytes(), "x", &nothing).is_err(), "{bad:?} debería fallar");
         }
     }
 
@@ -329,7 +218,7 @@ mod tests {
         let text = "mtllib mis cosas.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\n\
                     o A\ns 1\nusemtl rojo mate\nf 1 2 3\nusemtl foto\nf 1/1 2/2 4/3\n\
                     usemtl rojo mate\nf 2 3 4\no B\nusemtl luz\nf 1 3 4\n";
-        let Imported { scene, warnings } = read(text, "x", &files).unwrap();
+        let Imported { scene, warnings } = read(text.as_bytes(), "x", &files).unwrap();
         assert_eq!(warnings, ["perdida.png: no está"]);
         let [red, photo, light] = &scene.objects[..] else { panic!("{}", scene.objects.len()) };
         assert_eq!((red.mesh.face_count(), red.material.color, red.smooth), (2, [1.0, 0.0, 0.0], true));

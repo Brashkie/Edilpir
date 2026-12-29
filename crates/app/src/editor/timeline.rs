@@ -177,7 +177,7 @@ impl Editor {
     pub(super) fn go_to(&mut self, frame: u32) {
         self.document.set_frame(frame as f32);
         if let Some(values) = self.document.scene.timeline.camera.at(frame as f32) {
-            self.orbit.follow(values);
+            self.main_orbit_mut().follow(values);
         }
     }
 
@@ -225,10 +225,11 @@ impl Editor {
     /// Fija lo seleccionado donde está o, si no hay nada seleccionado, la cámara.
     pub(super) fn insert_key(&mut self) {
         let (ids, frame) = (self.document.selected(), self.now());
+        let main = self.main_orbit().values();
         self.document.checkpoint();
         let scene = &mut self.document.scene;
         if ids.is_empty() {
-            let mut values = self.orbit.values();
+            let mut values = main;
             if let Some(last) = scene.timeline.camera.at(frame as f32) {
                 values[4] += ((last[4] - values[4]) / TAU).round() * TAU; // sin vueltas de más
             }

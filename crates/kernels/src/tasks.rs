@@ -12,6 +12,7 @@ pub(crate) struct Raw {
 
 unsafe extern "C" {
     fn edilpir_pool_open(threads: usize) -> *mut Raw;
+    fn edilpir_pool_shared() -> *mut Raw;
     fn edilpir_pool_close(pool: *mut Raw);
     fn edilpir_pool_threads(pool: *const Raw) -> usize;
     fn edilpir_pool_run(
@@ -23,7 +24,11 @@ unsafe extern "C" {
 }
 
 /// Hilos que duermen cuando no hay trabajo.
-pub struct Pool(*mut Raw);
+pub struct Pool {
+    raw: *mut Raw,
+    /// Si lo cierra quien lo suelta. El común no se cierra nunca.
+    own: bool,
+}
 
 // SAFETY: el núcleo admite encargos desde varios hilos a la vez.
 unsafe impl Send for Pool {}
@@ -48,27 +53,29 @@ impl Pool {
     /// `threads` incluye al hilo que llama; con 1 no se crea ningún hilo.
     pub fn new(threads: usize) -> Pool {
         // SAFETY: sin memoria no vuelve.
-        Pool(unsafe { edilpir_pool_open(threads) })
+        Pool { raw: unsafe { edilpir_pool_open(threads) }, own: true }
     }
 
+    /// El común a todo el programa, que es también el que usan las mallas.
     pub fn with_all_cores() -> Pool {
-        Pool::new(std::thread::available_parallelism().map_or(1, |n| n.get()))
+        // SAFETY: se crea la primera vez y sigue abierto hasta que acaba el programa.
+        Pool { raw: unsafe { edilpir_pool_shared() }, own: false }
     }
 
     pub fn threads(&self) -> usize {
         // SAFETY: está abierto.
-        unsafe { edilpir_pool_threads(self.0) }
+        unsafe { edilpir_pool_threads(self.raw) }
     }
 
     pub(crate) fn raw(&self) -> *mut Raw {
-        self.0
+        self.raw
     }
 
     /// Ejecuta `task(0..count)` en paralelo. Propaga el primer pánico.
     pub fn run(&self, count: usize, task: &(dyn Fn(usize) + Sync)) {
         let own = Call { task, panic: Mutex::new(None) };
         // SAFETY: `own` vive hasta que acaban todas las tareas.
-        unsafe { edilpir_pool_run(self.0, count, (&raw const own).cast(), call) };
+        unsafe { edilpir_pool_run(self.raw, count, (&raw const own).cast(), call) };
         if let Some(payload) = own.panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
             resume_unwind(payload);
         }
@@ -88,12 +95,33 @@ impl Pool {
         // SAFETY: `i < items.len()` y cada `i` se ejecuta exactamente una vez.
         self.run(items.len(), &|i| task(i, unsafe { &mut *base.at(i) }));
     }
+
+    /// Una lista con `make(0..count)`, en orden. Pensada para muchos elementos
+    /// baratos: cada tarea hace un bloque.
+    pub fn collect<T: Send>(&self, count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        const BLOCK: usize = 1024;
+        if count <= BLOCK {
+            return (0..count).map(make).collect();
+        }
+        let mut list = Vec::with_capacity(count);
+        let mut blocks: Vec<_> = list.spare_capacity_mut()[..count].chunks_mut(BLOCK).collect();
+        self.for_each_mut(&mut blocks, |b, block| {
+            for (i, place) in block.iter_mut().enumerate() {
+                place.write(make(b * BLOCK + i));
+            }
+        });
+        // SAFETY: sin pánico, que habría salido ya, están escritos todos.
+        unsafe { list.set_len(count) };
+        list
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // SAFETY: se cierra una vez, y nadie puede estar usándolo.
-        unsafe { edilpir_pool_close(self.0) };
+        if self.own {
+            // SAFETY: se cierra una vez, y nadie puede estar usándolo.
+            unsafe { edilpir_pool_close(self.raw) };
+        }
     }
 }
 

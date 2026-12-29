@@ -1,5 +1,7 @@
 //! Entrada segura a los esqueletos del núcleo (`native/skeleton.zig`).
 
+use std::sync::Arc;
+
 type Point = [f32; 3];
 type Affine = [[f32; 3]; 4];
 
@@ -37,11 +39,17 @@ pub enum Paint {
     Even,
 }
 
-/// Reparto de una malla entre los huesos.
+/// Pesos por página. Un toque de pincel solo copia las páginas que toca.
+const PAGE: usize = 128;
+
+/// Reparto de una malla entre los huesos. Copiarlo casi no cuesta: las copias comparten
+/// las páginas que no cambian.
 #[derive(Clone, Debug)]
 pub struct Weights {
-    list: Vec<Weight>,
-    /// Invariante: todos los huesos de `list` son menores.
+    /// Todas llenas menos la última.
+    pages: Vec<Arc<[Weight]>>,
+    count: usize,
+    /// Invariante: todos los huesos de `pages` son menores.
     bones: usize,
 }
 
@@ -125,6 +133,24 @@ pub fn nearest(from: &[Point], to: &[Point]) -> Vec<u32> {
 }
 
 impl Weights {
+    fn paged(list: &[Weight], bones: usize) -> Weights {
+        Weights { pages: list.chunks(PAGE).map(Arc::from).collect(), count: list.len(), bones }
+    }
+
+    /// El mismo reparto para un esqueleto con más huesos al final.
+    pub fn with_bones(&self, bones: usize) -> Weights {
+        assert!((self.bones..=MAX_BONES).contains(&bones));
+        Weights { bones, ..self.clone() }
+    }
+
+    /// Lo que ocupa sin contar lo que comparte con otro.
+    pub fn bytes(&self, other: Option<&Weights>) -> usize {
+        let shared = |(i, page): &(usize, &Arc<[Weight]>)| {
+            other.and_then(|o| o.pages.get(*i)).is_some_and(|p| Arc::ptr_eq(p, page))
+        };
+        self.pages.iter().enumerate().filter(|p| !shared(p)).map(|(_, p)| size_of_val(&**p)).sum()
+    }
+
     /// Con un reparto ya hecho. Lo que no suma 1 se corrige; si un vértice no tiene
     /// ningún hueso válido, falla.
     pub fn from_list(mut list: Vec<Weight>, bones: usize) -> Option<Weights> {
@@ -136,6 +162,8 @@ impl Weights {
                 }
             }
             let total: f32 = w.parts.iter().sum();
+            // Lo que ya está bien no cambia ni en el último decimal.
+            let total = if (total - 1.0).abs() < 1e-5 { 1.0 } else { total };
             if !(total > 1e-6 && total.is_finite()) {
                 return None;
             }
@@ -144,7 +172,7 @@ impl Weights {
             order.sort_by(|&a, &b| w.parts[b].total_cmp(&w.parts[a]));
             *w = Weight { bones: order.map(|i| w.bones[i]), parts: order.map(|i| w.parts[i] / total) };
         }
-        (bones > 0).then_some(Weights { list, bones })
+        (bones > 0).then(|| Weights::paged(&list, bones))
     }
 
     /// Un toque de pincel alrededor de un punto. `spare` es el hueso que recibe lo
@@ -160,14 +188,30 @@ impl Weights {
         amount: f32,
         mode: Paint,
     ) -> bool {
-        assert!(positions.len() == self.list.len() && bone < self.bones && spare < self.bones);
+        assert!(positions.len() == self.count && bone < self.bones && spare < self.bones);
         if !(radius > 0.0 && (radius * radius).recip().is_finite() && (0.0..=1.0).contains(&amount)) {
             return false;
         }
-        let (list, count) = (self.list.as_mut_ptr(), positions.len());
+        // Solo las páginas con algún vértice cerca, juntas: así se ven a la vez.
+        let near = |p: &Point| (0..3).map(|i| (p[i] - center[i]) * (p[i] - center[i])).sum::<f32>() < radius * radius;
+        let touched: Vec<usize> =
+            positions.chunks(PAGE).enumerate().filter(|(_, own)| own.iter().any(near)).map(|(i, _)| i).collect();
+        let mut list: Vec<Weight> = Vec::with_capacity(touched.len() * PAGE);
+        let mut points: Vec<Point> = Vec::with_capacity(touched.len() * PAGE);
+        for &i in &touched {
+            list.extend_from_slice(&self.pages[i]);
+            points.extend_from_slice(&positions[i * PAGE..][..self.pages[i].len()]);
+        }
+        let (weights, count) = (list.as_mut_ptr(), points.len());
         let (bone, spare) = (bone as u8, spare as u8);
         // SAFETY: tamaños y huesos comprobados.
-        unsafe { edilpir_paint(list, positions.as_ptr(), count, &center, radius, bone, spare, amount, mode as u32) }
+        let done =
+            unsafe { edilpir_paint(weights, points.as_ptr(), count, &center, radius, bone, spare, amount, mode as u32) };
+        if done {
+            // Solo la última puede no estar llena, y va al final.
+            touched.iter().zip(list.chunks(PAGE)).for_each(|(&i, own)| self.pages[i] = own.into());
+        }
+        done
     }
 
     /// Reparte una malla según lo cerca que está de cada hueso.
@@ -189,21 +233,22 @@ impl Weights {
             )
         };
         assert!(done, "sin memoria");
-        Weights { list, bones: joints.len() }
+        Weights::paged(&list, joints.len())
     }
 
-    pub fn list(&self) -> &[Weight] {
-        &self.list
+    /// Uno por vértice.
+    pub fn list(&self) -> Vec<Weight> {
+        self.pages.concat()
     }
 
     /// Los vértices, movidos por sus huesos.
     pub fn deform(&self, positions: &[Point], bones: &[Affine]) -> Vec<Point> {
-        assert!(positions.len() == self.list.len() && bones.len() == self.bones);
+        assert!(positions.len() == self.count && bones.len() == self.bones);
         let mut out = vec![[0.0; 3]; positions.len()];
-        // SAFETY: tamaños comprobados, y los huesos por la invariante.
-        unsafe {
-            edilpir_skin(positions.as_ptr(), self.list.as_ptr(), positions.len(), bones.as_ptr(), out.as_mut_ptr())
-        };
+        for ((page, from), to) in self.pages.iter().zip(positions.chunks(PAGE)).zip(out.chunks_mut(PAGE)) {
+            // SAFETY: los tres miden lo mismo, y los huesos existen por la invariante.
+            unsafe { edilpir_skin(from.as_ptr(), page.as_ptr(), page.len(), bones.as_ptr(), to.as_mut_ptr()) };
+        }
         out
     }
 }

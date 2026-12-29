@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 16, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 20, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -30,18 +30,18 @@ La visión marca la dirección. Lo que se construye en cada momento lo marca la 
 
 ## 3. Lenguajes
 
-Edilpir es multilenguaje. Cada lenguaje se usa donde encaja mejor, sin que ninguno sea obligatorio.
+Edilpir es multilenguaje, con una lista cerrada: Zig, Rust, C, Fortran, ensamblador y Free Pascal. Cada uno se usa donde encaja mejor.
 
 | Lenguaje | Papel | Estado |
 |---|---|---|
-| Zig | **Núcleo.** Hoy: matemáticas, mallas, rasterizador, path tracing, animación, esqueletos, escultura, imágenes (PNG y JPEG), formato `.edil`, escena, historial, física, reparto entre hilos, árbol de cajas del render, controles de la interfaz, todos los paneles y parte del editor (cámara, herramientas y selección) | En uso y creciendo |
-| Rust | Los modos del editor, ventana, glTF, OBJ y luz del cielo | En uso; se irá sustituyendo |
+| Zig | **Núcleo.** Hoy: matemáticas, mallas, rasterizador, path tracing, animación, esqueletos, escultura, imágenes (PNG y JPEG), formato `.edil`, escena, historial, física, reparto entre hilos, árbol de cajas del render, sólidos, luz del cielo, OBJ, controles de la interfaz, todos los paneles y parte del editor (cámara, herramientas y selección) | En uso y creciendo |
+| Rust | Los modos del editor, ventana, glTF y entrada segura al núcleo | En uso; se irá sustituyendo |
 | C | Reducción de ruido y conversión de color | En uso |
-| Fortran | Álgebra lineal densa | Sin uso concreto. La física se ha hecho en Zig: su método no necesita resolver sistemas densos, y así no hay que instalar otro compilador |
+| Fortran | Patrones de medida en doble precisión: el cielo (`tools/cielo.f90`) y la luz que devuelven los metales rugosos (`tools/metal.f90`) | En uso desde la revisión 20. Es opcional: para compilar Edilpir no hace falta |
 | Assembly | Suma de comprobación (CRC-32) de los PNG | En uso desde la revisión 12, en x86-64. Se añade donde gane en un benchmark |
-| Free Pascal | Herramientas auxiliares | Sin uso concreto todavía |
+| Free Pascal | Revisor de proyectos `.edil` (`tools/revisor.pas`): lee el formato por su cuenta y vigila al lector y al escritor principales | En uso desde la revisión 19. Es opcional: para compilar Edilpir no hace falta |
 
-**Excluidos:** Python y TypeScript.
+**Excluidos:** C++, Python y TypeScript.
 
 Zig compila también el código C para cualquier destino, así que basta con instalar Rust y Zig 0.14.
 
@@ -72,6 +72,19 @@ El rasterizador se comparó dibujando 500 escenas al azar con el anterior: de 42
 El formato y las imágenes se compararon convirtiendo cuatro proyectos y 46 millones de píxeles de fotos JPEG: los archivos y los píxeles son idénticos. Leer PNG es 1,8 veces más rápido, por el algoritmo; escribirlos tarda lo mismo y leer JPEG, un 4 % más. Como leen archivos ajenos, estos módulos se compilan siempre con las comprobaciones de índices activadas.
 
 La escena y el historial se compararon convirtiendo cinco proyectos a `.edil` y a `.glb`: los archivos son idénticos. Con 50 000 objetos, dibujar la vista cuesta 1 ms más que antes y moverlos, unos 13 ms menos. Las mallas y las imágenes siguen siendo de Rust, que las presta al núcleo contando referencias. La interfaz se comparó píxel a píxel en 100 imágenes durante 700 acciones al azar, sin diferencias achacables al cambio.
+
+En la revisión 18 las copias de la escena comparten la lista de objetos hasta que alguna la cambia: con 50 000 objetos, 200 pasos de historial pasan de ocupar 76 MB a no notarse. También se reparten entre hilos la preparación y los vértices del dibujo, y mover un objeto entre esos 50 000 baja de unos 40 ms a 18. El estrés con acciones al azar encontró en ese cambio una escritura fuera de sitio al añadir a una lista compartida vacía; está corregida y tiene su propia prueba.
+
+En la revisión 19 las versiones de una malla comparten lo que no cambia. Mover vértices, posar o esculpir sin crear detalle ya no copia los polígonos, y los pesos van en páginas de 128, de las que una pincelada solo copia las que toca. El historial cuenta solo lo que añade cada paso: pintando sobre un millón de triángulos, el tope de 512 MB obligaba a olvidar los pasos más antiguos y ahora caben los 200 en unos 170 MB.
+
+En la revisión 20 pasan a Zig los sólidos, que estaban en C++, y la luz del cielo, la lectura y escritura de OBJ y la unión de vértices repetidos de glTF, que estaban en Rust. Las cuatro cosas van más rápidas porque cambia el método, no por el lenguaje:
+
+- **Sólidos.** Buscar qué triángulos se tocan, cortarlos, decidir qué queda y soldar se reparte entre los hilos. Lo que cae fuera de la zona común no se examina.
+- **Cielo.** Una tabla guarda cuánta luz deja pasar el aire en cada dirección, otra guarda los rebotes, y el paso por la sombra de la Tierra se calcula exacto en vez de a saltos.
+- **OBJ.** El archivo se lee por trozos entre los hilos, con los decimales redondeados exactamente.
+- **Selección y edición.** También se reparten. Mover una malla ya no obliga a comprobar otra vez los polígonos, que son los mismos.
+
+El lector de JSON se queda en Rust: trabaja con árboles pequeños y no ganaría nada.
 
 La selección del modo edición se comparó con la anterior en 7500 acciones al azar sobre cinco mallas: los mismos elementos elegidos y las mismas marcas. La física nació ya en Zig. Los paneles se compararon en 8800 acciones al azar: la misma imagen y el mismo documento, bit a bit, tras cada una.
 
@@ -109,12 +122,18 @@ Estado actual: **ninguna** aparte de la biblioteca estándar de Rust y las bibli
 | `crates/kernels/native/raster.zig` | Zig | Núcleo: rasterizador por baldosas, dibujos e imágenes, contorno, cuadrícula, líneas y puntos |
 | `crates/kernels/native/math.zig` | Zig | Núcleo: vectores, giros e inversas |
 | `crates/kernels/native/geometry.zig` | Zig | Núcleo: edición de polígonos, coordenadas UV, modificadores, primitivas y subdivisión (Catmull-Clark y Loop) |
+| `crates/kernels/native/solid.zig` | Zig | Núcleo: suma, resta e intersección de sólidos |
+| `crates/kernels/native/sky.zig` | Zig | Núcleo: luz del cielo y del sol a través de la atmósfera |
+| `crates/kernels/native/obj.zig`, `unique.zig` | Zig | Núcleo: lectura y escritura de OBJ, y vértices repetidos |
+| `crates/kernels/native/trace.zig` | Zig | Núcleo: trazado de caminos y materiales |
+| `tools/cielo.f90`, `metal.f90` | Fortran | Programas aparte: patrón de medida del cielo y tabla de los metales rugosos |
+| `tools/revisor.pas` | Free Pascal | Programa aparte: comprueba y resume un `.edil` sin usar nada del núcleo |
 | `crates/geometry` | Rust | Guarda las mallas y ofrece las operaciones del núcleo |
 | `crates/scene` | Rust | Entrada segura a la escena del núcleo, materiales, esqueletos y simulación en segundo plano |
-| `crates/exchange` | Rust | Importar y exportar glTF y OBJ, con lector de JSON propio |
+| `crates/exchange` | Rust | Importar y exportar glTF, con lector de JSON propio, y los materiales de OBJ |
 | `crates/raster` | Rust | Cámara, imagen y reparto del rasterizador entre los hilos |
-| `crates/kernels` | Zig y C | Trazado de caminos, reducción de ruido, tono y entrada segura al núcleo |
-| `crates/pathtrace` | Rust | Preparación de la escena, acumulación progresiva y modelo de atmósfera |
+| `crates/kernels` | Zig, C y Rust | Reducción de ruido, tono y entrada segura al núcleo |
+| `crates/pathtrace` | Rust | Preparación de la escena, acumulación progresiva y muestreo de lámparas |
 | `crates/ui` | Rust | Entrada segura a los controles del núcleo |
 | `crates/platform` | Rust | Ventana, entrada, diálogos y tipografía; hoy, Windows |
 | `crates/app` | Rust | Editor y herramienta de consola |
@@ -140,7 +159,19 @@ Se busca la comodidad de los programas profesionales, con diseño propio. Todo s
 - **Con un menú abierto, lo de debajo no ve el ratón.** Pulsar fuera solo lo cierra.
 - **Las pruebas usan los controles por su nombre**, no por su posición: buscan dónde se ha dibujado «Cubo» y pulsan ahí. Se puede mover un botón sin romperlas.
 - **Todo arrastre es un solo paso de deshacer**, también el de una flecha de la vista. Agarrarla sin arrastrar cuenta como un clic normal.
-- **Falta** la vista sin perspectiva (ortográfica), que necesita cambios en el rasterizador y en el render, y repartir la ventana en varias vistas.
+- **Vista ortográfica: resuelto** en la revisión 17. Es un teleobjetivo: la misma cámara 256 veces más lejos, con los márgenes de profundidad ajustados. En la prueba, lo más cercano y lo más lejano de lo encuadrado se apartan menos de medio píxel de unas paralelas perfectas.
+- **Cuatro vistas: resuelto** en la revisión 18. El editor trabaja siempre con una, la que está bajo el ratón, y las otras esperan aparte: al pasar a otra se intercambian su cámara, su sitio y su imagen. Así ninguna herramienta tiene que saber que hay varias. Solo se vuelven a dibujar las que cambian.
+- **Falta** poder elegir otros repartos y sacar una vista a otra ventana.
+
+### Sólidos
+
+Unir, restar y dejar lo común trabajan sobre las mallas, no sobre superficies exactas.
+
+- Cada triángulo se corta por donde lo atraviesan los del otro cuerpo. Cada trozo se conserva o no según cuántas veces lo rodea el otro cuerpo, y los trozos de una misma cara se vuelven a juntar: dos cubos unidos dan 12 caras, no decenas de triángulos.
+- Las cuentas van en doble precisión con un margen de una millonésima del tamaño. Donde dos caras coinciden queda una sola.
+- El redondeo deja a veces rendijas sin anchura o láminas sin grosor, y se cierran o se funden con su vecina. Si aun así queda una arista abierta, se aparta el segundo cuerpo una distancia que no se nota y se repite, hasta cuatro veces.
+- En más de 150 000 operaciones al azar encadenadas, la mitad con cuerpos que se tocan a ras, ninguna dejó aristas abiertas ni un volumen equivocado.
+- En mallas de cientos de miles de caras puede quedar alguna arista con más de dos caras. No se nota, salvo al biselarla.
 
 ### Física
 
@@ -176,40 +207,54 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Path tracing a 720p, escena de ejemplo | Sin fijar | 49 M muestras/s | 34 M muestras/s, con vidrio, texturas, muestreo de lámparas y atmósfera |
 | Ruido a igual tiempo con una lámpara pequeña (varianza) | Sin fijar | 1 | Unas 50 veces menor |
 | Ruido a igual tiempo en la escena de ejemplo (varianza) | Sin fijar | 1 | Un 20 % menor |
-| Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 31 a 35 M muestras/s |
+| Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 34 M muestras/s |
 | Preparar el BVH de 1 M de triángulos | Sin fijar | 0,20 a 0,26 s | 0,10 a 0,11 s |
 | Preparar el BVH de 9 M de triángulos | Sin fijar | 1,9 a 2,2 s | 1,0 a 1,1 s |
 | Reducción de ruido a 720p | Sin fijar | 56 ms | 42 a 56 ms |
-| Recalcular el cielo al mover el sol | Sin fijar | 85 ms | 2 ms |
-| Recalcular el cielo al cambiar la bruma | Sin fijar | 85 ms | 51 ms |
-| Editor con 10 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 10 ms |
-| Editor con 50 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 29 a 31 ms |
+| Recalcular el cielo al mover el sol | Sin fijar | 85 ms | 0,7 ms |
+| Recalcular el cielo al cambiar la bruma | Sin fijar | 85 ms | 15 ms |
+| Error mayor del cielo con el sol en el horizonte | Sin fijar | 22,6 % | 0,7 % |
+| Editor con 10 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 6 a 8 ms |
+| Editor con 50 000 objetos, por fotograma | < 33 ms | No terminaba de crearlos | 17 a 18 ms |
 | Fotograma más largo mientras se prepara el render, 1 M de triángulos | Sin fijar | 42 a 57 ms | 24 ms |
 | Fotograma más largo mientras se prepara el render, 9 M de triángulos | Sin fijar | 129 a 321 ms | 32 ms |
-| Extruir todas las caras de una malla de 20 000, por fotograma | Sin fijar | No existía | 16 ms |
+| Extruir todas las caras de una malla de 20 000, por fotograma | Sin fijar | 16 ms | 8 ms |
+| Mover una malla de 245 000 caras en modo edición, por fotograma | Sin fijar | 127 ms | 33 a 35 ms |
+| Mover una malla de 980 000 caras en modo edición, por fotograma | Sin fijar | No se podía | 105 a 113 ms |
+| Insertar caras en todas las de la malla de 245 000, por fotograma | Sin fijar | 422 ms | 101 a 133 ms |
+| Unir dos cuerpos de 20 000 caras | Sin fijar | 60 ms | 15 ms |
+| Unir dos cuerpos de 245 000 caras | Sin fijar | 3,3 s | 0,16 s |
+| Abrir un OBJ de 500 000 caras | Sin fijar | 262 ms | 71 a 75 ms |
+| Guardar un OBJ de 500 000 caras | Sin fijar | 261 ms | 93 a 96 ms |
+| Abrir un GLB de 500 000 caras | Sin fijar | 138 ms | 85 ms |
+| Luz que devuelve un metal del todo rugoso | 100 % | 31 % | Más del 98 % |
 | Extruir la malla de 245 000 caras, solo la operación | Sin fijar | 501 ms | 29 ms |
 | Biselar 5000 aristas de esa malla | Sin fijar | 411 ms | 40 ms |
 | Repartir la imagen por trozos en esa malla | Sin fijar | 1413 ms | 88 ms |
 | Exportar 101 imágenes de 1080p con una muestra | Sin fijar | 82 s | 24 s |
-| Esculpir una malla de 90 000 triángulos, por fotograma | < 33 ms | No existía | 4 a 5 ms |
-| Esculpir una malla de 1 M de triángulos, por fotograma | < 33 ms | No existía | 20 a 22 ms |
+| Esculpir una malla de 90 000 triángulos, por fotograma | < 33 ms | No existía | 5 ms |
+| Esculpir una malla de 1 M de triángulos, por fotograma | < 33 ms | No existía | 15 a 17 ms |
 | Lo mismo creando detalle, 90 000 triángulos | < 33 ms | 9 a 10 ms | 6 a 8 ms |
 | Lo mismo creando detalle, 1 M de triángulos | < 33 ms | 53 a 61 ms | 23 a 27 ms |
 | Posar 20 huesos, 90 000 triángulos, por fotograma | < 33 ms | No existía | 6 ms |
-| Posar 20 huesos, 1 M de triángulos, por fotograma | < 33 ms | No existía | 26 ms |
+| Posar 20 huesos, 1 M de triángulos, por fotograma | < 33 ms | No existía | 23 ms |
 | Repartir 1 M de triángulos entre 20 huesos, al crearlos | Sin fijar | No existía | 442 ms |
-| Pintar pesos en 1 M de triángulos, por fotograma | < 33 ms | 94 ms | 46 ms |
+| Pintar pesos en 1 M de triángulos, por fotograma | < 33 ms | 94 ms | 33 a 37 ms |
+| 200 pinceladas de pesos en 1 M de triángulos, en el historial | Sin fijar | 516 MB, y perdía los pasos más antiguos | 170 MB con todos |
 | Simular una tela de 10 000 vértices, por fotograma | Sin fijar | 72 a 83 ms | 12 a 14 ms; 49 ms con un hilo |
 | Simular 200 cajas que caen y se amontonan, por fotograma | Sin fijar | 59 a 81 ms | 12 a 19 ms; 44 a 66 ms con un hilo |
 | 200 pasos de historial con 1000 objetos | Sin fijar | 23 MB | 1 MB |
-| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 28 MB |
+| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 29 MB; 113 MB con el render en vivo |
+| RAM con 1 M de triángulos | Sin fijar | Sin medir | 80 MB; 225 MB con el render en vivo |
+| RAM con 4 M de triángulos | Sin fijar | Sin medir | 200 MB; 539 MB con el render en vivo |
+| Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 70 a 95 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 2,2 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 2,8 MB |
 
 Cómo leer estos datos:
 
-- Las filas de rasterizado, escultura, esqueletos, path tracing de la escena de ejemplo, cielo, RAM, reposo y tamaño se han medido en la fecha indicada. Las demás son de la víspera.
-- El inicio (meta: < 500 ms) se midió en el primer visor, 29 a 42 ms, y no se ha repetido con el editor.
+- Las filas de escultura, esqueletos, path tracing, cielo, edición, sólidos, archivos y tamaño se han medido en la fecha indicada con la revisión 20. Las demás vienen de la revisión anterior.
+- La RAM es la memoria física del proceso, medida en la ventana real de 1440 × 900.
 - Los FPS son medianas y miden solo el rasterizado de un toro con color plano, sin interfaz ni copia a la ventana.
 - Una muestra es un camino completo desde un píxel, con hasta 8 rebotes.
 - El muestreo directo de lámparas baja las muestras por segundo, porque cada rebote puede lanzar un rayo más, pero cada muestra trae menos ruido. Por eso se compara el ruido a igual tiempo.
@@ -220,15 +265,18 @@ Cómo leer estos datos:
 Límites conocidos:
 
 - Una malla de 9 M de triángulos ocupa 1,3 GB con el render preparado.
-- Modelar sobre cientos de miles de caras a la vez no es fluido. Con 245 000 seleccionadas, extruir tarda unos 85 ms por fotograma e insertar 0,45 s. Casi todo se va ya en la selección y el dibujo, no en la operación.
+- Modelar sobre cientos de miles de caras a la vez roza la fluidez. Con 245 000 seleccionadas, mover o extruir tarda unos 35 ms por fotograma, e insertar, que deja 1,2 millones de caras, de 100 a 130. Con 980 000, que es casi el tope de un millón, mover tarda unos 110 ms e insertar unos 400. Con una imagen puesta insertar tarda más, porque hay que repartirla de nuevo en cada fotograma.
+- Con el sol ya puesto, el color del cielo se aparta del patrón un 1,6 % de media y hasta un 6,6 %.
 - Los huesos deforman con mezcla lineal: los giros muy grandes estrechan la articulación. El reparto automático puede dejar pequeñas abolladuras en axilas e ingles, que se corrigen pintando.
-- Pintar pesos con un millón de triángulos no llega a la meta de 33 ms por fotograma.
+- Pintar pesos con un millón de triángulos se queda en el límite de la meta de 33 ms por fotograma.
 - La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
 - La reducción de ruido solo va 3,3 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
 
 ## 8. Calidad
 
 - `edilpir-stress` prueba escenas enormes, uso aleatorio y archivos dañados. Cada fallo que encuentra se corrige y, si es posible, queda cubierto por una prueba automática.
+- El revisor en Pascal y el lector principal se comparan con archivos a los que se cambian datos y se les rehace el CRC, para que solo se note leyendo lo que dicen. En más de 60 000 archivos coincidieron siempre en cuáles valen.
+- El cielo se compara con un patrón escrito aparte en Fortran, en doble precisión y con muchos más pasos, para ocho alturas del sol y brumas. Los metales rugosos se comprueban con una esfera dentro de un horno: tiene que devolver toda la luz que recibe.
 - Las pruebas cubren sobre todo lo que falla en silencio: cobertura exacta de píxeles, recorte, concurrencia y archivos dañados.
 - Los `.glb` exportados se comprueban con un verificador propio de la especificación de glTF 2.0, independiente del importador.
 - La importación de esqueletos se comprueba contra la fórmula de la norma con un esqueleto hecho a la manera de otros programas (ejes propios, escala de 0,01, huesos sin orden). Aún no se ha probado con archivos reales de otros programas.
@@ -266,6 +314,8 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Bisel redondeado con varios segmentos
 - [x] Corte recto (cuchillo)
 - [x] Modificadores no destructivos: espejo, suavizado y repetición
+- [x] Unir, restar y cortar sólidos
+- [x] Más modificadores: redondear, dar grosor, torcer, afinar y copiar en corona
 - [ ] Ventana en Linux
 
 ### 0.3: dar aspecto
@@ -300,12 +350,14 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Reparto entre hilos y panel de animación en el núcleo en Zig
 - [x] BVH y todos los paneles en el núcleo en Zig
 - [x] Menús, buscador, iconos, asas en la vista, bola de ejes y panel con secciones, ojos y nombres
-- [ ] Vista ortográfica y varias vistas a la vez
+- [x] Vista ortográfica
+- [x] Cuatro vistas a la vez
+- [x] Sólidos, cielo y OBJ en el núcleo en Zig
 - [ ] Modos del editor y ventana en el núcleo en Zig
 
 ### Después
 
-El orden se decidirá según el uso real: nodos y más modificadores, pelo y partículas, macOS y ARM64 optimizado, extensiones, composición y vídeo.
+El orden se decidirá según el uso real: nodos, modificador de sólidos que no se aplique hasta el final, pelo y partículas, macOS y ARM64 optimizado, extensiones, composición y vídeo.
 
 El **CAD** se tratará casi como otro producto. Necesita un núcleo de sólidos exactos (B-rep) y un solucionador de restricciones, muy distintos de las mallas.
 
@@ -328,7 +380,7 @@ CAD, vídeo, composición, fluidos y aceleración por GPU. Son parte de la visi�
 | Antes | Ahora | Motivo |
 |---|---|---|
 | Competir con cuatro programas a la vez | Una identidad inicial concreta | Permite acabar algo y demostrarlo |
-| Seis lenguajes posibles, sin papeles definidos | Zig, Rust, C y ensamblador con papeles concretos; el resto, cuando haya un uso | Multilenguaje sin complejidad innecesaria |
+| Seis lenguajes posibles, sin papeles definidos | Zig, Rust, C, Fortran, ensamblador y Free Pascal, con papeles concretos | Multilenguaje sin complejidad innecesaria |
 | Rust en la base del programa | Zig como núcleo, por módulos (desde la revisión 8) | Decisión del autor; el rendimiento es equivalente |
 | Sin dependencia de GPU | Lo mismo, admitiendo GPU opcional futura | Coherente con aprovechar el hardware |
 | Interfaz en la fase 4 | Ventana y visor desde el primer día | No se puede probar el modelado a ciegas |
