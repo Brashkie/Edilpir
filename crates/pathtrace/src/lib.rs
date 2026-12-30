@@ -7,11 +7,12 @@
 //! al mover un objeto solo se rehace el pequeño árbol de instancias.
 
 use edilpir_geometry::Mesh;
-use edilpir_kernels::render::{self, Render, Shape};
+use edilpir_kernels::compose::{OBJECT, wants};
+use edilpir_kernels::render::{self, MOST_OUTLINES, Outline, Render, Shape, Steps};
 use edilpir_kernels::{self as kernels, Kernels, bvh::Bvh, tasks::Pool};
 use edilpir_math::Vec3;
 use edilpir_raster::{Camera, Image, Look, Paint};
-use edilpir_scene::{Lens, Object, Pattern, Scene, Sky, Texture};
+use edilpir_scene::{Lens, Object, ObjectId, Pattern, Scene, Sky, Texture};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -79,6 +80,8 @@ pub struct PathTracer {
     scene: Scene,
     /// Solo para aprovechar su sitio.
     shapes: Vec<Shape>,
+    /// Las siluetas que usan los nodos.
+    outlines: Vec<Outline>,
 }
 
 impl PathTracer {
@@ -96,6 +99,7 @@ impl PathTracer {
             meshes: HashMap::new(),
             scene: Scene::default(),
             shapes: Vec::new(),
+            outlines: Vec::new(),
         }
     }
 
@@ -216,12 +220,40 @@ impl PathTracer {
         // y las mallas, sus árboles y las imágenes no cambian una vez hechos.
         unsafe { self.render.set_scene(instances, &shapes, &world) };
         self.shapes = shapes;
+        self.watch();
+    }
+
+    /// Dice al núcleo de quién es cada objeto de los que hay que medir la silueta: suyos son
+    /// también su pelo, sus copias y sus partículas.
+    fn watch(&mut self) {
+        let marks: Vec<u64> = if self.outlines.is_empty() {
+            Vec::new()
+        } else {
+            let whose = |o: &Outline, id: ObjectId| id.owner().0 + 1 == o.which;
+            let bits = |id| self.outlines.iter().zip(0..).fold(0, |all, (o, i)| all | u64::from(whose(o, id)) << i);
+            self.scene.objects.iter().map(|o| bits(o.id)).collect()
+        };
+        self.render.watch(&self.outlines, &marks);
     }
 
     /// Cambia el acabado sin descartar lo acumulado; la abertura y el enfoque, no.
     pub fn set_finish(&mut self, lens: &Lens) {
         self.scene.world.lens = *lens;
         self.render.set_finish(lens);
+    }
+
+    /// Cambia la composición sin descartar lo acumulado, si no pide siluetas nuevas.
+    /// `set_scene` no la toca: es de quien sabe en qué fotograma está.
+    pub fn set_steps(&mut self, steps: Steps) {
+        self.render.set_steps(steps);
+        let mut list: Vec<_> = steps.nodes.iter().filter_map(wants).filter(|w| w.0 == OBJECT).map(|(_, mode, which)| Outline { mode, which }).collect();
+        list.sort_unstable();
+        list.dedup();
+        list.truncate(MOST_OUTLINES);
+        if list != self.outlines {
+            self.outlines = list;
+            self.watch();
+        }
     }
 
     /// Cambia la vista y descarta lo acumulado.
@@ -306,6 +338,7 @@ fn luminance([r, g, b]: [f32; 3]) -> f32 {
 mod tests {
     use super::*;
     use edilpir_kernels::render::Light;
+    use edilpir_kernels::shader::Node;
     use edilpir_geometry::{cube, sphere, torus};
     use edilpir_math::vec3;
 
@@ -383,6 +416,60 @@ mod tests {
         }
         let (near, far) = (lit(0.15, 1.5), lit(0.15, 9.0));
         assert!(near > sharp * 1.8 && far > sharp * 1.3, "{sharp} {near} {far}");
+    }
+
+    /// La silueta de un objeto se extiende con el desenfoque, se ve a través de un cristal y no
+    /// a través de lo demás, salvo que se pida entera.
+    #[test]
+    fn outlines_follow_the_lens_and_the_glass() {
+        let mut scene = Scene::default();
+        let ball = scene.add("Bola", Arc::new(sphere(0.4, 32, 16)), true).id;
+        let pane = scene.add("Placa", Arc::new(cube(1.0)), false);
+        pane.transform.position.z = 1.0;
+        pane.transform.scale = vec3(3.0, 3.0, 0.05);
+        pane.hidden = true;
+        let pane = pane.id;
+        // El objeto, y el resultado, que sale de él.
+        let node = |op, mode, from, value: f32| {
+            let (mut values, mut links) = ([0.0; 12], [u32::MAX; 6]);
+            (values[0], links[0]) = (value, from);
+            Node { op, mode, links, values, at: [0.0; 2] }
+        };
+        const SIZE: usize = 48;
+        // Cuánto ocupa la silueta y en cuántos píxeles se ve a medias.
+        let measure = |scene: &Scene, mode| {
+            let mut t = PathTracer::new(Arc::new(Pool::new(4)));
+            t.set_steps(Steps { nodes: &[node(OBJECT, mode, u32::MAX, ball.0 as f32 + 1.0), node(0, 0, 0, 1.0)], frame: 0, guests: &[] });
+            t.set_scene(scene);
+            t.set_view(camera(3.0, 0.3), SIZE, SIZE);
+            while t.passes() < 32 {
+                t.advance(Duration::MAX);
+            }
+            let mut image = Image::new(1, 1);
+            t.resolve(true, 1.0, &mut image);
+            let codes: Vec<u32> = image.pixels().iter().map(|p| p & 255).collect();
+            assert_eq!(t.passes(), 32);
+            // El revelado no llega al blanco del todo.
+            let white = codes.iter().max().unwrap().max(&200) - 2;
+            (codes.iter().filter(|c| **c >= white).count(), codes.iter().filter(|c| (8..white).contains(*c)).count())
+        };
+        let (full, edge) = measure(&scene, 0);
+        assert!(full > 250 && edge < full / 2, "{full} {edge}");
+        // Enfocado delante de la bola, el borde se abre.
+        scene.world.lens = Lens { aperture: 0.15, focus: 1.2, ..Lens::default() };
+        let (inner, wide) = measure(&scene, 0);
+        assert!(inner < full && wide > edge * 2, "{inner} {wide}");
+        scene.world.lens = Lens::default();
+
+        // Tapada no se ve, y entera sí.
+        scene.get_mut(pane).unwrap().hidden = false;
+        assert_eq!(measure(&scene, 0), (0, 0));
+        assert_eq!(measure(&scene, 1).0, full);
+        // Tras un cristal se ve casi toda, menos lo que él refleja.
+        let glass = &mut scene.get_mut(pane).unwrap().material;
+        (glass.glass, glass.roughness, glass.color) = (1.0, 0.0, [1.0; 3]);
+        let (clear, dim) = measure(&scene, 0);
+        assert!(clear + dim > full * 4 / 5, "{clear} {dim} de {full}");
     }
 
     /// El acabado pasa por otro camino, que sin cambios da la misma imagen, y no descarta

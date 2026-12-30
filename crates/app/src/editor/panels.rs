@@ -169,7 +169,8 @@ struct Given {
     live: bool,
     denoise: bool,
     timeline: bool,
-    nodes: bool,
+    /// Qué nodos se ven, desde 1, o 0.
+    nodes: u8,
     boxing: bool,
     flat: bool,
     split: bool,
@@ -536,7 +537,7 @@ impl Editor {
             live: self.is_live,
             denoise: self.live.denoise,
             timeline: self.strip.open,
-            nodes: self.graph.open,
+            nodes: self.graph.shown(),
             boxing: self.box_armed,
             flat: self.main_orbit().is_flat(),
             split: self.panes.is_split(),
@@ -1222,7 +1223,7 @@ impl Editor {
                 self.strip.stop();
                 self.graph.open = false;
             }
-            Order::Nodes => self.toggle_nodes(),
+            Order::Nodes => self.toggle_nodes(act.value),
             Order::GrowHair => self.grow_hair(),
             Order::GrowSwarm => self.grow_swarm(),
             Order::GrowClones => self.grow_clones(),

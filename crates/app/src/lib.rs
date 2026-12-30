@@ -3,8 +3,9 @@
 pub mod dialogs;
 mod editor;
 pub mod film;
+pub mod guests;
 mod modeling;
-mod montage;
+pub mod montage;
 mod orbit;
 mod png;
 
@@ -25,12 +26,18 @@ pub fn is_project(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("edil"))
 }
 
+/// Los sonidos que se leen.
+pub const SOUNDS: &[&str] = &["wav", "mp3", "flac", "m4a"];
+
 pub fn is_sound(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| SOUNDS.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
+/// Los vídeos que se leen.
+pub const FILMS: &[&str] = &["mp4", "mov", "m4v", "webm", "mkv", "avi"];
+
 pub fn is_film(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| FILMS.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
 pub fn is_image(path: &Path) -> bool {

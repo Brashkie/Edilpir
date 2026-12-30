@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 32, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 36, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -41,7 +41,36 @@ Edilpir es un **núcleo** de cálculo rodeado de piezas pequeñas. El núcleo co
 
 En la revisión 28 llegó la ventana para Linux, también sin bibliotecas. Edilpir habla directamente el protocolo X11 (con Wayland, a través de XWayland), dibuja la letra a partir de los archivos TrueType del sistema y tiene sus propios diálogos.
 
-En la revisión 32 llegan:
+En la revisión 36 llegan:
+
+- **Vídeos VP9**, de 8 y de 10 bits, y los archivos `.webm` y `.mkv`.
+- **H.264 de 10 bits y sin pérdida.**
+- **H.265 en 4K casi tres veces más rápido**: un fotograma de 10 bits baja de unos 80 a unos 30 ms.
+- **Montones grandes de cubos más rápidos**: con 4096, de 119 a unos 75 ms por fotograma, y el peor momento de 205 a 110.
+
+En la revisión 35 llegaron:
+
+- **Exportar en `.mp4`**, con sonido: ocupa mucho menos que el AVI y se abre en móviles y navegadores.
+- **Vídeos H.265 (HEVC)**, los que graban muchos móviles, de 8 y de 10 bits. Los HDR se pasan a los colores de una pantalla normal.
+- **Siluetas que siguen a la cámara**: en el render se desenfocan con la lente y se ven a través de los cristales.
+- **Aros y otras piezas con hueco más rápidos**: mil aros amontonados bajan de 74 a 48 ms por fotograma.
+- **Agua que no gana energía** al caer de alto: ya no salen gotas sueltas despedidas.
+
+En la revisión 34 llegaron:
+
+- **Vídeos `.mp4`, `.mov` y `.m4v`** en el montaje, con su sonido y sin convertirlos antes. También el sonido `.m4a`.
+- **Composición animada**: cada nodo tiene sus claves. Además admite imágenes, vídeos y títulos del montaje, y separa objetos.
+- **Montones de copias unas cuatro veces más rápidos** con cubos y diez con bolas. Las piezas con hueco, como los aros, siguen igual.
+- **Lonas que no ceden de más**: con mucha agua encima se estiran un 1,3 %, y antes un 16 %.
+
+En la revisión 33 llegaron:
+
+- **Composición por nodos**: 18 nodos que cambian la imagen entera después de calcularla, y nueve aspectos hechos.
+- **Claves en el montaje**: opacidad, sitio, tamaño y color de cada cosa, con sus curvas.
+- **Sonidos en MP3 y FLAC**, además de WAV.
+- Dos arreglos: las pendientes puestas a mano en las curvas de materiales y luz no se guardaban, y al elegir algo del montaje se abría a veces uno de sus controles.
+
+En la revisión 32 llegaron:
 
 - **Montaje de vídeo**: imágenes, vídeos, títulos y colores encima de la escena, que se mueven, recortan, parten y funden en la línea de tiempo.
 - **El agua y las telas se empujan**: una lona sujeta se comba y recoge el agua, y una tela suelta flota.
@@ -108,7 +137,7 @@ Son difíciles de añadir después porque afectan a todo.
 - **Identificadores estables: resuelto.** Los objetos se referencian por identificador.
 - **Formato versionado: resuelto.** `.edil` va por bloques con CRC-32, ignora los que no conoce, lee los archivos de la versión 1 y se guarda sin arriesgar el archivo anterior. Falta la carga parcial.
 - **Grafo de dependencias: pendiente.** Los nodos de un material no lo necesitan, porque no salen de su objeto. Hará falta para animar propiedades que dependan de otras.
-- **Automatización.** Hace falta una manera de que los usuarios añadan lo suyo. Candidato principal: extensiones aisladas sobre una API estable. Decisión pendiente.
+- **Automatización.** Hace falta una manera de que los usuarios añadan lo suyo. Será con scripts que corren en un proceso aparte, sobre una API estable. El plan está en «Modo de juego y scripts», en la sección 9.
 - **Licencia.** Decidida: GPL, versión 3 o posterior. Quien distribuya Edilpir, o algo hecho con su código, debe ofrecer también el código fuente con la misma licencia.
 
 ### Interfaz
@@ -152,6 +181,17 @@ Un material puede calcularse con hasta 48 nodos: ruido, celdas, ondas, ladrillos
 - Un material sin nodos no pasa por nada de esto: da la misma imagen que antes y tarda lo mismo.
 - En el archivo es un bloque `NODO` que las versiones anteriores se saltan. El revisor lo comprueba por su cuenta.
 - **Falta** agrupar nodos, animar sus valores y ver el relieve en la vista de trabajo.
+
+### Composición
+
+- Trabaja con la luz sin recortar, entre el cálculo de la imagen y el acabado: lo que deslumbra sigue deslumbrando, y cambiar un nodo no descarta nada de lo calculado.
+- Lo que solo mira un punto se hace seguido, por tramos de fila. Lo que mira alrededor (desenfocar, resplandor, mover) espera a tener completa la imagen que recibe.
+- Un desenfoque grande se hace en una imagen reducida y se amplía: cuesta casi lo mismo que uno pequeño.
+- Los tamaños son partes de la altura de la imagen, para que lo exportado se vea como la vista. Da lo mismo con cualquier número de hilos.
+- El panel es el mismo que el de los materiales. Los nodos van en un bloque `COMP`, y sus claves en `COMC`.
+- **Las claves van con su nodo**: al añadir, quitar o conectar otros cambia el orden de la lista, y cada uno conserva las suyas.
+- **Lo del montaje se dibuja dos veces**, sobre negro y sobre blanco: de la diferencia sale lo que deja ver. Así vale cualquier cosa que el montaje sepa poner.
+- **La silueta de un objeto** sale de dibujar la escena a más tamaño anotando de quién es cada punto. Incluye su pelo, sus copias y sus partículas. En el render la mide el propio trazado de rayos, con los mismos caminos que la imagen, y así sigue el desenfoque de la lente y lo que se ve a través de un cristal.
 
 ### Pelo
 
@@ -220,19 +260,27 @@ Cualquier objeto puede repetirse: en reja, en corona, en espiral o repartido sob
 
 - **GIF**: cada fotograma lleva su propia paleta, repartida según los colores que tiene, y solo los píxeles que han cambiado. La trama que disimula los saltos de color no se mueve, para que la imagen no tiemble.
 - **AVI**: cada fotograma es un JPEG. Se puede cortar por cualquier fotograma. Ocupa más que los formatos modernos, que comparan unos fotogramas con otros.
+- **MP4**: H.264 con sonido AAC, escritos por el propio programa. De cada fotograma se guarda solo lo que cambia. La imagen de la que sale la siguiente la da el mismo lector que abre los vídeos: lo escrito es siempre lo que se verá.
 - Se escribe en un archivo aparte que toma su nombre al terminar: si se cancela, no se pierde el que hubiera.
 
 ### Sonido
 
-- Cada sonido se guarda tal como venía, en 16 bits, dentro del proyecto (bloque `SONI`). Recortarlo no lo cambia: se guarda qué parte suena y cómo se funde (bloque `SONC`). Se mezclan todos al empezar a reproducir o a exportar, a 44 100 muestras por segundo.
-- En el AVI, detrás de cada fotograma va su trozo de sonido, así no se desacompasan. Con imágenes sueltas se guarda un WAV en la misma carpeta.
+- Se leen WAV, MP3, FLAC y AAC (en `.m4a` y en los vídeos). El MP3 coincide con los archivos de prueba de la norma, y se le quita el silencio que añade el formato al principio y al final, para que no se retrase. El FLAC sale exacto.
+- Cada sonido se guarda ya descomprimido, en 16 bits, dentro del proyecto (bloque `SONI`). Recortarlo no lo cambia: se guarda qué parte suena y cómo se funde (bloque `SONC`). Se mezclan todos al empezar a reproducir o a exportar, a 44 100 muestras por segundo.
+- En el MP4 el sonido va comprimido. En el AVI, detrás de cada fotograma va su trozo de sonido, así no se desacompasan. Con imágenes sueltas se guarda un WAV en la misma carpeta.
 
 ### Montaje
 
 - Todo se pone encima de la imagen ya acabada, en orden, y va en un bloque `CLIP` con sus archivos. Recortar no los cambia: se guarda qué parte se ve.
 - En la vista se pone sobre una copia, así que mover un título no obliga a calcular la escena de nuevo. Al exportar, si algo la tapa entera, ni se calcula.
+- Las claves de cada cosa van en un bloque `CLAV`, y se mueven con ella. Las pendientes puestas a mano de cualquier curva van en `PEND`.
 - Al partir algo que crece o se funde, las dos mitades se ven igual que antes: cada una se queda con su trozo del cambio.
-- De los vídeos se lee solo Motion JPEG. Cada fotograma vale por sí mismo, y se puede saltar a cualquiera sin pasar por los demás.
+- Se leen vídeos Motion JPEG, en los que cada fotograma vale por sí mismo, y H.264, H.265 y VP9 progresivos, de 8 y de 10 bits, en `.mp4`, `.mov`, `.m4v`, `.webm` y `.mkv`. No se leen AV1, VP8 ni los entrelazados, y se avisa. Tampoco el sonido Opus ni Vorbis, los habituales en `.webm`: esos vídeos entran mudos.
+- En H.264, H.265 y VP9 cada fotograma depende de otros. Para saltar a uno se empieza en el fotograma completo anterior, y se guardan unos 40 MB de los ya vistos para poder ir hacia atrás.
+- El lector de H.264 se ha comparado con otro en una veintena de vídeos de tres codificadores, con ajustes distintos: ningún punto de ningún fotograma sale diferente. Con más de 23 000 archivos dañados, nunca se ha cerrado.
+- El de H.265 acierta 146 de los 147 vídeos oficiales de prueba de la norma que le tocan. El otro lleva la luz y el color con distintos bits, y se rechaza con un aviso. Con más de 9000 vídeos dañados, tampoco se ha cerrado.
+- El de VP9 se ha pasado por 225 vídeos oficiales de prueba: 215 salen exactos y los otros 10 llevan una clase de color que se rechaza con un aviso. Con unos 2100 vídeos dañados, nunca se ha cerrado.
+- Lo que en un vídeo HDR brilla más que la pantalla se aprieta poco a poco; lo corriente no cambia.
 - Se abre solo el fotograma que hace falta, y se conserva mientras se vea.
 
 ### Cámara y acabado
@@ -250,10 +298,12 @@ Sigue la dinámica basada en posiciones (XPBD) con 480 pasos por segundo. En cad
 - Los choques entre cuerpos se reparten por niveles que respetan el orden, y dan lo mismo que haciéndolos de uno en uno. Con los grupos que usan las telas, más cortos, una torre de cajas se caía: el peso tardaba demasiado en llegar abajo.
 - El rozamiento que sobra en un apoyo se gasta en frenar lo que resbala a menos de 15 cm/s. Sin eso, en una pila de muchos cuerpos quedaba un deslizamiento lento que acababa por tirarla. Aplicarlo también a lo rápido estropeaba las rampas y los rebotes.
 - **Líquidos**: gotas que se apartan o se juntan hasta tener la densidad que toca (*position based fluids*), dentro de los mismos pasos que lo demás. Lo que flota nota el empuje del líquido que aparta. La superficie se saca de las gotas en cada fotograma, solo donde las hay.
-- Al caer de golpe, las gotas ganaban energía de la nada y salían despedidas a 5 m. Ahora ninguna puede ir mucho más deprisa que la más rápida de sus vecinas.
+- Al caer de golpe, las gotas ganaban energía de la nada y salían despedidas a 5 m. Ahora ninguna puede ir mucho más deprisa que la más rápida de sus vecinas, y ese margen se cuenta en energía: contado en velocidad, a las que ya iban rápido les seguía regalando mucha.
+- Una gota suelta o un hilo fino apenas ocupan una celda de la reja, y la piel perdía hasta tres cuartas partes de su volumen. Donde hay pocas gotas, cada punto se lleva ahora a su distancia exacta. Y con gotas muy desperdigadas solo se guardan los bloques que se usan: una que salga lejos ya no deja más basta la piel de las demás.
 - **Líquidos y telas**: para las gotas, una tela es una pared que se mueve, con el grosor de una gota. Cada gota recuerda en qué lado estaba, y si la tela se mueve de otra forma que la esperada vuelve a él. Lo que empuja cada gota se reparte entre los triángulos que ocupa: sin eso, una tela que caía al agua salía disparada a 14 m/s.
 - La tela mojada carga con el peso del agua que la toca hasta el paso siguiente. Antes saltaba como un muelle y lanzaba fuera una de cada cinco gotas. El peso que se le suma tiene un tope de cien veces el suyo: con más se estiraba como una goma.
 - **Qué puede chocar con qué** se decide ordenando los cuerpos a lo largo de un eje, y los puntos de cada pareja se miran de ocho en ocho.
+- Las copias iguales, aunque estén movidas o giradas, comparten la forma con la que chocan. Una reja de distancias descarta enseguida los puntos que no pueden tocarla.
 - Los choques se resuelven en varios hilos sin esperar a que acabe cada grupo: uno empieza en cuanto terminan aquellos de los que depende. El resultado es el mismo que de uno en uno.
 - Mientras calcula, lo que mide menos de 1e-38 cuenta como cero. El procesador tarda cien veces más con esos números, y se iba en ellos casi un tercio del tiempo de una tela.
 - El documento no guarda lo simulado. Solo guarda los ajustes, en un bloque `FISI` que las versiones anteriores se saltan.
@@ -325,6 +375,7 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | 576 cubos redondeados que caen como clones, por fotograma | Sin fijar | 98 ms | 41 ms |
 | Lo mismo con 1056 | Sin fijar | 235 ms | 91 ms |
 | Lo mismo con 1056 sin redondear, un hilo | Sin fijar | 585 ms | 225 ms |
+| 1000 aros que caen y se amontonan, por fotograma | Sin fijar | 74 ms | 48 ms |
 | Hacer crecer 8000 pelos, 264 000 triángulos | Sin fijar | No existía | 4 ms |
 | Hacer crecer 100 000 pelos, 3,3 M de triángulos | Sin fijar | No existía | 39 ms |
 | Un toque del peine y rehacer 8000 pelos | < 33 ms | No existía | 5 ms; 48 ms con 100 000 |
@@ -334,12 +385,12 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Preparar esos 5 obstáculos, una sola vez | Sin fijar | 520 ms | 330 ms |
 | Mover con inercia y viento 8000 pelos, por fotograma | < 33 ms | No existía | 4 ms; 39 con 100 000 |
 | 200 pasos de historial con 1000 objetos | Sin fijar | 23 MB | 1 MB |
-| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 29 MB; 94 MB con el render en vivo |
+| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 30 MB; 94 MB con el render en vivo |
 | RAM con 1 M de triángulos | Sin fijar | Sin medir | 80 MB; 206 MB con el render en vivo |
 | RAM con 4 M de triángulos | Sin fijar | Sin medir | 200 MB; 519 MB con el render en vivo |
 | Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 70 a 95 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 3,7 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 6,0 MB |
 
 Cómo leer estos datos:
 
@@ -365,7 +416,8 @@ Límites conocidos:
 - El pelo pide mucho al render: una escena con 42 000 pelos (3,4 M de triángulos) baja a 12 M de muestras/s y tarda 0,4 s en prepararse.
 - Pintar pesos con un millón de triángulos se queda en el límite de la meta de 33 ms por fotograma.
 - La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
-- Con 3900 cubos, cerca del tope de 4000 copias, cada fotograma de física tarda unos 0,3 s.
+- Con 4096 cubos amontonados, cada fotograma de física tarda unos 75 ms de media y 110 en el peor momento. Con 4000 bolas, unos 0,04 s.
+- Un fotograma de vídeo H.264 a 1080p está listo en unos 25 ms al reproducir, 40 al saltar y 90 de media hacia atrás. Descifrar uno de H.265 lleva unos 9 ms a 1080p y unos 30 a 4K con 10 bits; uno de VP9, 8 y 15. El 4K a 24 fotogramas por segundo cabe, pero con poco margen si la escena también pide trabajo. La silueta de un objeto a 1080p cuesta 28 ms, y 50 al exportar.
 - Una lona de 1600 cuadros con unas 12 000 gotas encima tarda unos 58 ms por fotograma.
 - La reducción de ruido solo va entre 4 y 5 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
 
@@ -471,17 +523,89 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Clones que caen y chocan
 - [x] Montaje de vídeo: imágenes, vídeos, títulos, fundidos y mezclas
 - [x] Agua que empuja a las telas
-- [ ] Composición por nodos
+- [x] Animar el montaje con claves
+- [x] Sonidos en MP3 y FLAC
+- [x] Composición por nodos
+- [x] Animar la composición, usar otras imágenes y separar objetos
+- [x] Abrir vídeos en `.mp4`
+- [x] Exportar en `.mp4`
+- [x] Abrir vídeos H.265
+- [x] Abrir vídeos VP9, `.webm` y `.mkv`, y H.264 de 10 bits
+- [ ] Abrir AV1, entrelazados y sonido Opus
 
 ### Después
 
-El orden se decidirá según el uso real: macOS y ARM64 optimizado, extensiones y composición por nodos.
+El orden se decidirá según el uso real: el modo de juego y los scripts, el sonido Opus, macOS y ARM64 optimizado, y extensiones.
+
+### Modo de juego y scripts
+
+Plan hablado en diciembre de 2026. Nada de esto está hecho todavía.
+
+**La idea.** Un solo programa ligero que toma lo mejor de tres:
+
+- De **Blender**, las herramientas para crear: modelar, esculpir, animar y renderizar.
+- De **Cinema 4D**, lo fácil: clonar, añadir un efecto, mover un control y tener ya algo que se mueve bien.
+- De **Unity**, que lo creado responda: se pulsa una tecla y el personaje salta.
+
+No se trata de copiarlos enteros. La ventaja está en no tener que exportar de un programa a otro: se modela, se pulsa **Jugar** y se prueba en el mismo sitio.
+
+**Cómo se integra.** Será un espacio de trabajo más, «Juego», junto a los de modelar o animar. No es una casilla de configuración ni un plugin que haya que instalar.
+
+**Para qué servirá.** Juegos pequeños o de estilo sencillo, recorridos interactivos y demostraciones de productos. Edilpir dibuja con el procesador, así que un juego grande y realista no iría fluido.
+
+**Dos maneras de dar comportamiento:**
+
+- **Con nodos**, para quien no programa: «al pulsar espacio → saltar».
+- **Con scripts**, en C, Zig, ensamblador o Fortran, a elegir en cada script. Un mismo proyecto puede mezclarlos.
+
+| Lenguaje | Para qué va mejor | Qué instala quien programa |
+|---|---|---|
+| C | Lo más conocido, con muchos ejemplos | El compilador de Zig, que también compila C y ensamblador |
+| Zig | El que más errores detecta de los cuatro | El mismo |
+| Ensamblador | Funciones cortas y muy rápidas; depende del procesador | El mismo |
+| Fortran | Cálculos con muchos números | Un compilador aparte |
+
+El compilador no va dentro de Edilpir: solo lo instala quien escriba scripts. Quien reciba un juego exportado no instala nada.
+
+**Cómo se usará un script:**
+
+1. Se selecciona un objeto y se pulsa **Añadir script**.
+2. Se elige el lenguaje, y se crea un archivo con un ejemplo que ya funciona.
+3. Al guardarlo, Edilpir lo compila y lo carga sin cerrar la escena. Si hay un error, enseña la línea.
+4. Se pulsa **Jugar**.
+
+Los cuatro lenguajes tendrán las mismas órdenes (mover, saltar, sonar, crear, borrar, detectar choques), definidas una sola vez. Un ejemplo en C, con nombres aún por decidir:
+
+```c
+#include "edilpir.h"
+
+void al_actualizar(Objeto yo, float segundos) {
+    if (tecla(DERECHA)) mover(yo, 3 * segundos, 0, 0);
+    if (tecla_pulsada(ESPACIO) && en_suelo(yo)) saltar(yo, 5);
+}
+```
+
+**Para que un fallo no haga daño:**
+
+- Los scripts corren en un **proceso aparte**. Si uno falla o se queda colgado, se detiene ese proceso y la escena sigue abierta.
+- **Modo seguro**, activado de serie: comprueba lo que cada lenguaje permita. Zig detecta muchos errores al ejecutar; C, algunos; el ensamblador, casi ninguno.
+- **Modo rápido**, para exportar lo que ya funciona.
+
+**Orden:**
+
+- [ ] **Jugar** básico: teclado y ratón con la física en marcha
+- [ ] Scripts en C y Zig, con proceso aparte y modo seguro
+- [ ] Scripts en ensamblador y Fortran
+- [ ] Comportamientos con nodos
+- [ ] Exportar el juego como un programa que se abre solo
+
+**Idea para más adelante:** Ada/SPARK como lenguaje opcional, con un botón «Demostrar». Permite probar, antes de ejecutar, que no habrá errores como dividir por cero. Solo comprueba lo escrito en SPARK, así que no sirve para revisar scripts de otros lenguajes.
 
 El **CAD** se tratará casi como otro producto. Necesita un núcleo de sólidos exactos (B-rep) y un solucionador de restricciones, muy distintos de las mallas.
 
 ## 10. Fuera de alcance por ahora
 
-CAD, composición por nodos y aceleración por GPU. Son parte de la visión, pero no se empieza ninguno hasta que modelar y renderizar funcione bien.
+CAD y aceleración por GPU. Son parte de la visión, pero no se empieza ninguno hasta que modelar y renderizar funcione bien.
 
 ## 11. Riesgos
 

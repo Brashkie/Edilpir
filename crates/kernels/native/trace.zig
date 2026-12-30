@@ -651,13 +651,7 @@ noinline fn transmitted(scene: *const Scene, origin: V, d: V) V {
         const flat = flatNormal(instance, &hit);
         const n = worldNormal(instance, flat);
         const at = o + d * splat(hit.t);
-        var shade = plain(instance);
-        if (instance.look.count != 0) {
-            const m = &instance.to_local;
-            const triangle = instance.blas.tris[hit.packet].id[hit.lane];
-            const point = pointOn(instance, triangle, hit.u, hit.v, turned(m, at) + @as(V, m[3]), flat, @abs(dot(n, d)));
-            shade = shader.shade(&instance.look, point, shade);
-        }
+        const shade = clearness(instance, &hit, at, flat, dot(n, d));
         const clear = shade.glass * (1.0 - shade.metallic);
         const pass = clear * (1.0 - dielectric(@abs(dot(n, d)), 1.0 / instance.ior));
         light *= @sqrt(shade.color) * splat(pass);
@@ -803,6 +797,84 @@ inline fn seen(bent: V, ng: V, d: V) V {
     return if (back > 0) normalize(b - d * splat(back)) else b;
 }
 
+/// Las normales de una superficie donde da un rayo.
+const Facing = struct {
+    /// Hacia dónde mira en el objeto, y la de su cara, sin suavizar.
+    own: V,
+    flat: V,
+    /// En el mundo, vueltas hacia quien mira: la de su cara y la suavizada.
+    ng: V,
+    n: V,
+    inside: bool,
+
+    inline fn init(instance: *const Instance, hit: *const Hit, d: V) Facing {
+        const flat = flatNormal(instance, hit);
+        var f: Facing = .{ .own = flat, .flat = flat, .ng = worldNormal(instance, flat), .n = undefined, .inside = undefined };
+        f.inside = dot(f.ng, d) > 0;
+        if (f.inside) f.ng = -f.ng;
+        f.n = f.ng;
+        if (instance.smooth_normals == 0) return f;
+        const index = instance.blas.indices[instance.blas.tris[hit.packet].id[hit.lane]];
+        // Donde la superficie hace esquina, como en un corte, no se suaviza.
+        const own = normalize(flat);
+        var s = splat(0);
+        for (index, [3]f32{ 1.0 - hit.u - hit.v, hit.u, hit.v }) |v, part| {
+            const corner: V = instance.blas.normals[v];
+            s += (if (dot(corner, own) > crease) corner else own) * splat(part);
+        }
+        f.own = s;
+        var smooth = worldNormal(instance, s);
+        if (dot(smooth, f.ng) < 0) smooth = -smooth;
+        if (dot(smooth, d) < -0.01) f.n = smooth;
+        return f;
+    }
+};
+
+/// Suma en `out` qué siluetas ve un rayo: la de aquello con lo que da y, si es cristal, la de lo
+/// que hay detrás, tan torcido como se ve. Las enteras se buscan en línea recta.
+noinline fn outline(scene: *const Scene, origin: V, direction: V, r: *Random, out: [*]f32) void {
+    var found: u64 = 0;
+    var o = origin;
+    var d = direction;
+    for (0..16) |_| {
+        const hit = closest(scene, o, d) orelse break;
+        found |= scene.marks[hit.instance] & ~scene.entire;
+        const instance = &scene.instances[hit.instance];
+        if (instance.glass <= 0) break;
+        const at = o + d * splat(hit.t);
+        const f = Facing.init(instance, &hit, d);
+        const shade = clearness(instance, &hit, at, f.flat, dot(f.n, d));
+        if (r.next() >= shade.glass * (1.0 - shade.metallic)) break;
+        const frame = Frame.init(f.n);
+        var wo = frame.toLocal(-d);
+        wo[2] = @max(wo[2], 1e-4);
+        const next = sampleGlass(splat(1), shade.roughness, if (f.inside) instance.ior else 1.0 / instance.ior, wo, r) orelse break;
+        d = normalize(frame.toWorld(next.wi));
+        // Lo que se refleja no es lo que hay detrás.
+        if (next.wi[2] > 0 or dot(d, f.ng) > 0) break;
+        o = at - f.ng * splat(margin(at, hit.t));
+    }
+    o = origin;
+    for (0..64) |_| {
+        if (scene.entire & ~found == 0) break;
+        const hit = closest(scene, o, direction) orelse break;
+        found |= scene.marks[hit.instance] & scene.entire;
+        const at = o + direction * splat(hit.t);
+        o = at + direction * splat(margin(at, hit.t));
+    }
+    while (found != 0) : (found &= found - 1) out[@ctz(found)] += 1;
+}
+
+/// Lo que vale el material donde da un rayo, para saber cuánto deja pasar.
+inline fn clearness(instance: *const Instance, hit: *const Hit, at: V, flat: V, cosine: f32) shader.Shade {
+    const shade = plain(instance);
+    if (instance.look.count == 0) return shade;
+    const m = &instance.to_local;
+    const triangle = instance.blas.tris[hit.packet].id[hit.lane];
+    const point = pointOn(instance, triangle, hit.u, hit.v, turned(m, at) + @as(V, m[3]), flat, @abs(cosine));
+    return shader.shade(&instance.look, point, shade);
+}
+
 fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel) V {
     var o = origin;
     var d = direction;
@@ -823,26 +895,11 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
         };
         const instance = &scene.instances[hit.instance];
         const m = &instance.to_local;
-        const flat = flatNormal(instance, &hit);
-        var facing = flat; // hacia dónde mira la superficie, en el objeto
-        var ng = worldNormal(instance, flat);
-        const inside = dot(ng, d) > 0;
-        if (inside) ng = -ng;
-        var n = ng;
-        if (instance.smooth_normals != 0) {
-            const index = instance.blas.indices[instance.blas.tris[hit.packet].id[hit.lane]];
-            // Donde la superficie hace esquina, como en un corte, no se suaviza.
-            const own = normalize(flat);
-            var s = splat(0);
-            for (index, [3]f32{ 1.0 - hit.u - hit.v, hit.u, hit.v }) |v, part| {
-                const corner: V = instance.blas.normals[v];
-                s += (if (dot(corner, own) > crease) corner else own) * splat(part);
-            }
-            facing = s;
-            var smooth = worldNormal(instance, s);
-            if (dot(smooth, ng) < 0) smooth = -smooth;
-            if (dot(smooth, d) < -0.01) n = smooth;
-        }
+        const side_ = Facing.init(instance, &hit, d);
+        const facing = side_.own;
+        const ng = side_.ng;
+        const inside = side_.inside;
+        var n = side_.n;
 
         const at = o + d * splat(hit.t);
         const place = turned(m, at) + @as(V, m[3]);
@@ -875,6 +932,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
             pixel.albedo = @as(V, pixel.albedo) + albedo;
             pixel.normal = @as(V, pixel.normal) + n;
             pixel.depth += hit.t;
+            pixel.hits += 1;
         }
         if (instance.emission > 0) {
             // Los puntos de lámpara se eligen por área; aquí, por ángulo.
@@ -972,25 +1030,44 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
     const focus = if (scene.aperture > 0) focused(scene, skipped) else 0;
     const side = normalize(scene.right) * splat(scene.aperture);
     const rise = normalize(scene.up) * splat(scene.aperture);
+    const Eye = struct {
+        /// Un rayo al azar por el píxel `(x, y)`: de dónde sale y hacia dónde.
+        inline fn ray(s: *const Scene, size: [2]f32, x: u32, y: u32, plane: f32, ways: [2]V, start: f32, r: *Random) [2]V {
+            const sx = (@as(f32, @floatFromInt(x)) + r.next()) / size[0] * 2.0 - 1.0;
+            const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / size[1] * 2.0;
+            const aim = @as(V, s.forward) + @as(V, s.right) * splat(sx) + @as(V, s.up) * splat(sy);
+            var eye: V = s.eye;
+            var d = normalize(aim);
+            if (plane > 0) {
+                const at = disk(r);
+                const shift = ways[0] * splat(at[0]) + ways[1] * splat(at[1]);
+                eye += shift;
+                d = normalize(aim * splat(plane) - shift);
+            }
+            return .{ eye + d * splat(start), d };
+        }
+    };
+    const outlines = scene.outline_count;
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
         while (x < x1) : (x += 1) {
             var r = Random.init(x, y, sample);
-            const sx = (@as(f32, @floatFromInt(x)) + r.next()) / w * 2.0 - 1.0;
-            const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / h * 2.0;
-            const aim = @as(V, scene.forward) + @as(V, scene.right) * splat(sx) + @as(V, scene.up) * splat(sy);
-            var eye: V = scene.eye;
-            var d = normalize(aim);
-            if (focus > 0) {
-                const at = disk(&r);
-                const shift = side * splat(at[0]) + rise * splat(at[1]);
-                eye += shift;
-                d = normalize(aim * splat(focus) - shift);
-            }
-            const pixel = &pixels[@as(usize, y) * scene.width + x];
+            const o, const d = Eye.ray(scene, .{ w, h }, x, y, focus, .{ side, rise }, skipped, &r);
+            const i = @as(usize, y) * scene.width + x;
+            const pixel = &pixels[i];
             if (sample == 0) pixel.* = .none;
-            const color = path(scene, eye + d * splat(skipped), d, &r, pixel);
+            if (outlines > 0) {
+                const out = scene.outlines + i * outlines;
+                if (sample == 0) @memset(out[0..outlines], 0);
+                // Con otros números, para que la imagen salga igual se pidan o no.
+                var other = Random.init(x, y, ~sample);
+                for (0..stage.outline_rays) |_| {
+                    const from, const to = Eye.ray(scene, .{ w, h }, x, y, focus, .{ side, rise }, skipped, &other);
+                    outline(scene, from, to, &other, out);
+                }
+            }
+            const color = path(scene, o, d, &r, pixel);
             // Un NaN aislado estropearía el píxel para siempre.
             if (luminance(color) < infinity) pixel.color = @as(V, pixel.color) + color;
             pixel.count += 1;

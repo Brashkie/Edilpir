@@ -48,7 +48,7 @@ type
   TObject = record
     Name: AnsiString;
     Id, Mesh: LongWord;
-    Keys, Bones: LongWord;
+    Keys, Tints, Bones: LongWord;
     Hidden, Modified, Weighted, Physical: Boolean;
   end;
 
@@ -60,6 +60,10 @@ type
     Version, Next, Last, Rate, CameraKeys: LongWord;
     Seen: AnsiString;
     Sounds: LongWord;
+    { Nodos de la composición. }
+    Steps: LongWord;
+    ClipKeys: array of LongWord;
+    WorldKeys: LongWord;
     procedure Note(const What: AnsiString);
     function Track(var R: TReader; Width: Integer): LongWord;
     procedure Slope(var R: TReader; Width: Integer);
@@ -70,6 +74,8 @@ type
     procedure ReadLook(var R: TReader);
     procedure ReadMotion(var R: TReader);
     procedure ReadSlopes(var R: TReader);
+    procedure ReadTints(var R: TReader);
+    procedure ReadOther(var R: TReader);
     procedure ReadBones(var R: TReader);
     procedure ReadWeights(var R: TReader);
     procedure ReadPhysics(var R: TReader);
@@ -79,6 +85,7 @@ type
     procedure ReadSwarm(var R: TReader);
     procedure ReadSounds(var R: TReader);
     procedure ReadClips(var R: TReader);
+    procedure ReadComposition(var R: TReader);
     procedure ReadOwn(var R: TReader; Before, Reals, After: Integer; const Name: AnsiString);
     procedure Block(const Tag: AnsiString; var R: TReader);
     procedure CheckMesh(Index: Integer);
@@ -371,6 +378,46 @@ begin
   end;
 end;
 
+{ El mundo y cada material. }
+procedure TChecker.ReadTints(var R: TReader);
+var
+  I: Integer;
+begin
+  WorldKeys := Track(R, 13);
+  for I := 0 to High(Objects) do Objects[I].Tints := Track(R, 13);
+end;
+
+{ Pendientes a mano del mundo, de los materiales y del montaje, en ese orden. }
+procedure TChecker.ReadOther(var R: TReader);
+var
+  Which: LongWord;
+  Count: LongWord;
+begin
+  while R.Left > 0 do
+  begin
+    Which := R.Whole;
+    if Which = 0 then
+    begin
+      Slope(R, 13);
+      if WorldKeys = 0 then Note('pendientes de un mundo sin animación');
+      Continue;
+    end;
+    if Which <= Length(Objects) then
+    begin
+      Slope(R, 13);
+      Count := Objects[Which - 1].Tints;
+    end
+    else
+    begin
+      Slope(R, 8);
+      Which := Which - 1 - Length(Objects);
+      if Which >= Length(ClipKeys) then Bad('pendientes de una animación que no existe');
+      Count := ClipKeys[Which];
+    end;
+    if Count = 0 then Bad('pendientes de una animación que no existe');
+  end;
+end;
+
 procedure TChecker.ReadBones(var R: TReader);
 var
   I: Integer;
@@ -450,32 +497,46 @@ begin
 end;
 
 { Cada nodo usa solo los anteriores, y el último, y solo él, es el resultado. }
-procedure TChecker.ReadNodes(var R: TReader);
-const
-  Kinds = 13;
-  Rows: array[0..Kinds - 1] of Integer = (6, 1, 1, 4, 4, 3, 3, 4, 6, 5, 3, 2, 1);
-  Modes: array[0..Kinds - 1] of Integer = (1, 1, 1, 1, 1, 3, 2, 1, 1, 3, 5, 7, 1);
+function ReadGraph(var R: TReader; const Plugs, Modes: array of Integer; const What: string): LongWord;
 var
-  I, J, K: Integer;
+  J, K: Integer;
   Count, Op, From: LongWord;
 begin
-  for I := 0 to High(Objects) do
+  Count := R.Whole;
+  if Count > 48 then Bad(What);
+  Result := Count;
+  for J := 1 to Count do
   begin
-    Count := R.Whole;
-    if Count > 48 then Bad('nodos de material no válidos');
-    for J := 1 to Count do
+    Op := R.Whole;
+    if (Op > High(Plugs)) or ((Op = 0) <> (J = Count)) then Bad(What);
+    if R.Whole >= Modes[Op] then Bad(What);
+    for K := 0 to 5 do
     begin
-      Op := R.Whole;
-      if (Op >= Kinds) or ((Op = 0) <> (J = Count)) then Bad('nodos de material no válidos');
-      if R.Whole >= Modes[Op] then Bad('nodos de material no válidos');
-      for K := 1 to 6 do
-      begin
-        From := R.Whole;
-        if (From <> None) and ((From >= J - 1) or (K > Rows[Op])) then Bad('nodos de material no válidos');
-      end;
-      R.Within(14, 1e9);
+      From := R.Whole;
+      if (From <> None) and ((From >= J - 1) or not Odd(Plugs[Op] shr K)) then Bad(What);
     end;
+    R.Within(14, 1e9);
   end;
+end;
+
+{ Las entradas a las que se puede conectar algo, un bit por fila, y las variantes. }
+procedure TChecker.ReadNodes(var R: TReader);
+const
+  Plugs: array[0..12] of Integer = (63, 1, 1, 15, 15, 7, 7, 15, 63, 31, 7, 3, 1);
+  Modes: array[0..12] of Integer = (1, 1, 1, 1, 1, 3, 2, 1, 1, 3, 5, 7, 1);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Objects) do ReadGraph(R, Plugs, Modes, 'nodos de material no válidos');
+end;
+
+{ Los que cambian la imagen entera. }
+procedure TChecker.ReadComposition(var R: TReader);
+const
+  Plugs: array[0..21] of Integer = (1, 0, 0, 1, 0, 1, 1, 25, 7, 3, 1, 1, 1, 3, 1, 1, 1, 1, 1, 0, 0, 1);
+  Modes: array[0..21] of Integer = (1, 1, 3, 1, 3, 1, 1, 3, 7, 7, 1, 1, 1, 3, 3, 2, 2, 1, 3, 2, 2, 5);
+begin
+  Steps := ReadGraph(R, Plugs, Modes, 'composición no válida');
 end;
 
 { Pelos, tramos y quince números; después, los puntos entre los que crece. }
@@ -551,6 +612,8 @@ var
 begin
   Count := R.Whole;
   if Count > 24 then Bad('demasiadas cosas en el montaje');
+  ClipKeys := nil;
+  SetLength(ClipKeys, Count);
   for I := 1 to Count do
   begin
     R.Text;
@@ -560,7 +623,7 @@ begin
     Blend := R.Whole;
     R.Numbers(13);
     Data := R.Text;
-    if (Kind = 0) or (Kind > 4) or (Blend > 3) then Bad('montaje no válido');
+    if (Kind = 0) or (Kind > 4) or (Blend > 4) then Bad('montaje no válido');
     if (Data <> '') <> (Kind <= 2) then Bad('montaje no válido');
   end;
 end;
@@ -650,15 +713,8 @@ begin
       end;
     'ANIM': ReadMotion(R);
     'CURV': ReadSlopes(R);
-    'TINT':
-      { El mundo y cada material: fotograma, paso y trece valores por clave. }
-      for I := 0 to Length(Objects) do
-        for K := 1 to R.Whole do
-        begin
-          R.Whole;
-          R.Whole;
-          R.Numbers(13);
-        end;
+    'TINT': ReadTints(R);
+    'PEND': ReadOther(R);
     'HUES': ReadBones(R);
     'PESO': ReadWeights(R);
     'MUND': R.Numbers(4);
@@ -667,6 +723,7 @@ begin
     'SONI': ReadSounds(R);
     'SONC': R.Numbers(Sounds * 4);
     'CLIP': ReadClips(R);
+    'CLAV': for I := 0 to High(ClipKeys) do ClipKeys[I] := Track(R, 8);
     'FISI': ReadPhysics(R);
     'SOLI':
       for I := 0 to High(Objects) do
@@ -675,6 +732,8 @@ begin
         if R.Whole > 2 then Bad('sólido desconocido');
       end;
     'NODO': ReadNodes(R);
+    'COMP': ReadComposition(R);
+    'COMC': for K := 1 to Steps do Track(R, 12);
     'PELO': ReadHair(R);
     'PEIN': ReadComb(R);
     'PART': ReadSwarm(R);

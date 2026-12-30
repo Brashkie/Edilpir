@@ -2,12 +2,10 @@
 
 use crate::store::{Samples, Text};
 use crate::{Scene, Timeline};
-use edilpir_kernels::sound::{Clip, RATE, Voice, mix};
+use edilpir_kernels::sound::{Clip, LONGEST, RATE, Voice, mix};
 
 /// Los que caben en una escena.
 pub const MOST: usize = 16;
-/// Diez minutos en estéreo.
-const LONGEST: usize = 60 * 10 * 48_000 * 2;
 
 /// Un sonido y cuándo empieza. Sin muestras, el hueco está libre. Coincide con el de
 /// `native/scene.zig`.

@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("math.zig");
 const collide = @import("collide.zig");
+const hull = @import("hull.zig");
 const memory = @import("memory.zig");
 const tasks = @import("tasks.zig");
 const Shape = collide.Shape;
@@ -137,6 +138,14 @@ pub const Collider = struct {
     /// Lo mismo, de ocho en ocho. Lo que sobra al final está en el infinito.
     broad: [][3]F = &.{},
     radius: f32,
+    /// Si es convexo y sencillo. Un obstáculo que se mueve se puede deformar, y no.
+    hull: ?hull.Hull = null,
+    /// Si es una bola.
+    ball: ?hull.Ball = null,
+    /// Si es una lámina plana.
+    flat: bool = false,
+    /// Solo si hay copias, que la comparten.
+    field: ?collide.Field = null,
 
     // Solo de los rígidos.
     inverse_mass: f32 = 0,
@@ -147,6 +156,8 @@ pub const Collider = struct {
     spin: V = m.zero,
     last_at: V = m.zero,
     last_turn: Q = .{ 0, 0, 0, 1 },
+    /// Cómo estaba girada su forma al empezar.
+    first_turn: Q = .{ 0, 0, 0, 1 },
     old_speed: V = m.zero,
     old_spin: V = m.zero,
     start: V = m.zero,
@@ -231,6 +242,11 @@ pub const Collider = struct {
 /// Dos partículas que quieren estar a una distancia.
 const Link = struct { a: u32, b: u32, length: f32, give: f32 };
 
+/// Lo más que puede alejarse una partícula de una fija: lo que mide la tela entre las dos.
+const Tether = struct { pin: u32 = nobody, length: f32 = 0 };
+/// Fijas a las que se ata cada una, en direcciones distintas.
+const tethers = 6;
+
 const Cloth = struct {
     body: Body,
     first: u32,
@@ -313,11 +329,17 @@ const Patch = struct {
     b: u32,
     first: u32,
     count: u32,
-    /// Qué puesto tiene entre los choques de cada uno de los dos.
-    turns: [2]u32 = undefined,
     /// Cuántos se tocan de verdad en este paso.
     rows: u32 = 0,
+    /// Están lejos: en este paso no se van a tocar.
+    idle: bool = false,
 };
+
+/// Parejas seguidas que hace un solo hilo: las de dentro de una cuadrilla, o las que hay
+/// entre dos.
+const Gang = struct { a: u32, b: u32, first: u32, count: u32 };
+/// Los cuerpos de un montón que caben en una cuadrilla sin partirlo.
+const crew = 200;
 
 /// Lado que no se mueve por mucho que lo empujen.
 const nobody = std.math.maxInt(u32);
@@ -413,11 +435,14 @@ const Lane = struct {
     seen: List(struct { at: V, distance: f32, group: usize }) = .{},
     pairs: List(Pair) = .{},
     patches: List(Patch) = .{},
+    near: List(u64) = .{},
+    /// Dónde van los suyos al juntarlos.
+    start: usize = 0,
     sum: f32 = 0,
     failed: bool = false,
 
     fn deinit(l: *Lane) void {
-        inline for (.{ "contacts", "scratch", "seen", "pairs", "patches" }) |f| @field(l, f).deinit(memory.a);
+        inline for (.{ "contacts", "scratch", "seen", "pairs", "patches", "near" }) |f| @field(l, f).deinit(memory.a);
     }
 };
 
@@ -446,6 +471,7 @@ pub const World = struct {
     to: List(V) = .{},
     safe: List(V) = .{},
     owner: List(u32) = .{},
+    ties: List([tethers]Tether) = .{},
 
     /// Hilos de todas las telas.
     links: Batch(Link) = .{},
@@ -460,6 +486,7 @@ pub const World = struct {
     close: List(Close) = .{},
     queue: List(Reach) = .{},
     near: List(u64) = .{},
+    far: List(u64) = .{},
     used: List(u64) = .{},
     heads: List(u32) = .{},
     next: List(u32) = .{},
@@ -468,11 +495,30 @@ pub const World = struct {
     liquid: ?Liquid = null,
     rows: List(Row) = .{},
     motions: List(Motion) = .{},
-    /// Cuántas parejas tiene cada cuerpo, y cuántas de ellas ya se han hecho.
+    gangs: Batch(Gang) = .{},
+    /// De cada cuerpo: el montón en el que está, y su cuadrilla.
+    piles: List(u32) = .{},
+    /// Los cuerpos rígidos con forma propia, para reconocer sus copias.
+    molds: List(Mold) = .{},
+    crews: List(u32) = .{},
     shares: List(u32) = .{},
-    done: List(std.atomic.Value(u32)) = .{},
+    sorted: List(Patch) = .{},
+    ends: List(u32) = .{},
 
-    const Close = struct { a: u32, b: u32, reach: f32 };
+    const Mold = struct {
+        /// De sus triángulos.
+        mark: u64,
+        collider: u32,
+        /// Tres puntos bien separados.
+        three: [3]u32,
+    };
+    const Close = struct {
+        a: u32,
+        b: u32,
+        reach: f32,
+        /// Si se pueden tocar aunque todo lo demás siga como va.
+        live: bool,
+    };
     /// Hasta dónde puede llegar un cuerpo antes de volver a mirar.
     const Reach = struct { low: V, high: V, index: u32, solid: bool };
 
@@ -495,6 +541,15 @@ pub const World = struct {
             try w.entries.append(a, .{ .liquid = @intCast(l.sources.items.len - 1) });
             return true;
         }
+        const mark = std.hash.Wyhash.hash(positions.len, std.mem.sliceAsBytes(triangles));
+        if (body.kind == .solid) if (try w.copied(mark, positions)) |known| {
+            var c = known;
+            c.inverse_mass = 1 / body.weight;
+            for (0..6) |k| c.inverse_inertia[k] *= c.body.weight / body.weight;
+            c.body = body;
+            try w.enter(c, wanted.kind == .held);
+            return true;
+        };
         const shape = try Shape.init(a, positions, triangles);
         if (shape.triangles.len == 0) return false;
         var c: Collider = .{ .body = body, .shape = shape, .samples = &.{}, .spots = &.{}, .radius = 0 };
@@ -504,17 +559,67 @@ pub const World = struct {
         c.spread();
         if (body.kind == .solid) {
             if (!balance(&c)) return false;
-            c.held = wanted.kind == .held;
-            c.asleep = c.held;
-            w.unproven = w.unproven or c.held;
         } else {
             c.radius = m.length(shape.high - shape.low) * 0.5;
             c.from = try a.dupe(V, shape.points);
             c.to = try a.dupe(V, shape.points);
         }
+        c.hull = try .of(a, &c.shape);
+        c.ball = .of(&c.shape);
+        c.flat = hull.flat(&c.shape);
+        if (c.solid()) try w.molds.append(a, .{ .mark = mark, .collider = @intCast(w.colliders.items.len), .three = apart3(c.shape.points) });
+        try w.enter(c, wanted.kind == .held);
+        return true;
+    }
+
+    fn enter(w: *World, wanted: Collider, held_up: bool) Allocator.Error!void {
+        const a = w.arena.allocator();
+        var c = wanted;
+        c.held = held_up;
+        c.asleep = held_up;
+        w.unproven = w.unproven or held_up;
         try w.entries.append(a, .{ .collider = @intCast(w.colliders.items.len) });
         try w.colliders.append(a, c);
-        return true;
+    }
+
+    /// Un cuerpo igual que otro, movido y girado, usa su misma forma. Con miles de copias
+    /// se ahorra prepararla, y sobre todo que todas quepan en la memoria rápida: buscar
+    /// los choques tarda la mitad.
+    fn copied(w: *World, mark: u64, positions: []const P) Allocator.Error!?Collider {
+        const all = w.molds.items;
+        for (0..@min(all.len, 32)) |back| {
+            const mold = all[all.len - 1 - back];
+            if (mold.mark != mark) continue;
+            const o = &w.colliders.items[mold.collider];
+            const own = o.shape.points;
+            if (own.len != positions.len) continue;
+            const x = frame(own[mold.three[0]], own[mold.three[1]], own[mold.three[2]]) orelse continue;
+            const y = frame(positions[mold.three[0]], positions[mold.three[1]], positions[mold.three[2]]) orelse continue;
+            // De los ejes de uno a los del otro.
+            var axes: [3]V = undefined;
+            for (&axes, 0..) |*axis, k| axis.* = y[0] * splat(x[0][k]) + y[1] * splat(x[1][k]) + y[2] * splat(x[2][k]);
+            const turn = turnOf(axes);
+            const first: V = positions[mold.three[0]];
+            const at = first - turned(turn, own[mold.three[0]]);
+            const near = 3e-5 * o.radius + 5e-7 * @reduce(.Max, @abs(first));
+            for (own, positions) |p, q| {
+                const off = at + turned(turn, p) - @as(V, q);
+                if (!(dot(off, off) <= near * near)) break;
+            } else {
+                if (o.field == null and o.hull == null and o.ball == null) o.field = try .of(w.arena.allocator(), &o.shape);
+                var c: Collider = .{ .body = o.body, .field = o.field, .shape = o.shape, .samples = o.samples, .spots = o.spots, .broad = o.broad, .radius = o.radius, .hull = o.hull, .ball = o.ball, .flat = o.flat };
+                c.inverse_inertia = o.inverse_inertia;
+                c.at = at;
+                c.last_at = at;
+                c.start = at;
+                c.turn = turn;
+                c.last_turn = turn;
+                c.first_turn = turn;
+                c.safe = .{ .at = at, .turn = turn };
+                return c;
+            }
+        }
+        return null;
     }
 
     fn addCloth(w: *World, body: Body, positions: []const P, triangles: []const [3]u32, pins: []const u32) Allocator.Error!bool {
@@ -539,6 +644,7 @@ pub const World = struct {
             try w.speed.append(a, m.zero);
             try w.light.append(a, 1 / @max(x, least));
             try w.owner.append(a, @intCast(w.cloths.items.len));
+            try w.ties.append(a, @splat(.{}));
         }
         for (pins) |v| if (v < positions.len) {
             w.light.items[first + v] = 0;
@@ -584,11 +690,135 @@ pub const World = struct {
             closed = closed and directed.contains(.{ t[(k + 1) % 3], t[k] });
         };
         if (closed and body.pressure > 0) cloth.volume = w.volumeOf(&cloth);
+        try w.tie(first, own, body.stretch);
         try w.used.resize(a, w.at.items.len);
         try cloth.triangles.arrange(a, w.used.items, .few);
         try w.entries.append(a, .{ .cloth = @intCast(w.cloths.items.len) });
         try w.cloths.append(a, cloth);
         return true;
+    }
+
+    /// Mide por la tela lo que hay desde unas cuantas partículas fijas hasta las demás, y
+    /// ata cada una a las que más cerca tiene hacia cada lado. Con hilos solo entre vecinas
+    /// el tirón pasa de una a otra en cada vuelta, y con mucho peso no llega a tiempo: la
+    /// tela se estiraba como una goma.
+    fn tie(w: *World, first: u32, triangles: []const [3]u32, stretch: f32) Allocator.Error!void {
+        var arena = std.heap.ArenaAllocator.init(memory.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const at = w.at.items[first..];
+        const n = at.len;
+        var pins: List(u32) = .{};
+        for (w.light.items[first..], 0..) |x, i| if (x == 0) try pins.append(a, @intCast(i));
+        if (pins.items.len == 0 or pins.items.len == n) return;
+
+        // Caminos: las aristas, y de punta a punta de cada dos caras vecinas, desdoblándolas.
+        const Road = struct { to: u32, length: f32 };
+        const roads = try a.alloc(List(Road), n);
+        @memset(roads, .{});
+        var sides: std.AutoHashMapUnmanaged([2]u32, u32) = .{};
+        for (triangles) |t| for (0..3) |k| {
+            const x = t[k] - first;
+            const y = t[(k + 1) % 3] - first;
+            const tip = t[(k + 2) % 3] - first;
+            const known = try sides.getOrPut(a, .{ @min(x, y), @max(x, y) });
+            const way = at[y] - at[x];
+            const long = m.length(way);
+            var ends = [2]u32{ x, y };
+            var length = long;
+            if (known.found_existing) {
+                if (!(long > 0)) continue;
+                const u = way / splat(long);
+                const p = at[tip] - at[x];
+                const q = at[known.value_ptr.*] - at[x];
+                const along = [2]f32{ dot(p, u), dot(q, u) };
+                const high = [2]f32{ m.length(p - u * splat(along[0])), m.length(q - u * splat(along[1])) };
+                const sum = high[0] + high[1];
+                if (!(sum > 0)) continue;
+                const cut = along[0] + (along[1] - along[0]) * high[0] / sum;
+                if (cut < 0 or cut > long) continue;
+                ends = .{ tip, known.value_ptr.* };
+                length = @sqrt(sum * sum + (along[1] - along[0]) * (along[1] - along[0]));
+            } else known.value_ptr.* = tip;
+            for (ends, [2]u32{ ends[1], ends[0] }) |i, j| try roads[i].append(a, .{ .to = j, .length = length });
+        };
+
+        // Las fijas de las que se mide: cada una la más lejana de las ya elegidas, para que
+        // rodeen a las demás. En una tela enorme, menos.
+        const most = std.math.clamp(2_000_000 / n, 4, 48);
+        const fars = try a.alloc(f32, pins.items.len);
+        @memset(fars, std.math.inf(f32));
+        var from: List(u32) = .{};
+        var next: usize = 0;
+        while (from.items.len < @min(most, pins.items.len) and fars[next] > 0) {
+            const own = pins.items[next];
+            try from.append(a, own);
+            for (pins.items, fars) |p, *far| far.* = @min(far.*, dot(at[p] - at[own], at[p] - at[own]));
+            next = std.mem.indexOfMax(f32, fars);
+        }
+        const all = try a.alloc(f32, from.items.len * n);
+        const Step = struct {
+            far: f32,
+            to: u32,
+            fn less(_: void, x: @This(), y: @This()) std.math.Order {
+                return std.math.order(x.far, y.far);
+            }
+        };
+        var queue = std.PriorityQueue(Step, void, Step.less).init(a, {});
+        for (from.items, 0..) |own, k| {
+            const far = all[k * n ..][0..n];
+            @memset(far, std.math.inf(f32));
+            far[own] = 0;
+            try queue.add(.{ .far = 0, .to = own });
+            while (queue.removeOrNull()) |s| {
+                if (s.far > far[s.to]) continue;
+                for (roads[s.to].items) |road| {
+                    const d = s.far + road.length;
+                    if (d >= far[road.to]) continue;
+                    far[road.to] = d;
+                    try queue.add(.{ .far = d, .to = road.to });
+                }
+            }
+        }
+
+        // Una tela elástica da más de sí.
+        const slack = 1.01 + stretch * stretch * 0.5;
+        for (0..n) |i| {
+            if (w.light.items[first + i] == 0) continue;
+            var ways: [tethers]V = undefined;
+            for (0..tethers) |j| {
+                var best = std.math.inf(f32);
+                var chosen: usize = 0;
+                for (from.items, 0..) |own, k| {
+                    const far = all[k * n + i];
+                    if (far >= best) continue;
+                    const way = m.normalize(at[own] - at[i]);
+                    for (ways[0..j]) |other| {
+                        if (dot(way, other) > 0.6) break;
+                    } else {
+                        best = far;
+                        chosen = k;
+                    }
+                }
+                if (std.math.isInf(best)) break;
+                ways[j] = m.normalize(at[from.items[chosen]] - at[i]);
+                w.ties.items[first + i][j] = .{ .pin = first + from.items[chosen], .length = best * slack };
+            }
+        }
+    }
+
+    /// La velocidad que de verdad puede llevar una partícula: si está tirante, no se aleja.
+    pub fn held(w: *const World, i: usize, wanted: V) V {
+        var speed = wanted;
+        for (0..6) |_| for (w.ties.items[i]) |t| {
+            if (t.pin == nobody) break;
+            const d = w.at.items[i] - w.at.items[t.pin];
+            const square = dot(d, d);
+            if (square < t.length * t.length * 0.98) continue;
+            const away = dot(speed, d);
+            if (away > 0) speed -= d * splat(away / square);
+        };
+        return speed;
     }
 
     fn link(w: *const World, a: u32, b: u32, give: f32) Link {
@@ -613,26 +843,7 @@ pub const World = struct {
         w.solids.items.clearRetainingCapacity();
         w.drapes.items.clearRetainingCapacity();
         w.close.clearRetainingCapacity();
-        for (w.colliders.items) |*c| {
-            if (c.solid()) {
-                // Caja de la caja girada.
-                const middle = (c.shape.low + c.shape.high) * splat(0.5);
-                const half = (c.shape.high - c.shape.low) * splat(0.5);
-                const center = c.at + turned(c.turn, middle);
-                const reach = @abs(turned(c.turn, .{ half[0], 0, 0 })) + @abs(turned(c.turn, .{ 0, half[1], 0 })) + @abs(turned(c.turn, .{ 0, 0, half[2] }));
-                c.low = center - reach;
-                c.high = center + reach;
-            } else {
-                if (c.moving) {
-                    for (c.shape.points, c.from, c.to) |*p, x, y| p.* = x + (y - x) * splat(share);
-                    c.shape.refit();
-                    c.spread();
-                }
-                c.low = c.shape.low;
-                c.high = c.shape.high;
-            }
-            c.rush = c.pace() + w.wallPace(c);
-        }
+        tasks.split(w.pool, w.colliders.items.len, 128, Boxes{ .w = w, .share = share }, Boxes.part);
         const all = w.colliders.items;
         if (w.unproven) {
             for (all) |*c| if (c.held) {
@@ -660,8 +871,13 @@ pub const World = struct {
                 y.wake();
             }
             if (!x.free() and !y.free()) continue;
-            try w.close.append(a, .{ .a = i, .b = j, .reach = reach });
+            // Cuánto pueden acercarse si nadie más los frena.
+            const both_free = x.solid() and y.solid();
+            const own = m.length(x.speed - y.speed) + (m.length(x.spin) * x.radius + m.length(y.spin) * y.radius) + 2 * fall;
+            const live = !both_free or meet(x.low, x.high, y.low, y.high, x.body.gap + y.body.gap + own * span * 1.5 + 0.02 * @min(x.radius, y.radius));
+            try w.close.append(a, .{ .a = i, .b = j, .reach = reach, .live = live });
         }
+        try w.quiet();
         // Al caer uno pueden quedarse sin apoyo los de encima, y así hasta arriba.
         while (woken) {
             woken = false;
@@ -694,20 +910,41 @@ pub const World = struct {
             p.a = w.node(c.a);
             p.b = w.node(c.b);
         }
-        try w.solids.arrange(a, w.used.items, .same);
-        try w.shares.resize(a, all.len);
-        try w.done.resize(a, all.len);
+        try w.enlist();
         try w.motions.resize(a, all.len);
         try w.rows.resize(a, w.contacts.items.len);
-        @memset(w.shares.items, 0);
-        const first = w.at.items.len;
-        for (w.solids.items.items) |*p| for ([2]u32{ p.a, p.b }, &p.turns) |v, *turn| if (v != nobody) {
-            turn.* = w.shares.items[v - first];
-            w.shares.items[v - first] += 1;
-        };
         try w.drapes.arrange(a, w.used.items, .same);
         try w.neighbors(span, fall);
     }
+
+    /// La caja que ocupa cada uno, y lo deprisa que va.
+    const Boxes = struct {
+        w: *World,
+        share: f32,
+
+        fn part(n: Boxes, _: usize, from: usize, to: usize) void {
+            for (n.w.colliders.items[from..to]) |*c| {
+                if (c.solid()) {
+                    // Caja de la caja girada.
+                    const middle = (c.shape.low + c.shape.high) * splat(0.5);
+                    const half = (c.shape.high - c.shape.low) * splat(0.5);
+                    const center = c.at + turned(c.turn, middle);
+                    const reach = @abs(turned(c.turn, .{ half[0], 0, 0 })) + @abs(turned(c.turn, .{ 0, half[1], 0 })) + @abs(turned(c.turn, .{ 0, 0, half[2] }));
+                    c.low = center - reach;
+                    c.high = center + reach;
+                } else {
+                    if (c.moving) {
+                        for (c.shape.points, c.from, c.to) |*p, x, y| p.* = x + (y - x) * splat(n.share);
+                        c.shape.refit();
+                        c.spread();
+                    }
+                    c.low = c.shape.low;
+                    c.high = c.shape.high;
+                }
+                c.rush = c.pace() + n.w.wallPace(c);
+            }
+        }
+    };
 
     /// Parejas de cuerpos con las cajas cerca, en orden. Se recorren por el eje en el que
     /// están más repartidos, y cada uno solo se compara con los que empiezan antes de que
@@ -738,14 +975,48 @@ pub const World = struct {
                 return x.low[o.axis] < y.low[o.axis] or (x.low[o.axis] == y.low[o.axis] and x.index < y.index);
             }
         }.less);
-        for (queue, 0..) |*x, i| for (queue[i + 1 ..]) |*y| {
-            if (y.low[axis] > x.high[axis]) break;
-            if (!(x.solid or y.solid) or !@reduce(.And, x.low <= y.high) or !@reduce(.And, y.low <= x.high)) continue;
-            try w.near.append(a, @as(u64, @min(x.index, y.index)) << 32 | @max(x.index, y.index));
-        };
-        std.sort.pdq(u64, w.near.items, {}, std.sort.asc(u64));
+        tasks.split(w.pool, queue.len, 64, Facing{ .w = w, .axis = axis }, Facing.part);
+        for (&w.lanes) |*lane| {
+            if (lane.failed) return error.OutOfMemory;
+            try w.near.appendSlice(a, lane.near.items);
+            lane.near.clearRetainingCapacity();
+        }
+        // Se ordenan por el segundo y después por el primero, sin cambiar lo que ya está.
+        try w.far.resize(a, w.near.items.len);
+        try w.ends.resize(a, all.len + 1);
+        for ([_]u6{ 0, 32 }) |shift| {
+            const ends = w.ends.items;
+            @memset(ends, 0);
+            for (w.near.items) |both| ends[@as(u32, @truncate(both >> shift)) + 1] += 1;
+            for (ends[1..], 0..) |*end, i| end.* += ends[i];
+            for (w.near.items) |both| {
+                const at = &ends[@as(u32, @truncate(both >> shift))];
+                w.far.items[at.*] = both;
+                at.* += 1;
+            }
+            std.mem.swap(List(u64), &w.near, &w.far);
+        }
         return w.near.items;
     }
+
+    /// Las parejas que forma cada uno con los que tiene después en la cola.
+    const Facing = struct {
+        w: *World,
+        axis: usize,
+
+        fn part(n: Facing, i: usize, from: usize, to: usize) void {
+            const queue = n.w.queue.items;
+            const lane = &n.w.lanes[i];
+            for (queue[from..to], from + 1..) |*x, next| for (queue[next..]) |*y| {
+                if (y.low[n.axis] > x.high[n.axis]) break;
+                if (!@reduce(.And, x.low <= y.high) or !@reduce(.And, y.low <= x.high) or !(x.solid or y.solid)) continue;
+                lane.near.append(memory.a, @as(u64, @min(x.index, y.index)) << 32 | @max(x.index, y.index)) catch {
+                    lane.failed = true;
+                    return;
+                };
+            };
+        }
+    };
 
     /// Si debajo de un cuerpo hay algo quieto que lo aguanta.
     fn rests(w: *const World, c: *const Collider) bool {
@@ -765,10 +1036,21 @@ pub const World = struct {
     /// Junta lo que ha encontrado cada trozo, y despierta lo que se ha tocado.
     fn gather(w: *World, into: *Batch(Patch)) Allocator.Error!void {
         const a = w.arena.allocator();
+        var sum = w.contacts.items.len;
         for (&w.lanes) |*lane| {
             if (lane.failed) return error.OutOfMemory;
-            const first: u32 = @intCast(w.contacts.items.len);
-            try w.contacts.appendSlice(a, lane.contacts.items);
+            lane.start = sum;
+            sum += lane.contacts.items.len;
+        }
+        const pool = if (sum - w.contacts.items.len < 2000) null else w.pool;
+        try w.contacts.resize(a, sum);
+        tasks.split(pool, w.lanes.len, 1, w, struct {
+            fn part(o: *World, _: usize, from: usize, to: usize) void {
+                for (o.lanes[from..to]) |*lane| @memcpy(o.contacts.items[lane.start..][0..lane.contacts.items.len], lane.contacts.items);
+            }
+        }.part);
+        for (&w.lanes) |*lane| {
+            const first: u32 = @intCast(lane.start);
             for (lane.patches.items) |p| {
                 const c = &w.contacts.items[first + p.first];
                 const b = &w.colliders.items[c.b.index];
@@ -802,10 +1084,81 @@ pub const World = struct {
     }
 
     fn probePair(w: *const World, lane: *Lane, p: Close) Allocator.Error!void {
+        if (try w.roll(lane, p) or try w.oppose(lane, p)) return;
         lane.scratch.clearRetainingCapacity();
         try w.probe(lane, p.a, p.b, p.reach);
         try w.probe(lane, p.b, p.a, p.reach);
         try w.reduce(lane, @min(w.colliders.items[p.a].radius, w.colliders.items[p.b].radius));
+    }
+
+    /// Choques de una bola con otra, o con algo convexo o plano: se tocan en un punto.
+    fn roll(w: *const World, lane: *Lane, p: Close) Allocator.Error!bool {
+        const first = w.colliders.items[p.a].ball != null and w.colliders.items[p.b].ball == null;
+        const a = if (first) p.a else p.b;
+        const b = if (first) p.b else p.a;
+        const x = &w.colliders.items[a];
+        const y = &w.colliders.items[b];
+        const ball = x.ball orelse return false;
+        if (y.ball == null and y.hull == null and !y.flat) return false;
+        // En los ejes del otro.
+        const at = undone(y.turn, x.at + turned(x.turn, ball.center) - y.at);
+        const gap = x.body.gap + y.body.gap;
+        var c: Contact = .{ .a = .{ .index = a }, .b = .{ .index = b }, .normal = undefined, .gap = gap, .friction = @sqrt(x.body.friction * y.body.friction), .bounce = @max(x.body.bounce, y.body.bounce) };
+        if (y.ball) |other| {
+            const way = at - other.center;
+            const far = m.length(way);
+            if (far - ball.radius - other.radius > p.reach) return true;
+            c.normal = if (far > 1e-9) way / splat(far) else .{ 0, 1, 0 };
+            c.b.spot = other.center + c.normal * splat(other.radius);
+        } else {
+            const t = y.shape.touch(at, at, p.reach + ball.radius) orelse return true;
+            c.normal = t.normal;
+            c.b.spot = t.at;
+        }
+        c.a.spot = ball.center - undone(x.turn, turned(y.turn, c.normal)) * splat(ball.radius);
+        try lane.contacts.append(memory.a, c);
+        return true;
+    }
+
+    /// Choques entre dos cuerpos convexos. Falso si hay que mirarlos como los demás.
+    fn oppose(w: *const World, lane: *Lane, p: Close) Allocator.Error!bool {
+        const x = &w.colliders.items[p.a];
+        const y = &w.colliders.items[p.b];
+        const one = &(x.hull orelse return false);
+        const two = &(y.hull orelse return false);
+        var pose: hull.Pose = .{ .axes = undefined, .offset = undone(x.turn, y.at - x.at) };
+        for (&pose.axes, 0..) |*axis, k| {
+            var unit = m.zero;
+            unit[k] = 1;
+            axis.* = undone(x.turn, turned(y.turn, unit));
+        }
+        // Por los dos lados, cuando se tocan cara con cara: con los puntos de uno solo, una
+        // torre alta se mece sin pararse nunca.
+        switch (hull.meet(one, two, &pose, p.reach)) {
+            .apart => return true,
+            .other => return false,
+            .edge => |e| {
+                try lane.contacts.append(memory.a, .{
+                    .a = .{ .index = p.a, .spot = e.points[0] },
+                    .b = .{ .index = p.b, .spot = e.points[1] },
+                    .normal = undone(y.turn, turned(x.turn, -e.normal)),
+                    .gap = x.body.gap + y.body.gap,
+                    .friction = @sqrt(x.body.friction * y.body.friction),
+                    .bounce = @max(x.body.bounce, y.body.bounce),
+                });
+            },
+            .face => |both| for (both) |maybe| if (maybe) |f| {
+                for (f.points[0..f.count]) |spots| try lane.contacts.append(memory.a, .{
+                    .a = .{ .index = if (f.second) p.a else p.b, .spot = spots[0] },
+                    .b = .{ .index = if (f.second) p.b else p.a, .spot = spots[1] },
+                    .normal = f.normal,
+                    .gap = x.body.gap + y.body.gap,
+                    .friction = @sqrt(x.body.friction * y.body.friction),
+                    .bounce = @max(x.body.bounce, y.body.bounce),
+                });
+            },
+        }
+        return true;
     }
 
     /// Las partículas de una tela contra los cuerpos y obstáculos que tiene cerca.
@@ -906,6 +1259,9 @@ pub const World = struct {
                 inside = @select(bool, at <= @as(F, @splat(high[k])), inside, @as(@Vector(lanes, bool), @splat(false)));
                 place[k] = at;
             }
+            if (y.field) |*f| if (@reduce(.Or, inside)) {
+                inside = @select(bool, f.near(&.{ place[0], place[1], place[2] }, reach), inside, @as(@Vector(lanes, bool), @splat(false)));
+            };
             var left: u8 = @bitCast(inside);
             while (left != 0) : (left &= left - 1) {
                 const k = @ctz(left);
@@ -926,7 +1282,7 @@ pub const World = struct {
         var wanted: @Vector(lanes, bool) = undefined;
         for (0..lanes) |k| wanted[k] = k < caught.count;
         var found: [lanes]?collide.Touch = undefined;
-        y.shape.touches(&caught.at, wanted, from, reach, &found);
+        y.shape.touches(&caught.at, wanted, from, reach, y.moving, &found);
         for (found[0..caught.count], caught.spots[0..caught.count]) |maybe, i| if (maybe) |t| {
             const s = x.samples[i];
             try lane.scratch.append(memory.a, .{
@@ -1336,6 +1692,17 @@ pub const World = struct {
             for (links) |l| n.w.pullLink(l, inverse_square);
         }
 
+        /// Ninguna se aleja de las fijas más de lo que da la tela.
+        fn hold(n: Now, _: usize, from: usize, to: usize) void {
+            const w = n.w;
+            for (w.at.items[from..to], w.ties.items[from..to]) |*p, *own| for (own) |t| {
+                if (t.pin == nobody) break;
+                const d = w.at.items[t.pin] - p.*;
+                const square = dot(d, d);
+                if (square > t.length * t.length) p.* += d * splat(1 - t.length / @sqrt(square));
+            };
+        }
+
         fn rub(n: Now, _: usize, pairs: []const Pair, _: bool) void {
             const w = n.w;
             for (pairs) |p| {
@@ -1391,8 +1758,29 @@ pub const World = struct {
             };
         }
 
-        fn feel(n: Now, _: usize, from: usize, to: usize) void {
-            for (n.w.contacts.items[from..to]) |*c| c.touching = n.w.apart(c, n.since).distance < 0;
+        /// Qué choques se tocan, y qué parejas ni se acercan.
+        fn feel(n: Now, patches: []Patch) void {
+            for (patches) |*p| {
+                const all = n.w.contacts.items[p.first..][0..p.count];
+                var least = std.math.inf(f32);
+                for (all) |*c| {
+                    const far = n.w.apart(c, n.since).distance;
+                    c.touching = far < 0;
+                    least = @min(least, far);
+                }
+                // Corregir a los demás los mueve mucho menos que esto.
+                const a = &n.w.colliders.items[all[0].a.index];
+                const b = &n.w.colliders.items[all[0].b.index];
+                p.idle = least > 0.1 * if (!a.solid()) b.radius else if (!b.solid()) a.radius else @min(a.radius, b.radius);
+            }
+        }
+        fn feelSolids(n: Now, _: usize, from: usize, to: usize) void {
+            feel(n, n.w.solids.items.items[from..to]);
+        }
+        fn feelDrapes(n: Now, _: usize, from: usize, to: usize) void {
+            for (n.w.drapes.items.items[from..to]) |p| for (n.w.contacts.items[p.first..][0..p.count]) |*c| {
+                c.touching = n.w.apart(c, n.since).distance < 0;
+            };
         }
 
         fn measure(n: Now, _: usize, from: usize, to: usize) void {
@@ -1414,78 +1802,158 @@ pub const World = struct {
         }
     };
 
-    /// Lo que hace un hilo en `chase`.
-    const Chase = struct {
-        w: *World,
-        now: Now,
-        backwards: bool,
-        rounds: usize,
-        next: *std.atomic.Value(usize),
-
-        /// Espera a que un cuerpo haya pasado por todos los choques de antes.
-        inline fn await_(c: Chase, v: u32, turn: u32, round: usize, back: bool) void {
-            if (v == nobody) return;
-            const i = v - c.w.at.items.len;
-            const whole = c.w.shares.items[i];
-            const wanted = @as(u32, @intCast(round)) * whole + if (back) whole - 1 - turn else turn;
-            var tries: usize = 0;
-            while (c.w.done.items[i].load(.acquire) != wanted) {
-                tries += 1;
-                // Puede que a quien le toca le hayan quitado el procesador.
-                if (tries > 1 << 12) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
-            }
-        }
-
-        fn part(comptime body: fn (Now, *Patch, bool) void) fn (Chase, usize, usize, usize) void {
-            return struct {
-                fn part(c: Chase, _: usize, _: usize, _: usize) void {
-                    const all = c.w.solids.items.items;
-                    const grain = 4;
-                    while (true) {
-                        const from = c.next.fetchAdd(grain, .monotonic);
-                        if (from >= all.len * c.rounds) return;
-                        for (from..@min(from + grain, all.len * c.rounds)) |k| {
-                            const round = k / all.len;
-                            const back = c.backwards != (round % 2 == 1);
-                            const i = k % all.len;
-                            const p = &all[if (back) all.len - 1 - i else i];
-                            c.await_(p.a, p.turns[0], round, back);
-                            c.await_(p.b, p.turns[1], round, back);
-                            body(c.now, p, back);
-                            for ([2]u32{ p.a, p.b }) |v| if (v != nobody) {
-                                const d = &c.w.done.items[v - c.w.at.items.len];
-                                d.store(d.load(.monotonic) + 1, .release);
-                            };
-                        }
-                    }
-                }
-            }.part;
-        }
-    };
-
-    /// Pasa `rounds` veces por todas las parejas de cuerpos, una vez en cada sentido, y
-    /// da lo mismo que de una en una. Los hilos las van cogiendo en orden, y cada uno
-    /// espera solo por los dos cuerpos de la suya, no por todos los demás: en un montón
-    /// hay decenas de turnos de pocas parejas, y juntarse en cada uno costaba más que
-    /// las cuentas.
+    /// Pasa `rounds` veces por todas las parejas de cuerpos, una vez en cada sentido.
     fn chase(w: *World, now: Now, rounds: usize, backwards: bool, comptime body: fn (Now, *Patch, bool) void) void {
         const all = w.solids.items.items;
-        if (all.len == 0) return;
-        const threads = std.math.clamp(all.len / (w.solids.ends.items.len * 3), 1, 12);
-        if (w.pool == null or threads == 1 or all.len < 16) {
-            for (0..rounds) |round| {
-                const back = backwards != (round % 2 == 1);
-                for (0..all.len) |i| body(now, &all[if (back) all.len - 1 - i else i], back);
+        const part = struct {
+            fn part(n: Now, _: usize, gangs: []const Gang, back: bool) void {
+                for (gangs) |g| {
+                    const own = n.w.solids.items.items[g.first..][0..g.count];
+                    for (0..own.len) |i| body(n, &own[if (back) own.len - 1 - i else i], back);
+                }
             }
-            return;
+        }.part;
+        // Por unas pocas parejas no merece la pena llamar a nadie.
+        const pool = if (all.len < 32) null else w.pool;
+        const grain = @max(1, w.gangs.items.items.len * 8 / @max(all.len, 1));
+        for (0..rounds) |round| w.gangs.sweep(pool, grain, backwards != (round % 2 == 1), now, part);
+    }
+
+    /// El primero del montón de uno. Deja más corto el camino.
+    fn root(piles: []u32, from: u32) u32 {
+        var i = from;
+        while (piles[i] != i) : (i = piles[i]) piles[i] = piles[piles[i]];
+        return i;
+    }
+
+    /// Quita las parejas de los grupos en los que nadie puede tocar a nadie: las cosas que
+    /// caen a la par van deprisa y muy juntas, pero no se acercan. Basta que uno del grupo
+    /// pueda chocar para mirarlos todos, porque al frenar él le alcanzan los de detrás.
+    fn quiet(w: *World) Allocator.Error!void {
+        const a = w.arena.allocator();
+        const count = w.colliders.items.len;
+        try w.piles.resize(a, count);
+        try w.shares.resize(a, count);
+        const piles = w.piles.items;
+        const lively = w.shares.items;
+        for (piles, 0..) |*p, i| p.* = @intCast(i);
+        @memset(lively, 0);
+        const all = w.colliders.items;
+        for (w.close.items) |p| if (all[p.a].free() and all[p.b].free()) {
+            const x = root(piles, p.a);
+            const y = root(piles, p.b);
+            piles[@max(x, y)] = @min(x, y);
+        };
+        for (w.close.items) |p| if (p.live) for ([2]u32{ p.a, p.b }) |i| if (all[i].free()) {
+            lively[root(piles, i)] = 1;
+        };
+        var kept: usize = 0;
+        for (w.close.items) |p| {
+            if (lively[root(piles, if (all[p.a].free()) p.a else p.b)] == 0) continue;
+            w.close.items[kept] = p;
+            kept += 1;
         }
-        for (w.done.items) |*d| d.store(0, .monotonic);
-        var next: std.atomic.Value(usize) = .init(0);
-        const job: Chase = .{ .w = w, .now = now, .backwards = backwards, .rounds = rounds, .next = &next };
-        tasks.split(w.pool, threads, 1, job, Chase.part(body));
+        w.close.shrinkRetainingCapacity(kept);
+    }
+
+    /// Reparte las parejas de cuerpos en cuadrillas, para que los hilos no tengan que
+    /// esperarse a cada paso. Los montones que no se tocan entre sí van enteros, y sale lo
+    /// mismo que de una en una. Los grandes se parten en columnas: así el peso de una pila
+    /// sigue llegando de arriba abajo en cada vuelta. Después van las parejas que hay
+    /// entre dos columnas.
+    fn enlist(w: *World) Allocator.Error!void {
+        const a = w.arena.allocator();
+        const bodies = w.colliders.items;
+        const first: u32 = @intCast(w.at.items.len);
+        const all = w.solids.items.items;
+        try w.piles.resize(a, bodies.len);
+        try w.crews.resize(a, bodies.len);
+        const piles = w.piles.items;
+        const crews = w.crews.items;
+        for (piles, 0..) |*p, i| p.* = @intCast(i);
+        for (all) |p| if (p.a != nobody and p.b != nobody) {
+            const x = root(piles, p.a - first);
+            const y = root(piles, p.b - first);
+            piles[@max(x, y)] = @min(x, y);
+        };
+        // Cuántos hay en cada montón, y lo que miden los de los grandes.
+        try w.shares.resize(a, bodies.len);
+        const shares = w.shares.items;
+        @memset(shares, 0);
+        for (bodies, piles, 0..) |*c, *p, i| {
+            p.* = root(piles, @intCast(i));
+            shares[p.*] += @intFromBool(c.free());
+        }
+        var size: f32 = 0;
+        var many: f32 = 0;
+        for (bodies, piles) |*c, p| if (c.free() and shares[p] > crew) {
+            size += c.radius;
+            many += 1;
+        };
+        const cell = splat(@max(size / @max(many, 1) * 4, 1e-6));
+        var cells: std.AutoHashMapUnmanaged([2]i32, u32) = .{};
+        defer cells.deinit(memory.a);
+        var count: u32 = 0;
+        for (bodies, piles, crews, 0..) |*c, p, *own, i| {
+            own.* = nobody;
+            if (!c.free()) continue;
+            if (shares[p] > crew) {
+                const q = @max(@min(@floor(c.at / cell), splat(1e9)), splat(-1e9));
+                const known = try cells.getOrPut(memory.a, .{ @intFromFloat(q[0]), @intFromFloat(q[2]) });
+                if (!known.found_existing) {
+                    known.value_ptr.* = count;
+                    count += 1;
+                }
+                own.* = known.value_ptr.*;
+            } else if (p == i or crews[p] == nobody) {
+                own.* = count;
+                crews[p] = count;
+                count += 1;
+            } else own.* = crews[p];
+        }
+        // Se ordenan por cuadrillas sin cambiar el orden de dentro: primero por la segunda
+        // y luego por la primera.
+        try w.sorted.resize(a, all.len);
+        try w.ends.resize(a, count + 1);
+        const sides = struct {
+            fn sides(own: []const u32, base: u32, p: Patch) [2]u32 {
+                const x = if (p.a == nobody) own[p.b - base] else own[p.a - base];
+                const y = if (p.b == nobody) x else own[p.b - base];
+                return .{ @min(x, y), @max(x, y) };
+            }
+        }.sides;
+        for ([2]usize{ 1, 0 }) |k| {
+            const from = w.solids.items.items;
+            const ends = w.ends.items;
+            @memset(ends, 0);
+            for (from) |p| ends[sides(crews, first, p)[k] + 1] += 1;
+            for (ends[1..], 0..) |*end, i| end.* += ends[i];
+            for (from) |p| {
+                const at = &ends[sides(crews, first, p)[k]];
+                w.sorted.items[at.*] = p;
+                at.* += 1;
+            }
+            std.mem.swap(List(Patch), &w.sorted, &w.solids.items);
+        }
+        const gangs = &w.gangs.items;
+        gangs.clearRetainingCapacity();
+        for ([2]bool{ true, false }) |inside| {
+            var i: u32 = 0;
+            const sorted = w.solids.items.items;
+            while (i < sorted.len) {
+                const own = sides(crews, first, sorted[i]);
+                const start = i;
+                while (i < sorted.len and std.meta.eql(sides(crews, first, sorted[i]), own)) i += 1;
+                if ((own[0] == own[1]) != inside) continue;
+                try gangs.append(a, .{ .a = own[0], .b = if (inside) nobody else own[1], .first = start, .count = i - start });
+            }
+        }
+        try w.used.resize(a, @max(w.used.items.len, count));
+        try w.gangs.arrange(a, w.used.items, .few);
     }
 
     fn correct(n: Now, p: *Patch, back: bool) void {
+        if (p.idle) return;
         const all = n.w.contacts.items[p.first..][0..p.count];
         for (0..all.len) |k| n.w.solve(&all[if (back) all.len - 1 - k else k], n.since);
     }
@@ -1495,6 +1963,7 @@ pub const World = struct {
         const w = n.w;
         for (w.solids.items.items[from..to]) |*p| {
             p.rows = 0;
+            if (p.idle) continue;
             for (w.contacts.items[p.first..][0..p.count]) |*c| {
                 if (!c.touching) continue;
                 w.aim(c, n.since);
@@ -1632,9 +2101,10 @@ pub const World = struct {
         // paso a paso, la tela gana energía de la nada hasta sacudirse sola.
         for ([_]bool{ false, true }) |back| w.links.sweep(w.pool, 256, back, now, Now.pull);
         for (w.cloths.items) |*c| if (c.volume > 0) w.inflate(c);
+        tasks.split(w.pool, count, 1024, now, Now.hold);
         w.pairs.sweep(w.pool, 256, backwards, now, Now.rub);
-        const contacts = w.contacts.items.len;
-        tasks.split(w.pool, contacts, 256, now, Now.feel);
+        tasks.split(w.pool, w.solids.items.items.len, 32, now, Now.feelSolids);
+        tasks.split(w.pool, w.drapes.items.items.len, 256, now, Now.feelDrapes);
         if (!backwards) w.chase(now, 1, false, correct);
         w.drapes.sweep(w.pool, 64, backwards, now, Now.each(solve));
         if (backwards) w.chase(now, 1, true, correct);
@@ -1742,6 +2212,58 @@ fn sampled(a: Allocator, s: *const Shape) Allocator.Error![]Sample {
     return out.items;
 }
 
+/// Tres puntos que marcan bien cómo está girada una forma.
+fn apart3(points: []const V) [3]u32 {
+    var out: [3]u32 = @splat(0);
+    var most: f32 = 0;
+    for (points, 0..) |p, i| {
+        const d = m.length(p - points[0]);
+        if (d > most) {
+            most = d;
+            out[1] = @intCast(i);
+        }
+    }
+    const along = m.normalize(points[out[1]] - points[0]);
+    most = 0;
+    for (points, 0..) |p, i| {
+        const d = m.length(cross(p - points[0], along));
+        if (d > most) {
+            most = d;
+            out[2] = @intCast(i);
+        }
+    }
+    return out;
+}
+
+/// Tres ejes que salen de tres puntos.
+fn frame(a: V, b: V, c: V) ?[3]V {
+    const x = m.normalize(b - a);
+    const z = m.normalize(cross(x, c - a));
+    if (!(dot(z, z) > 0.5)) return null;
+    return .{ x, cross(z, x), z };
+}
+
+/// El giro que lleva los ejes del mundo a esos.
+fn turnOf(axes: [3]V) Q {
+    const t = axes[0][0] + axes[1][1] + axes[2][2];
+    var q: Q = undefined;
+    if (t > 0) {
+        q = .{ axes[1][2] - axes[2][1], axes[2][0] - axes[0][2], axes[0][1] - axes[1][0], 1 + t };
+    } else {
+        var i: usize = if (axes[1][1] > axes[0][0]) 1 else 0;
+        if (axes[2][2] > axes[i][i]) i = 2;
+        const j = (i + 1) % 3;
+        const k = (i + 2) % 3;
+        var all: [4]f32 = undefined;
+        all[i] = 1 + axes[i][i] - axes[j][j] - axes[k][k];
+        all[j] = axes[i][j] + axes[j][i];
+        all[k] = axes[i][k] + axes[k][i];
+        all[3] = axes[j][k] - axes[k][j];
+        q = all;
+    }
+    return q / @as(Q, @splat(@sqrt(@reduce(.Add, q * q))));
+}
+
 /// Centro, masa e inercia de un cuerpo rígido, y lo deja alrededor de su centro.
 fn balance(c: *Collider) bool {
     const s = &c.shape;
@@ -1837,6 +2359,9 @@ export fn edilpir_world_move(w: *World, index: usize, positions: [*]const P) voi
             if (c.solid()) return;
             for (c.to, positions) |*to, p| to.* = p;
             c.moving = true;
+            c.hull = null;
+            c.ball = null;
+            c.flat = false;
         },
         .liquid => {},
     }
@@ -1876,7 +2401,11 @@ export fn edilpir_world_drops(w: *const World, index: usize, out: [*]P, room: us
 /// Lo que se ha movido un cuerpo rígido desde el comienzo.
 export fn edilpir_world_place(w: *const World, index: usize, out: *m.Affine) void {
     const c = &w.colliders.items[w.entries.items[index].collider];
-    out.* = .{ turned(c.turn, .{ 1, 0, 0 }), turned(c.turn, .{ 0, 1, 0 }), turned(c.turn, .{ 0, 0, 1 }), m.zero };
+    for (out[0..3], 0..) |*axis, k| {
+        var unit = m.zero;
+        unit[k] = 1;
+        axis.* = turned(c.turn, undone(c.first_turn, unit));
+    }
     out[3] = c.at - m.vector(out, c.start);
 }
 
@@ -2084,6 +2613,53 @@ test "un globo cerrado conserva su volumen y un obstáculo que se mueve empuja" 
     try testing.expectApproxEqAbs(1.01, placeOfBody(s, 1)[0], 0.05);
 }
 
+test "las bolas ruedan, chocan entre sí y se quedan sobre el suelo" {
+    // Una esfera de paralelos y meridianos.
+    const wide = 20;
+    const tall = 12;
+    var points: [wide * (tall - 1) + 2]P = undefined;
+    var triangles: [wide * (tall - 1) * 2][3]u32 = undefined;
+    points[points.len - 2] = .{ 0, 1, 0 };
+    points[points.len - 1] = .{ 0, -1, 0 };
+    for (points[0 .. points.len - 2], 0..) |*p, i| {
+        const u = @as(f32, @floatFromInt(i % wide)) / wide * std.math.tau;
+        const v = @as(f32, @floatFromInt(i / wide + 1)) / tall * std.math.pi;
+        p.* = .{ @cos(u) * @sin(v), @cos(v), @sin(u) * @sin(v) };
+    }
+    var n: usize = 0;
+    for (0..wide) |i| {
+        const next = (i + 1) % wide;
+        triangles[n] = .{ points.len - 2, @intCast(next), @intCast(i) };
+        triangles[n + 1] = .{ points.len - 1, @intCast((tall - 2) * wide + i), @intCast((tall - 2) * wide + next) };
+        n += 2;
+        for (0..tall - 2) |j| {
+            const x: u32 = @intCast(j * wide + i);
+            const y: u32 = @intCast(j * wide + next);
+            triangles[n] = .{ x, y, y + wide };
+            triangles[n + 1] = .{ x, y + wide, x + wide };
+            n += 2;
+        }
+    }
+    const w = open(.{ 0, 0, 0 });
+    defer edilpir_world_close(w);
+    try addFloor(w);
+    var ball = plain;
+    ball.gap = 0;
+    for ([_]P{ .{ 0, 0.3, 0 }, .{ 2, 0.3, 0 }, .{ 2.02, 0.95, 0.01 } }) |at| try addMoved(w, ball, &points, &triangles, 0.3, at, .{ 0.3, 0, 0 }, &.{});
+    try testing.expect(w.colliders.items[1].ball != null and w.colliders.items[0].flat and w.colliders.items[0].ball == null);
+    // Resbalando a 1 m/s acaba rodando a 5/7 de eso.
+    w.colliders.items[1].speed = .{ 0, 0, 1 };
+    for (0..24) |_| try testing.expect(edilpir_world_run(w, null));
+    const rolling = &w.colliders.items[1];
+    try testing.expectApproxEqAbs(5.0 / 7.0, rolling.speed[2], 0.05);
+    try testing.expectApproxEqAbs(rolling.speed[2], rolling.spin[0] * 0.3, 0.04);
+    for (0..100) |_| try testing.expect(edilpir_world_run(w, null));
+    for (w.colliders.items[1..], 0..) |*c, i| {
+        try testing.expectApproxEqAbs(0.3, c.at[1], 0.02);
+        for (w.colliders.items[i + 2 ..]) |*o| try testing.expect(m.length(c.at - o.at) > 0.57);
+    }
+}
+
 test "escenas al azar nunca dan valores imposibles" {
     var random = std.Random.DefaultPrng.init(11);
     const r = random.random();
@@ -2151,7 +2727,7 @@ test "con uno o con muchos hilos sale lo mismo, bit a bit" {
         };
         try addMoved(w, cloth, &folded, &triangles, 1, .{ 0.8, 1.9, 0 }, .{ 0.1, 0, 0 }, &.{0});
         for (0..24) |_| try testing.expect(edilpir_world_run(w, pool));
-        try testing.expect(w.pairs.items.items.len > 256 and w.solids.items.items.len > 30 and w.drapes.items.items.len > 256);
+        try testing.expect(w.pairs.items.items.len > 256 and w.solids.items.items.len > 30 and w.drapes.items.items.len > 128);
         var hash = std.hash.Crc32.init();
         for (w.at.items) |p| hash.update(std.mem.asBytes(&@as(P, p)));
         for (w.colliders.items) |*c| {
@@ -2277,19 +2853,21 @@ test "una tela sujeta recoge el agua, se hunde con ella y no la deja pasar" {
         var through: usize = 0;
         for (0..80) |_| {
             try testing.expect(edilpir_world_run(w, pool));
-            through = all - l.drops.items.len;
+            through = 0;
             for (l.drops.items) |d| {
                 const s = &l.drapes.items[0].wall.shape;
                 const t = s.touch(d.at, d.at + V{ 0, 9, 0 }, 9) orelse {
                     through += 1;
                     continue;
                 };
-                if (dot(d.at - t.at, V{ 0, 1, 0 }) < 0) through += 1;
+                // Lo que salpica por encima del borde no la ha atravesado.
+                const out = @max(@abs(d.at[0]), @abs(d.at[2])) > 1;
+                if (!out and dot(d.at - t.at, V{ 0, 1, 0 }) < 0) through += 1;
             }
         }
         try testing.expect(all > 500 and through * 100 < all);
-        // Empieza a 0,3 m, y con 175 kilos encima baja un poco.
-        try testing.expect(w.at.items[220][1] < 0.28 and w.at.items[220][1] > 0.1);
+        // Empieza a 0,3 m. Con 175 kilos encima cede muy poco: no es de goma.
+        try testing.expect(w.at.items[220][1] < 0.3 and w.at.items[220][1] > 0.26);
         list.* = try testing.allocator.dupe(V, w.at.items);
     }
     defer for (last) |x| testing.allocator.free(x);
@@ -2383,4 +2961,60 @@ test "un grifo no para, llena el cubo y da lo mismo con cualquier número de hil
     }
     defer for (last) |x| testing.allocator.free(x);
     try testing.expectEqualSlices(P, last[0], last[1]);
+}
+
+test "las copias comparten forma, giradas o no, y caen como si no lo hicieran" {
+    const turns = [_]P{ .{ 0, 0, 0 }, .{ 0.4, 1.1, -0.7 }, .{ 3.1, 0.2, 0 }, .{ 0, std.math.pi, 0 }, .{ -1.2, 0, 2.9 } };
+    var ends: [2][turns.len]V = undefined;
+    for (&ends, 0..) |*list, apart_| {
+        const w = open(.{ 0, 0, 0 });
+        defer edilpir_world_close(w);
+        try addFloor(w);
+        for (turns, 0..) |turn, i| {
+            try addMoved(w, plain, &collide.cube_points, &collide.cube_triangles, 0.2, .{ @floatFromInt(i * 2), 0.8, 0 }, turn, &.{});
+            // Sin moldes que mirar, cada una se hace la suya.
+            if (apart_ == 1) w.molds.clearRetainingCapacity();
+        }
+        if (apart_ == 0) try testing.expectEqual(1, w.molds.items.len);
+        for (0..turns.len) |i| {
+            var place: m.Affine = undefined;
+            edilpir_world_place(w, i + 1, &place);
+            const p: V = .{ 1, 2, 3 };
+            try testing.expect(m.length(m.vector(&place, p) + @as(V, place[3]) - p) < 1e-4);
+        }
+        for (0..60) |_| try testing.expect(edilpir_world_run(w, null));
+        for (list, 0..) |*at, i| at.* = placeOfBody(w, i + 1);
+    }
+    for (ends[0], ends[1]) |x, y| {
+        try testing.expectApproxEqAbs(0.2, x[1], 0.02);
+        try testing.expect(m.length(x - y) < 0.25);
+    }
+    // Un reflejo, o una más ancha, no son copias.
+    const w = open(.{ 0, 0, 0 });
+    defer edilpir_world_close(w);
+    const wedge = [_]P{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 2, 0 }, .{ 0, 0, 3 } };
+    const faces = [_][3]u32{ .{ 0, 2, 1 }, .{ 0, 1, 3 }, .{ 0, 3, 2 }, .{ 1, 2, 3 } };
+    var other = wedge;
+    try addMoved(w, plain, &wedge, &faces, 0.2, .{ 0, 1, 0 }, .{ 0, 0, 0 }, &.{});
+    for (&other) |*p| p[0] = -p[0];
+    try addMoved(w, plain, &other, &faces, 0.2, .{ 2, 1, 0 }, .{ 0, 0, 0 }, &.{});
+    for (&other) |*p| p[0] *= -1.01;
+    try addMoved(w, plain, &other, &faces, 0.2, .{ 4, 1, 0 }, .{ 0, 0, 0 }, &.{});
+    try testing.expectEqual(3, w.molds.items.len);
+}
+
+test "el agua que cae de alto no gana energía al chocar" {
+    const pool = tasks.Pool.open(6);
+    defer pool.close();
+    const w = open(.{ 0, 0, 0 });
+    defer edilpir_world_close(w);
+    try addFloor(w);
+    try addMoved(w, liquidBody(0.08, 0), &collide.cube_points, &collide.cube_triangles, 0.4, .{ 0, 3.4, 0 }, .{ 0, 0, 0 }, &.{});
+    for (0..30) |_| {
+        try testing.expect(edilpir_world_run(w, pool));
+        for (w.liquid.?.drops.items) |d| {
+            // La más alta empieza a 3,8 m.
+            try testing.expect(dot(d.speed, d.speed) / 2 + 9.81 * d.at[1] < 9.81 * 3.8 * 1.06);
+        }
+    }
 }

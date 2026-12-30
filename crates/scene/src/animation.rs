@@ -3,8 +3,10 @@
 
 use crate::montage::{self, Clip};
 use crate::sound::{MOST, Sound};
-use crate::store::{self, Keys};
+use crate::store::{self, Keys, Nodes};
 use crate::{Lens, Material, Object, ObjectId, Scene, Shared, Transform, World};
+use edilpir_kernels::compose;
+use edilpir_kernels::shader::Node;
 use edilpir_math::vec3;
 use std::fmt;
 
@@ -35,6 +37,9 @@ pub enum Side {
     /// Por donde se sale.
     Out,
 }
+
+/// Las claves de los nodos de la composición, en su mismo orden.
+pub type Moves = [Track<12>; edilpir_kernels::shader::MOST];
 
 /// Posición, rotación y escala.
 pub type Motion = Track<9>;
@@ -123,6 +128,19 @@ impl<const N: usize> Track<N> {
         unsafe { store::edilpir_track_shift(&mut self.0, from, to) }
     }
 
+    /// Mueve todas las claves. Las que se saldrían por delante se juntan en una.
+    pub fn slide(&mut self, by: i32) {
+        // SAFETY: véase `has`.
+        unsafe { store::edilpir_track_slide(&mut self.0, by) };
+    }
+
+    /// Multiplica un valor en todas las claves.
+    pub fn grow(&mut self, value: usize, by: f32) {
+        assert!(value < N);
+        // SAFETY: véase `has`, y el valor existe.
+        unsafe { store::edilpir_track_grow(&mut self.0, value, by) };
+    }
+
     /// Valores en un instante, o `None` si no hay claves.
     pub fn at(&self, frame: f32) -> Option<[f32; N]> {
         let mut out = [0.0; N];
@@ -203,11 +221,60 @@ pub struct Timeline {
     /// Los huecos libres están vacíos.
     pub sounds: [Sound; MOST],
     pub clips: [Clip; montage::MOST],
+    pub(crate) steps: Nodes,
+    /// Las claves de los valores de cada uno.
+    pub(crate) moves: Moves,
+}
+
+pub(crate) fn no_moves() -> Moves {
+    std::array::from_fn(|_| Track::default())
 }
 
 impl Default for Timeline {
     fn default() -> Self {
-        Timeline { end: 100, fps: 24, camera: Track::default(), weather: Tints::default(), sounds: Default::default(), clips: Default::default() }
+        Timeline { end: 100, fps: 24, camera: Track::default(), weather: Tints::default(), sounds: Default::default(), clips: Default::default(), steps: Nodes::default(), moves: no_moves() }
+    }
+}
+
+impl Timeline {
+    /// La composición: los nodos que cambian la imagen entera antes del acabado.
+    pub fn steps(&self) -> &[Node] {
+        &self.steps
+    }
+
+    /// Las claves de sus valores.
+    pub fn moves(&self) -> &Moves {
+        &self.moves
+    }
+
+    /// La composición con los valores que tiene en un instante.
+    pub fn steps_at(&self, frame: f32) -> Vec<Node> {
+        let mut nodes = self.steps.to_vec();
+        for (node, track) in nodes.iter_mut().zip(&self.moves) {
+            node.values = track.at(frame).unwrap_or(node.values);
+        }
+        nodes
+    }
+
+    /// Si algo de la composición cambia con el tiempo.
+    pub fn has_moves(&self) -> bool {
+        self.moves.iter().any(|t| !t.is_empty())
+    }
+
+    /// Cambia la composición, sin claves. Si no se puede hacer, no cambia nada.
+    pub fn set_steps(&mut self, nodes: &[Node]) -> Result<(), String> {
+        self.compose(nodes, no_moves())
+    }
+
+    /// Como `set_steps`, con las claves de cada nodo.
+    pub fn compose(&mut self, nodes: &[Node], moves: Moves) -> Result<(), String> {
+        if !compose::check(nodes) {
+            return Err("Los nodos de la composición no son válidos".into());
+        }
+        self.steps = nodes.into();
+        self.moves = moves;
+        self.moves[nodes.len()..].fill(Track::default());
+        Ok(())
     }
 }
 
@@ -269,6 +336,21 @@ impl Scene {
 
     pub fn is_animated(&self) -> bool {
         !self.timeline.camera.is_empty() || !self.timeline.weather.is_empty() || self.objects.iter().any(|o| o.is_animated())
+    }
+
+    /// Cambia el número de lo que los nodos usan del montaje, cuando cambia de sitio.
+    pub(crate) fn renumber_clips(&mut self, new: impl Fn(u32) -> u32) {
+        let mut nodes = self.timeline.steps.to_vec();
+        let mut changed = false;
+        for node in &mut nodes {
+            if let Some((compose::CLIP, _, which)) = compose::wants(node) {
+                node.values[0] = new(which) as f32;
+                changed |= node.values[0] != which as f32;
+            }
+        }
+        if changed {
+            self.timeline.steps = nodes[..].into();
+        }
     }
 
     /// Coloca los objetos con claves donde les toca en un instante.
@@ -339,6 +421,53 @@ mod tests {
         let o = scene.get_mut(id).unwrap();
         o.shift_key(20, 30);
         assert!(!o.has_key(20) && o.remove_key(30) && o.remove_key(0) && !o.is_animated());
+    }
+
+    #[test]
+    fn the_composition_is_animated_saved_and_follows_its_clips() {
+        use crate::Clip;
+        let mut scene = Scene::default();
+        for name in ["Uno", "Dos", "Tres"] {
+            scene.add_clip(Clip::title(name, 0, 9)).unwrap();
+        }
+        const NONE: u32 = u32::MAX;
+        let node = |op, from: u32, value| {
+            let mut n = Node { op, mode: 0, links: [NONE; 6], values: [0.0; 12], at: [0.0; 2] };
+            (n.links[0], n.values[0]) = (from, value);
+            n
+        };
+        let nodes = [node(compose::CLIP, NONE, 2.0), node(5, 0, 0.0), node(0, 1, 1.0)];
+        let mut moves = no_moves();
+        moves[1].set(0, [0.0; 12]);
+        moves[1].set(10, [4.0; 12]);
+        moves[1].set_ease(0, Ease::Linear);
+        moves[7].set(0, [1.0; 12]); // de nadie
+        scene.timeline.compose(&nodes, moves).unwrap();
+        assert!(scene.timeline.has_moves() && scene.timeline.moves()[7].is_empty());
+        let at = |s: &Scene, f| s.timeline.steps_at(f).iter().map(|n| n.values[0]).collect::<Vec<_>>();
+        assert_eq!((at(&scene, 5.0), at(&scene, 99.0)), (vec![2.0, 2.0, 1.0], vec![2.0, 4.0, 1.0]));
+        let path = std::env::temp_dir().join(format!("edilpir-nodos-{}.edil", std::process::id()));
+        crate::save(&scene, &path).unwrap();
+        let back = crate::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(back.unwrap().timeline, scene.timeline);
+        // «Dos» sigue siendo «Dos», esté donde esté.
+        let shown = |s: &Scene| (s.timeline.steps()[0].values[0] as usize).checked_sub(1).map(|i| s.timeline.clips[i].name().to_owned());
+        for (what, name) in [(0, "Dos"), (1, "Dos"), (2, "Dos")] {
+            match what {
+                0 => _ = scene.raise_clip(0),
+                1 => _ = scene.raise_clip(0),
+                _ => _ = scene.split_clip(0, 4).unwrap(),
+            }
+            assert_eq!(shown(&scene).as_deref(), Some(name), "{what}");
+        }
+        scene.remove_clip(0);
+        assert_eq!(shown(&scene).as_deref(), Some("Dos"));
+        let which = scene.timeline.steps()[0].values[0] as usize - 1;
+        scene.remove_clip(which);
+        assert_eq!(shown(&scene), None);
+        scene.timeline.set_steps(&nodes).unwrap();
+        assert!(!scene.timeline.has_moves());
     }
 
     #[test]

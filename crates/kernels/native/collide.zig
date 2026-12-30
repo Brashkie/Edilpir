@@ -12,6 +12,8 @@ const splat = m.splat;
 const Allocator = std.mem.Allocator;
 
 const none = std.math.maxInt(u32);
+/// Como en closest.c.
+const flat: u32 = 1 << 31;
 /// Triángulos en cada hoja del árbol.
 const leaf = 4;
 
@@ -114,6 +116,55 @@ pub fn project(p: V, a: V, b: V, c: V) Place {
     const scale = 1 / (va + vb + vc);
     return .{ .parts = .{ va * scale, vb * scale, vc * scale }, .feature = .face };
 }
+
+/// A qué distancia está la superficie, en una rejilla. Un punto no puede estar más cerca
+/// de ella que el centro de su celda menos lo que hay entre los dos: con eso se descarta
+/// casi todo lo que no toca sin mirar ni un triángulo.
+pub const Field = struct {
+    const side = 20;
+
+    far: *const [side * side * side]f32,
+    low: V,
+    cell: V,
+    scale: V,
+
+    pub fn of(a: Allocator, s: *const Shape) Allocator.Error!Field {
+        const far = try a.create([side * side * side]f32);
+        const cell = @max(s.high - s.low, splat(1e-9)) / splat(side);
+        var i: usize = 0;
+        while (i < far.len) : (i += lanes) {
+            var p: [3][lanes]f32 = undefined;
+            for (0..lanes) |k| {
+                const at = i + k;
+                const q = s.low + cell * V{ @as(f32, @floatFromInt(at % side)) + 0.5, @as(f32, @floatFromInt(at / side % side)) + 0.5, @as(f32, @floatFromInt(at / (side * side))) + 0.5 };
+                for (&p, 0..) |*axis, x| axis[k] = q[x];
+            }
+            var found: [lanes]?Touch = undefined;
+            s.touches(&p, @splat(true), s.high, m.length(s.high - s.low) * 2, false, &found);
+            for (far[i..][0..lanes], found) |*o, t| o.* = if (t) |x| @abs(x.distance) else 0;
+        }
+        return .{ .far = far, .low = s.low, .cell = cell, .scale = splat(1) / cell };
+    }
+
+    /// Los que pueden tener la superficie a menos de `reach`.
+    pub inline fn near(f: *const Field, p: *const [3]F, reach: f32) @Vector(lanes, bool) {
+        const I = @Vector(lanes, i32);
+        var index: I = @splat(0);
+        var off: F = @splat(0);
+        inline for (.{ 2, 1, 0 }) |k| {
+            const x = @max(@min((p[k] - @as(F, @splat(f.low[k]))) * @as(F, @splat(f.scale[k])), @as(F, @splat(side - 1))), @as(F, @splat(0)));
+            const at: I = @intFromFloat(x);
+            index = index * @as(I, @splat(side)) + at;
+            const d = p[k] - (@as(F, @floatFromInt(at)) + @as(F, @splat(0.5))) * @as(F, @splat(f.cell[k])) - @as(F, @splat(f.low[k]));
+            off += d * d;
+        }
+        var far: [lanes]f32 = undefined;
+        for (&far, @as([lanes]i32, index)) |*o, i| o.* = f.far[@intCast(i)];
+        // Más cerca que `far - |off|` no puede estar.
+        const spare = @max(@as(F, far) * @as(F, @splat(0.9999)) - @as(F, @splat(reach)), @as(F, @splat(0)));
+        return off >= spare * spare;
+    }
+};
 
 pub const Shape = struct {
     points: []V,
@@ -326,8 +377,8 @@ pub const Shape = struct {
     }
 
     /// Lo mismo con varios puntos a la vez; `p` va por ejes. Los que no son verdad en
-    /// `wanted` no se miran.
-    pub fn touches(s: *const Shape, p: *const [3][lanes]f32, wanted: @Vector(lanes, bool), from: V, reach: f32, out: *[lanes]?Touch) void {
+    /// `wanted` no se miran. Sin `parts` no siempre se dice en qué parte del triángulo.
+    pub fn touches(s: *const Shape, p: *const [3][lanes]f32, wanted: @Vector(lanes, bool), from: V, reach: f32, parts: bool, out: *[lanes]?Touch) void {
         out.* = @splat(null);
         if (s.nodes.len == 0) return;
         const points = [3]F{ p[0], p[1], p[2] };
@@ -371,9 +422,19 @@ pub const Shape = struct {
             }
         }
         for (which, 0..) |w, i| if (w != none) {
-            const o = s.order[w];
+            const o = s.order[w & ~flat];
             const t = s.triangles[o];
             const q: V = .{ p[0][i], p[1][i], p[2][i] };
+            if (w & flat != 0 and !parts) {
+                // Dentro de una cara, que es donde caen casi todos, basta la altura.
+                const face = &s.faces[w & ~flat];
+                const n: V = face.normal;
+                const corner: V = face.corner;
+                const height = dot(q - corner, n);
+                const side: f32 = if (!s.closed and dot(from - corner, n) < 0) -1 else 1;
+                if (@abs(height) < reach) out[i] = .{ .at = q - n * splat(height), .normal = n * splat(side), .distance = height * side, .triangle = o, .parts = m.zero };
+                continue;
+            }
             const touched = s.finish(q, from, o, project(q, s.points[t[0]], s.points[t[1]], s.points[t[2]]));
             if (@abs(touched.distance) < reach) out[i] = touched;
         };
@@ -488,7 +549,7 @@ test "ocho puntos a la vez dan lo mismo que de uno en uno" {
         wanted[round % lanes] = false;
         const from: V = .{ 0, 3, 0 };
         var all: [lanes]?Touch = undefined;
-        s.touches(&p, wanted, from, reach, &all);
+        s.touches(&p, wanted, from, reach, true, &all);
         for (all, 0..) |t, i| {
             const q: V = .{ p[0][i], p[1][i], p[2][i] };
             const one = if (wanted[i]) s.touch(q, from, reach) else null;
@@ -525,4 +586,29 @@ test "en una malla abierta el lado lo decide de dónde se viene" {
     // Lo que cuelga por fuera del borde no lo ha atravesado.
     const past = s.touch(.{ 1.1, -0.1, 0 }, up, 1).?;
     try testing.expect(past.distance > 0 and past.normal[0] > 0.5);
+}
+
+test "la rejilla de distancias no descarta nada que esté cerca, y sí lo que está lejos" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try Shape.init(arena.allocator(), &cube_points, &cube_triangles);
+    const f = try Field.of(arena.allocator(), &s);
+    var random = std.Random.DefaultPrng.init(5);
+    const r = random.random();
+    var spared: usize = 0;
+    var clear: usize = 0;
+    for (0..2000) |_| {
+        var p: [3]F = undefined;
+        for (0..3) |k| for (0..lanes) |i| {
+            p[k][i] = r.float(f32) * 2.6 - 1.3;
+        };
+        const reach = r.float(f32) * 0.3;
+        const near: [lanes]bool = f.near(&p, reach);
+        for (near, 0..) |yes, i| {
+            const q: V = .{ p[0][i], p[1][i], p[2][i] };
+            if (s.touch(q, q, reach) != null) try testing.expect(yes) else clear += 1;
+            spared += @intFromBool(!yes);
+        }
+    }
+    try testing.expect(spared > clear / 3);
 }

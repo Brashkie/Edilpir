@@ -149,11 +149,14 @@ pub struct Renderer {
     /// Líneas y puntos que se dibujan encima. No afectan a `Options::ids`.
     pub overlay: Vec<Mark>,
     seen: Vec<bool>,
+    /// Si se pide, lo cerca que está cada píxel de la última imagen: `near / z`, o 0 donde no
+    /// hay nada.
+    pub far: Option<Vec<f32>>,
 }
 
 impl Renderer {
     pub fn new(pool: Arc<Pool>) -> Renderer {
-        Renderer { pool, raster: Raster::default(), overlay: Vec::new(), seen: Vec::new() }
+        Renderer { pool, raster: Raster::default(), overlay: Vec::new(), seen: Vec::new(), far: None }
     }
 
     pub fn threads(&self) -> usize {
@@ -181,6 +184,7 @@ impl Renderer {
     ) -> Stats {
         let (width, height) = (image.width, image.height);
         if width == 0 || height == 0 {
+            self.far = self.far.is_some().then(Vec::new);
             return Stats::default();
         }
         let start = Instant::now();
@@ -206,6 +210,10 @@ impl Renderer {
             grid: options.grid,
             ids: options.ids,
         };
+        let mut far = self.far.take();
+        if let Some(far) = &mut far {
+            far.resize(width * height, 0.0);
+        }
         let marks = if options.ids { &[][..] } else { &self.overlay };
         self.seen.clear();
         self.seen.resize(marks.len(), false);
@@ -231,11 +239,13 @@ impl Renderer {
                 &mut self.seen,
                 wires,
                 &mut image.pixels,
+                far.as_deref_mut(),
                 pool.threads(),
                 |count, task| pool.run(count, task),
                 done,
             )
         };
+        self.far = far;
         Stats { drawn, ..stats }
     }
 }

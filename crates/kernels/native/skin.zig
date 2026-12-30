@@ -12,7 +12,6 @@ const P = m.P;
 const dot = m.dot;
 const splat = m.splat;
 const Allocator = std.mem.Allocator;
-const List = std.ArrayListUnmanaged;
 
 /// Nudos en el lado de un bloque.
 const side = 8;
@@ -21,6 +20,9 @@ const nodes = side * side * side;
 const wide = side + 1;
 /// Bloques en la tabla como mucho. Si no caben, la reja se hace más gruesa.
 const table_limit = 1 << 22;
+/// Bloques a lo largo de un eje: con más, los decimales no llegan.
+const widest = 1 << 16;
+const no_key = std.math.maxInt(u64);
 const none = std.math.maxInt(u32);
 
 /// Lo que mide una celda, hasta dónde cuenta una gota y a cuánto queda la piel, en gotas.
@@ -32,6 +34,8 @@ const Block = struct {
     at: [3]u32,
     /// Lo que se han apartado de la piel los nudos propios: negativo dentro.
     away: [nodes]f32 = undefined,
+    /// Cuántas gotas pesan en cada nudo.
+    weight: [nodes]f32 = undefined,
     /// Número del primer punto, y el de cada celda respecto a él.
     first: u32 = 0,
     count: u32 = 0,
@@ -50,6 +54,9 @@ const Skin = struct {
     low: V = m.zero,
     dims: [3]u32 = undefined,
     table: []u32 = &.{},
+    /// Con gotas muy desperdigadas la tabla solo guarda los bloques que se usan, y aquí
+    /// está cuál es cada uno. Vacío si están todos.
+    keys: []u64 = &.{},
     blocks: []Block = &.{},
     /// Gotas de cada bloque, seguidas.
     starts: []u32 = &.{},
@@ -72,19 +79,25 @@ const Skin = struct {
             // Pegada a una reja fija, para que la piel no tiemble al moverse el conjunto.
             const block = splat(s.cell * side);
             s.low = @floor((low - margin) / block) * block;
-            var all: f64 = 1;
-            for (&s.dims, @as(P, @floor((high + margin - s.low) / block))) |*n, x| {
-                n.* = @intFromFloat(@min(x + 1, 1e9));
-                all *= @floatFromInt(n.*);
-            }
-            if (all <= table_limit) break;
+            for (&s.dims, @as(P, @floor((high + margin - s.low) / block))) |*n, x| n.* = @intFromFloat(@min(x + 1, 1e9));
+            if (@reduce(.Max, @as(@Vector(3, u32), s.dims)) <= widest) break;
         }
-        s.table = try a.alloc(u32, @as(usize, s.dims[0]) * s.dims[1] * s.dims[2]);
+        const all = @as(u64, s.dims[0]) * s.dims[1] * s.dims[2];
+        if (all <= table_limit) {
+            s.table = try a.alloc(u32, all);
+        } else {
+            // Una gota toca ocho bloques como mucho; el doble de sitio, para encontrarlos pronto.
+            s.table = try a.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(64, s.drops.len * 16)));
+            s.keys = try a.alloc(u64, s.table.len);
+            @memset(s.keys, no_key);
+        }
         @memset(s.table, 0);
         var total: usize = 0;
         for (s.drops) |p| {
             var it = s.around(p);
-            while (it.next()) |i| {
+            while (it.next()) |key| {
+                const i = s.slotOf(key);
+                if (s.keys.len > 0) s.keys[i] = key;
                 s.table[i] += 1;
                 total += 1;
             }
@@ -96,11 +109,12 @@ const Skin = struct {
         s.list = try a.alloc(u32, total);
         var b: u32 = 0;
         var sum: u32 = 0;
-        for (s.table, 0..) |*n, i| {
+        for (s.table, 0..) |*n, k| {
             if (n.* == 0) {
                 n.* = none;
                 continue;
             }
+            const i = if (s.keys.len > 0) s.keys[k] else k;
             const x: u32 = @intCast(i % s.dims[0]);
             const y: u32 = @intCast(i / s.dims[0] % s.dims[1]);
             const z: u32 = @intCast(i / s.dims[0] / s.dims[1]);
@@ -114,8 +128,8 @@ const Skin = struct {
         const ends = try a.dupe(u32, s.starts[0..used]);
         for (s.drops, 0..) |p, k| {
             var it = s.around(p);
-            while (it.next()) |i| {
-                const own = s.table[i];
+            while (it.next()) |key| {
+                const own = s.table[s.slotOf(key)];
                 s.list[ends[own]] = @intCast(k);
                 ends[own] += 1;
             }
@@ -138,6 +152,16 @@ const Skin = struct {
         s.triangles = try a.alloc([3]u32, faces);
         tasks.split(pool, used, 8, s, join);
         try s.relax(a);
+        tasks.split(pool, used, 8, s, round);
+    }
+
+    /// El sitio de un bloque en la tabla, o donde le tocaría.
+    fn slotOf(s: *const Skin, key: u64) usize {
+        if (s.keys.len == 0) return key;
+        const mask = s.keys.len - 1;
+        var i: usize = (key *% 0x9E37_79B9_7F4A_7C15) >> 32 & mask;
+        while (s.keys[i] != key and s.keys[i] != no_key) i = (i + 1) & mask;
+        return i;
     }
 
     /// Los bloques a los que llega una gota.
@@ -148,9 +172,9 @@ const Skin = struct {
         dims: [3]u32,
         done: bool = false,
 
-        fn next(o: *Around) ?usize {
+        fn next(o: *Around) ?u64 {
             if (o.done) return null;
-            const i = @as(usize, o.at[0]) + @as(usize, o.dims[0]) * (@as(usize, o.at[1]) + @as(usize, o.dims[1]) * o.at[2]);
+            const i = @as(u64, o.at[0]) + @as(u64, o.dims[0]) * (@as(u64, o.at[1]) + @as(u64, o.dims[1]) * o.at[2]);
             for (0..3) |k| {
                 o.at[k] += 1;
                 if (o.at[k] <= o.to[k]) break;
@@ -208,7 +232,8 @@ const Skin = struct {
                     }
                 }
             }
-            for (&b.away, sums, 0..) |*away, sum, n| {
+            for (&b.away, &b.weight, sums, 0..) |*away, *weight, sum, n| {
+                weight.* = sum[3];
                 if (sum[3] <= 1e-6) {
                     away.* = s.size;
                     continue;
@@ -230,7 +255,7 @@ const Skin = struct {
             if (x < 0 or x >= s.dims[k]) return null;
             i = i * s.dims[k] + @as(usize, @intCast(x));
         }
-        const b = s.table[i];
+        const b = s.table[s.slotOf(i)];
         return if (b == none) null else &s.blocks[b];
     }
 
@@ -367,6 +392,34 @@ const Skin = struct {
             }
         }
     }
+
+    /// La reja se come buena parte de una gota suelta o de un hilo fino, que apenas ocupan
+    /// una celda. Donde hay pocas gotas, cada punto va a su distancia exacta, y un poco más:
+    /// con tan pocas caras, lo que queda entre los puntos encierra un 30 % menos.
+    fn round(s: *Skin, _: usize, from: usize, to: usize) void {
+        const shrink = 1 / (s.size * reach * s.size * reach);
+        for (s.blocks[from..to], from..) |*b, i| {
+            for (b.slots, b.weight) |slot, weight| {
+                if (slot == no_slot or weight > 2.5) continue;
+                const point = &s.points[b.first + slot];
+                const p: V = point.*;
+                // Contado desde el punto: lejos del origen no se pierden decimales.
+                var sum: @Vector(4, f32) = @splat(0);
+                for (s.list[s.starts[i]..s.starts[i + 1]]) |k| {
+                    const by = @as(V, s.drops[k]) - p;
+                    const w = 1 - dot(by, by) * shrink;
+                    if (w <= 0) continue;
+                    sum += @Vector(4, f32){ by[0], by[1], by[2], 1 } * @as(@Vector(4, f32), @splat(w * w * w));
+                }
+                if (sum[3] <= 1e-6) continue;
+                const mean = V{ sum[0], sum[1], sum[2] } / splat(sum[3]);
+                const l = m.length(mean);
+                if (l < s.size * 0.05) continue;
+                const some = std.math.clamp((1.7 - sum[3]) * 2, 0, 1);
+                point.* = p + mean * splat((1 - s.size * radius * 1.12 / l) * some);
+            }
+        }
+    }
 };
 
 /// Hace la piel de unas gotas de tamaño `size`. Nulo si falta memoria.
@@ -432,7 +485,10 @@ test "la piel de un bloque de gotas está cerrada y encierra su volumen" {
 test "unas gotas sueltas, muy lejos unas de otras, tienen cada una su piel" {
     const drops = [_]P{ .{ 0, 0, 0 }, .{ 900, 3, -700 }, .{ 0.05, 0, 0 }, .{ -20, 0.31, 5 } };
     const all = try check(&drops, 0.1, null);
-    try testing.expect(all.faces > 60);
+    // Y ninguna estropea a las demás por estar lejos.
+    var apart: usize = 0;
+    for (0..4) |i| apart += (try check(drops[i..][0..1], 0.1, null)).faces;
+    try testing.expect(all.faces > apart * 7 / 10 and all.faces < apart);
     const n = try check(drops[1..2], 0.1, null);
     // Una bola de 0,72 gotas de radio.
     try testing.expectApproxEqAbs(4.19 * 0.000373, n.volume, 0.0003);

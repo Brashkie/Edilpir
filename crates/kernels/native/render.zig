@@ -14,6 +14,7 @@ const stage = @import("stage.zig");
 const air = @import("sky.zig");
 const World = @import("scene.zig").World;
 const lenses = @import("lens.zig");
+const compose = @import("compose.zig");
 
 const V = m.V;
 const P = m.P;
@@ -82,6 +83,9 @@ const Shown = extern struct {
     pixels: [*]Pixel = undefined,
 };
 
+/// Una silueta: `mode` 1 si se quiere entera aunque algo la tape, y el objeto, desde 1.
+const Outline = extern struct { mode: u32, which: u32 };
+
 const Render = struct {
     shown: Shown,
     pool: *Pool,
@@ -111,6 +115,21 @@ const Render = struct {
     has_sky: bool = false,
     lens: lenses.Lens = .{},
     finish: lenses.Finish = .{},
+    /// La composición, que va antes del acabado.
+    steps: [compose.most]compose.Node = undefined,
+    step_count: usize = 0,
+    frame: u32 = 0,
+    /// Las imágenes que usan, y todos sus píxeles seguidos.
+    guests: std.ArrayListUnmanaged(compose.Guest) = .empty,
+    guest_pixels: std.ArrayListUnmanaged(u32) = .empty,
+    /// Las siluetas que se miden al trazar: qué son, de cuáles es cada objeto, cuáles se
+    /// quieren enteras, y lo que llevan sumado en cada píxel.
+    outlines: std.ArrayListUnmanaged(Outline) = .empty,
+    marks: std.ArrayListUnmanaged(u64) = .empty,
+    entire: u64 = 0,
+    covers: std.ArrayListUnmanaged(f32) = .empty,
+    cover_pixels: std.ArrayListUnmanaged(u32) = .empty,
+    store: compose.Store = .{},
 
     fn of(shown: *Shown) *Render {
         return @fieldParentPtr("shown", shown);
@@ -130,7 +149,49 @@ const Render = struct {
         r.spread(shapes);
         r.illuminate(world);
         r.lens = world.lens.clean();
+        // Quien sepa de quién es cada objeto las volverá a pedir.
+        r.outlines.clearRetainingCapacity();
         r.restart();
+    }
+
+    /// Qué siluetas hay que medir. `marks` lleva, por objeto, un bit por cada una de las suyas.
+    fn watch(r: *Render, list: []const Outline, marks: []const u64) void {
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(r.outlines.items), std.mem.sliceAsBytes(list)) and (list.len == 0 or std.mem.eql(u64, r.marks.items, marks))) return;
+        r.outlines.clearRetainingCapacity();
+        r.marks.clearRetainingCapacity();
+        must(r.outlines.appendSlice(a, list));
+        must(r.marks.appendSlice(a, marks));
+        r.entire = 0;
+        for (list, 0..) |o, i| {
+            if (o.mode == 1) r.entire |= @as(u64, 1) << @intCast(i);
+        }
+        r.restart();
+    }
+
+    /// Las siluetas medidas, como las demás imágenes que usan los nodos.
+    fn cover(r: *Render) void {
+        const n = r.outlines.items.len;
+        const count = r.pixels.items.len;
+        if (n == 0) return;
+        must(r.cover_pixels.resize(a, count * n));
+        const all = 255 / @as(f32, @floatFromInt(r.shown.passes * stage.outline_rays));
+        const Context = struct { r: *Render, all: f32, n: usize, count: usize };
+        tasks.split(r.pool, count, 1 << 14, Context{ .r = r, .all = all, .n = n, .count = count }, struct {
+            fn part(c: Context, _: usize, from: usize, to: usize) void {
+                for (0..c.n) |k| for (from..to) |i| {
+                    const v: u32 = @intFromFloat(@min(c.r.covers.items[i * c.n + k] * c.all, 255) + 0.5);
+                    c.r.cover_pixels.items[k * c.count + i] = v << 24 | 0xFFFFFF;
+                };
+            }
+        }.part);
+        for (r.outlines.items, 0..) |o, k| must(r.guests.append(a, .{
+            .op = .object,
+            .mode = o.mode,
+            .which = o.which,
+            .width = r.shown.width,
+            .height = r.shown.height,
+            .pixels = r.cover_pixels.items.ptr + k * count,
+        }));
     }
 
     /// Sitúa cada objeto y hace el árbol con sus cajas.
@@ -353,6 +414,8 @@ const Render = struct {
         const camera = r.camera orelse return true;
         if (r.pixels.items.len == 0) return true;
         const start = std.time.Instant.now() catch null;
+        // Se puede cambiar de vista o de siluetas a la vez: aquí ya se sabe todo.
+        if (r.shown.passes == 0 and r.next_tile == 0) must(r.covers.resize(a, r.pixels.items.len * r.outlines.items.len));
         const width = r.shown.width;
         const height = r.shown.height;
         var has_glass = false;
@@ -377,6 +440,10 @@ const Render = struct {
             .guide_shift = r.guide_shift,
             .aperture = r.lens.aperture,
             .focus = r.lens.focus,
+            .outline_count = @intCast(r.outlines.items.len),
+            .marks = r.marks.items.ptr,
+            .entire = r.entire,
+            .outlines = r.covers.items.ptr,
         };
         const Context = struct {
             scene: *const stage.Scene,
@@ -499,7 +566,17 @@ const Render = struct {
                 f.tolerance *= 0.6;
             }
         }
-        if (r.lens.grades()) {
+        const given = r.guests.items.len;
+        r.cover();
+        defer r.guests.shrinkRetainingCapacity(given);
+        const plan: compose.Plan = .{ .nodes = r.steps[0..r.step_count], .frame = r.frame, .far = .{ .pixels = r.shown.pixels }, .guests = r.guests.items };
+        if (!plan.isIdle()) {
+            f.light = r.finish.room(count);
+            f.run(.develop);
+            const done = compose.run(plan, r.pool, &r.store, .{ .light = f.light }, r.shown.width, r.shown.height);
+            defer compose.giveBack(&r.store, done);
+            r.finish.apply(r.pool, r.lens, exposure, r.shown.width, r.shown.height, .{ .planes = .{ .at = done.ptr, .count = count } }, out);
+        } else if (r.lens.grades()) {
             f.light = r.finish.room(count);
             f.run(.develop);
             r.finish.run(r.pool, r.lens, exposure, r.shown.width, r.shown.height, out);
@@ -518,6 +595,13 @@ const Render = struct {
         r.pixels.deinit(a);
         for (r.planes) |plane| a.free(plane);
         r.finish.free();
+        r.store.deinit();
+        r.guests.deinit(a);
+        r.guest_pixels.deinit(a);
+        r.outlines.deinit(a);
+        r.marks.deinit(a);
+        r.covers.deinit(a);
+        r.cover_pixels.deinit(a);
         if (r.model) |model| a.destroy(model);
         a.destroy(r);
     }
@@ -547,13 +631,76 @@ export fn edilpir_render_scene(shown: *Shown, instances: [*]Instance, shapes: [*
     Render.of(shown).load(instances[0..count], shapes[0..count], world);
 }
 
-/// Cambia el acabado sin descartar lo acumulado. La abertura y el enfoque son de la escena.
-/// El acabado, sobre una imagen que no sale de un render.
-export fn edilpir_finish_view(pool: *tasks.Pool, lens: *const lenses.Lens, width: usize, height: usize, image: [*]u32) void {
+/// Lo que hace falta para componer una imagen que no sale de un render. `z` es `near / z`
+/// de cada punto, o nulo.
+const View = extern struct {
+    nodes: [*]const compose.Node,
+    count: usize,
+    z: ?[*]const f32,
+    near: f32,
+    tan_half_fov: f32,
+    frame: u32,
+    guests: [*]const compose.Guest,
+    guest_count: usize,
+};
+
+/// La composición y el acabado, sobre una imagen que no sale de un render. La luz se deduce
+/// de cada color.
+export fn edilpir_finish_view(pool: *tasks.Pool, lens: *const lenses.Lens, view: *const View, width: usize, height: usize, image: [*]u32) void {
+    if (width == 0 or height == 0) return;
     const l = lens.clean();
-    if (l.grades() or l.exposure != 0) lenses.Finish.retouch(pool, l, width, height, image);
+    const plan: compose.Plan = .{
+        .nodes = if (compose.check(view.nodes, view.count)) view.nodes[0..view.count] else &.{},
+        .frame = view.frame,
+        .far = if (view.z) |z| .{ .view = .{ .z = z, .near = view.near, .tan_half_fov = view.tan_half_fov } } else .unknown,
+        .guests = view.guests[0..view.guest_count],
+    };
+    if (plan.isIdle()) {
+        if (l.grades() or l.exposure != 0) lenses.Finish.retouch(pool, l, width, height, image);
+        return;
+    }
+    const table = lenses.guess();
+    var store: compose.Store = .{};
+    defer store.deinit();
+    const done = compose.run(plan, pool, &store, .{ .codes = .{ .image = image, .table = &table } }, width, height);
+    defer compose.giveBack(&store, done);
+    var f: lenses.Finish = .{};
+    defer f.free();
+    f.apply(pool, l, 1, width, height, .{ .planes = .{ .at = done.ptr, .count = width * height } }, image);
 }
 
+/// Cambia la composición sin descartar lo acumulado. De las imágenes se queda una copia.
+export fn edilpir_render_compose(shown: *Shown, list: [*]const compose.Node, count: usize, frame: u32, guests: [*]const compose.Guest, guest_count: usize) void {
+    const r = Render.of(shown);
+    r.step_count = if (compose.check(list, count)) count else 0;
+    r.frame = frame;
+    @memcpy(r.steps[0..r.step_count], list[0..r.step_count]);
+    r.guests.clearRetainingCapacity();
+    r.guest_pixels.clearRetainingCapacity();
+    must(r.guests.appendSlice(a, guests[0..guest_count]));
+    var total: usize = 0;
+    for (r.guests.items) |*g| total += @as(usize, g.width) * g.height;
+    must(r.guest_pixels.ensureTotalCapacity(a, total));
+    for (r.guests.items) |*g| if (g.pixels) |pixels| {
+        const at = r.guest_pixels.items.len;
+        r.guest_pixels.appendSliceAssumeCapacity(pixels[0 .. @as(usize, g.width) * g.height]);
+        g.pixels = r.guest_pixels.items.ptr + at;
+    };
+}
+
+/// Las siluetas que hay que medir mientras se traza, 64 como mucho. Si no son las mismas que
+/// antes, se empieza de nuevo. Al cargar una escena se olvidan.
+export fn edilpir_render_watch(shown: *Shown, list: [*]const Outline, count: usize, marks: [*]const u64, objects: usize) void {
+    const r = Render.of(shown);
+    std.debug.assert(count <= 64 and (count == 0 or objects == r.instances.len));
+    r.watch(list[0..count], marks[0..objects]);
+}
+
+export fn edilpir_compose_needs_depth(list: [*]const compose.Node, count: usize) bool {
+    return compose.check(list, count) and (compose.Plan{ .nodes = list[0..count] }).needsDepth();
+}
+
+/// Cambia el acabado sin descartar lo acumulado. La abertura y el enfoque son de la escena.
 export fn edilpir_render_finish(shown: *Shown, lens: *const lenses.Lens) void {
     const r = Render.of(shown);
     const old = r.lens;

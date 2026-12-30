@@ -4,6 +4,7 @@
 //! llama por baldosas o filas completas, nunca por píxel.
 
 pub mod bvh;
+pub mod compose;
 pub mod files;
 pub mod geometry;
 pub mod hair;
@@ -13,6 +14,7 @@ pub mod curve;
 pub mod shatter;
 pub mod obj;
 pub mod montage;
+pub mod pack;
 pub mod physics;
 pub mod raster;
 pub mod render;
@@ -185,7 +187,8 @@ pub struct Pixel {
     pub albedo: [f32; 3],
     pub depth: f32,
     pub normal: [f32; 3],
-    pub pad: f32,
+    /// Cuántas veces no era el cielo.
+    pub hits: f32,
 }
 
 type Paint = unsafe extern "C" fn(*const Span, *const f32, u32, *mut u32);
@@ -268,10 +271,9 @@ mod tests {
         let start = |file: &'static str| {
             let child = std::process::Command::new(&zig)
                 .args(["test", file, "-lc"])
-                .args((matches!(file, "files.zig" | "curve.zig") && cfg!(target_arch = "x86_64")).then_some("crc.S"))
-                .args((matches!(file, "sparks.zig" | "distance.zig" | "drift.zig" | "physics.zig" | "collide.zig" | "montage.zig") && cfg!(target_arch = "x86_64")).then_some("drift.S"))
-                .args(matches!(file, "sparks.zig" | "distance.zig" | "physics.zig" | "collide.zig").then_some("closest.c"))
-                .args((file == "montage.zig").then_some("layers.c"))
+                // Las piezas en C y ensamblador van a todas: muchas las usan de paso.
+                .args(["closest.c", "layers.c", "compose.c"])
+                .args(if cfg!(target_arch = "x86_64") { &["drift.S", "crc.S"][..] } else { &[] })
                 .arg("--cache-dir")
                 .arg(&cache)
                 .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
@@ -280,9 +282,13 @@ mod tests {
                 .spawn();
             (file, child.expect("Zig"))
         };
-        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig"].map(start) {
+        let mut failed = Vec::new();
+        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig", "compose.zig", "track.zig", "skin.zig", "view.zig", "hull.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
-            assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
+            if !output.status.success() {
+                failed.push(format!("{file}: {}", String::from_utf8_lossy(&output.stderr)));
+            }
         }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

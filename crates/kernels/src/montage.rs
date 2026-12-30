@@ -31,6 +31,7 @@ struct RawReel {
     sound_count: usize,
     format: Part,
     rate: f32,
+    woven: bool,
     message: *const u8,
     message_size: usize,
 }
@@ -41,6 +42,9 @@ unsafe extern "C" {
         face: *const u8, size: usize, height: usize, text: *const u8, len: usize, color: *const [f32; 3], out: *mut Opened,
     ) -> *mut c_void;
     fn edilpir_reel_open(data: *const u8, size: usize, out: *mut RawReel) -> *mut c_void;
+    fn edilpir_film_open(data: *const u8, size: usize) -> *mut c_void;
+    fn edilpir_film_close(film: *mut c_void);
+    fn edilpir_film_frame(film: *mut c_void, data: *const u8, size: usize, index: usize, key: f32, out: *mut Opened) -> *mut c_void;
     fn edilpir_montage_draw(pool: *mut Raw, out: *mut u32, width: usize, height: usize, layer: *const Placed);
 }
 
@@ -119,14 +123,27 @@ impl Layer {
     }
 }
 
+/// Un vídeo en el que cada imagen depende de otras. Recuerda por dónde iba.
+struct Film(*mut c_void);
+
+// SAFETY: es el único que lo usa, y puede hacerlo desde cualquier hilo.
+unsafe impl Send for Film {}
+
+impl Drop for Film {
+    fn drop(&mut self) {
+        // SAFETY: lo abrió el núcleo, y se cierra una sola vez.
+        unsafe { edilpir_film_close(self.0) }
+    }
+}
+
 /// Dónde están los fotogramas y el sonido dentro de un vídeo.
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reel {
     pub frames: Vec<Range<usize>>,
+    film: Option<Film>,
     /// Fotogramas por segundo.
     pub rate: f32,
-    /// Un WAV con su sonido, si tiene.
-    pub sound: Option<Vec<u8>>,
+    /// El sonido de un AVI, como un WAV.
+    sound: Option<Vec<u8>>,
 }
 
 impl Reel {
@@ -134,7 +151,7 @@ impl Reel {
         let none = Part { from: 0, len: 0 };
         let null = std::ptr::null();
         let mut out = RawReel {
-            frames: null, frame_count: 0, sound: null, sound_count: 0, format: none, rate: 0.0, message: null.cast(), message_size: 0,
+            frames: null, frame_count: 0, sound: null, sound_count: 0, format: none, rate: 0.0, woven: false, message: null.cast(), message_size: 0,
         };
         // SAFETY: solo se leen `data.len()` bytes.
         let _arena = Arena::new(unsafe { edilpir_reel_open(data.as_ptr(), data.len(), &mut out) });
@@ -160,6 +177,37 @@ impl Reel {
             sound.iter().for_each(|p| wav.extend(&data[range(p)]));
             wav
         });
-        Ok(Reel { frames: frames.iter().map(range).collect(), rate: out.rate, sound })
+        let film = if out.woven {
+            // SAFETY: como arriba.
+            let film = unsafe { edilpir_film_open(data.as_ptr(), data.len()) };
+            (!film.is_null()).then_some(Film(film)).ok_or("el vídeo está vacío o dañado")?.into()
+        } else {
+            None
+        };
+        Ok(Reel { frames: frames.iter().map(range).collect(), film, rate: out.rate, sound })
+    }
+
+    /// Un fotograma, listo para ponerlo. `data` es el vídeo con el que se abrió. Con `key`,
+    /// como en `Layer::picture`.
+    pub fn frame(&mut self, data: &[u8], at: usize, key: f32) -> Result<Layer, String> {
+        let at = at.min(self.frames.len() - 1);
+        match &self.film {
+            // SAFETY: solo se leen `data.len()` bytes, y nadie más usa el vídeo a la vez.
+            Some(film) => Layer::open(|out| unsafe { edilpir_film_frame(film.0, data.as_ptr(), data.len(), at, key, out) }),
+            None => Layer::picture(data.get(self.frames[at].clone()).ok_or("no es el mismo vídeo")?, key),
+        }
+    }
+
+    /// Lo que se oye, si se oye algo.
+    pub fn listen(&self, data: &[u8]) -> Option<Result<crate::sound::Clip, String>> {
+        match (&self.sound, &self.film) {
+            (Some(wav), _) => Some(crate::sound::read(wav)),
+            _ if data.starts_with(b"RIFF") => None,
+            _ => match crate::sound::read(data) {
+                // No tiene, o no se entiende.
+                Err(error) if !error.contains("largo") => None,
+                heard => Some(heard),
+            },
+        }
     }
 }

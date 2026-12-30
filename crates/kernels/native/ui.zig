@@ -362,7 +362,7 @@ export fn edilpir_words_add(w: *Words, letter: u32) void {
     w.add(letter);
 }
 
-pub export fn edilpir_words_erase(w: *Words) void {
+pub fn eraseWords(w: *Words) void {
     w.erase();
 }
 

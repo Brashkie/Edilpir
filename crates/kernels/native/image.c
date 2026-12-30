@@ -9,7 +9,7 @@
 typedef struct {
     float color[3], count;
     float albedo[3], depth;
-    float normal[3], pad;
+    float normal[3], hits;
 } Pixel;
 
 /* Los datos intermedios van en 4 planos separados `plane` valores, para que

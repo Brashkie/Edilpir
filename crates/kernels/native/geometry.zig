@@ -200,10 +200,7 @@ fn run(w: *Work, in: *const Input, out: *Output) Error!void {
             const built = try primitive(w, in.counts[0], in.numbers[0], in.numbers[1], in.counts[1], in.counts[2]);
             return finishNew(w, built, out);
         },
-        .edges => {
-            const chosen = if (in.counts[0] == 0) null else try inside(w, list, faces);
-            out.picked = .of(@ptrCast(try uniqueEdges(w.a, mesh, chosen)));
-        },
+        .edges => out.picked = .of(@ptrCast(try uniqueEdges(w.a, mesh))),
         .extrude_faces => out.put(try extrudeFaces(w, mesh, try region(w, list, faces))),
         .extrude_edges => {
             var lines: List([2]u32) = .empty;
@@ -572,20 +569,20 @@ const Sides = struct {
     }
 };
 
-/// Aristas únicas y ordenadas de todas las caras o de algunas. Se reparten por su
+/// Aristas únicas y ordenadas de todas las caras. Se reparten por su
 /// vértice menor; ordenar grupos diminutos cuesta mucho menos que la lista entera.
-fn uniqueEdges(a: Allocator, mesh: View, chosen: ?[]const u32) Error![]const [2]u32 {
-    const count = if (chosen) |c| c.len else mesh.ends.len;
+fn uniqueEdges(a: Allocator, mesh: View) Error![]const [2]u32 {
+    const count = mesh.ends.len;
     const starts = try a.alloc(u32, mesh.positions.len + 2);
     @memset(starts, 0);
     for (0..count) |k| {
-        const own = mesh.face(if (chosen) |c| c[k] else k);
+        const own = mesh.face(k);
         for (own, 0..) |v, i| starts[@min(v, after(own, i)) + 2] += 1;
     }
     for (2..starts.len) |i| starts[i] += starts[i - 1];
     const others = try a.alloc(u32, starts[starts.len - 1]);
     for (0..count) |k| {
-        const own = mesh.face(if (chosen) |c| c[k] else k);
+        const own = mesh.face(k);
         for (own, 0..) |v, i| {
             const low, const high = sorted(v, after(own, i));
             others[starts[low + 1]] = high;
@@ -1572,7 +1569,7 @@ fn crossings(w: *Work, mesh: View, side: []const f32) Error![]Crossing {
         if (s != 0) continue;
         try found.append(w.a, .{ .a = @intCast(v), .b = none, .point = mesh.positions[v], .accepted = true });
     }
-    for (try uniqueEdges(w.a, mesh, null)) |e| {
+    for (try uniqueEdges(w.a, mesh)) |e| {
         const s = side[e[0]];
         const t = side[e[1]];
         if (!((s < 0 and t > 0) or (s > 0 and t < 0))) continue;

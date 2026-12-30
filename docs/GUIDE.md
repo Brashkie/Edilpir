@@ -14,6 +14,7 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 - [3D text](#3d-text)
 - [Physics](#physics)
 - [Materials](#materials)
+- [Compositing](#compositing)
 - [UV coordinates](#uv-coordinates)
 - [Sky](#sky)
 - [Camera lens and finish](#camera-lens-and-finish)
@@ -74,6 +75,7 @@ On Linux, Edilpir draws its own dialogs to open and save. Pick a file with the m
 | Left and right arrows | Previous or next frame |
 | V | Live render |
 | N | Material nodes |
+| Shift + N | Compositing: nodes over the finished picture |
 | F12 | Export the view as PNG |
 | Ctrl + Z / Ctrl + Y | Undo / redo |
 | Ctrl + N, O, S | New, open, save (with Shift, save as) |
@@ -209,7 +211,8 @@ The wheel zooms the timeline; with Shift, it scrolls it.
 **Exportar** (export) saves the animation at render quality. The button next to it chooses the format, and the next one the size:
 
 - **Imágenes** (images): one PNG per frame, in a new folder, with a `.wav` next to them if there is sound. Use it to edit the video in another program.
-- **Vídeo AVI**: a single file that most video players and editors open.
+- **Vídeo MP4**: a small file with sound that phones, browsers and video players open. Choose this one to share your animation.
+- **Vídeo AVI**: every frame is a complete image. It takes much more space, but you can cut it at any frame.
 - **GIF**: plays on any web page. It has no sound and fewer colors, and at more than 50 frames per second it skips some.
 
 **Muestras** (samples) sets the quality of each frame. You can keep working in the meantime; Esc cancels it. A video that is canceled leaves no file.
@@ -253,12 +256,12 @@ The kind, the thickness, the smoothness and the exact place of each point are on
 
 ![Two sounds on the timeline](imagenes/sonido.png)
 
-Drag a `.wav` file onto the window, or use **Archivo > Añadir sonido** (add sound). It starts at the current frame and appears as a wave under the keys, in the **Sonidos** (sounds) row.
+Drag a `.wav`, `.mp3`, `.flac` or `.m4a` file onto the window, or use **Archivo > Añadir sonido** (add sound). It starts at the current frame and appears as a wave under the keys, in the **Sonidos** (sounds) row.
 
 - Drag it to change when it starts. Drag its left or right edge to trim it; nothing is lost, and dragging the edge back recovers it.
 - Click it to show its settings in place of the key buttons: **Volumen** (volume), from 0 to 4; **Sube en (s)** and **Baja en (s)**, the seconds it takes to fade in and out; **Partir aquí** (split here), which cuts it in two at the current frame; and **Quitar sonido** (remove sound). Click a key or an empty part of the row to go back.
 
-Press Space to hear it with the animation. Sounds are saved inside the project, and videos exported as AVI include them.
+Press Space to hear it with the animation. Sounds are saved inside the project, and videos exported as MP4 or AVI include them.
 
 ## Video editing
 
@@ -268,7 +271,7 @@ Images, videos, titles and plain colors can go over the scene, in the view and i
 
 **To add something** at the current frame:
 
-- **Archivo > Imagen o vídeo al montaje** (image or video): a `.png`, a `.jpg` or an `.avi`. You can also drag the file onto the window; for an image, open the timeline first and select nothing, or it becomes the texture of the selected object. The sound of a video goes to the **Sonidos** row.
+- **Archivo > Imagen o vídeo al montaje** (image or video): a `.png`, a `.jpg`, or a video in `.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv` or `.avi`. You can also drag the file onto the window; for an image, open the timeline first and select nothing, or it becomes the texture of the selected object. The sound of a video goes to the **Sonidos** row.
 - **Archivo > Título al montaje** (title): type the text and press Enter.
 - **Archivo > Color al montaje** (color): covers the whole image. A black one with fades makes a fade from black or to black.
 
@@ -282,7 +285,9 @@ Images, videos, titles and plain colors can go over the scene, in the view and i
 | **Quitar fondo** (remove background) | In images and videos, makes the color of the top left corner transparent, and similar ones as you raise it. Transparent `.png` files don't need it |
 | **Rojo**, **Verde**, **Azul** (red, green, blue) | The color of a title or a plain color |
 | **Aparece en (s)**, **Se va en (s)** | Seconds it takes to fade in and out |
-| **Normal** | Click it to change how it blends: **Sumar** (add) for light and fire, **Multiplicar** (multiply) for shadows and paper, **Trama** (screen) for a softer glow |
+| **Normal** | Click it to change how it blends: **Sumar** (add) for light and fire, **Multiplicar** (multiply) for shadows and paper, **Trama** (screen) for a softer glow. **Solo en nodos** (nodes only) hides it from the image, for clips you only use in [compositing](#separate-objects-and-other-images) |
+
+**To animate a clip**, press **Clave** (key) in its row: it saves its opacity, position, size, background removal and color at the current frame. Go to another frame and change any of them, and another key is added. The keys are the diamonds on the clip: drag one to change its timing. The button next to **Clave** chooses how it reaches the next key: **Suave** (smooth), **Lineal** (steady) or **Salto** (jump). **Curvas** shows each value over time, like those of objects. If you move, trim or split the clip, its keys go with it.
 
 **Escribir** (write) changes the text of a title. **Partir aquí** (split here) cuts the clip in two at the current frame, **Al frente** (to front) puts it above the others and **Quitar** (remove) takes it away.
 
@@ -424,6 +429,57 @@ The quickest start is a button under **Materiales hechos** (ready-made materials
 
 **Resultado** (result) is the material. A connected row replaces the slider in the Material page, except **Emisión**, which multiplies it; the others keep using the panel. **Relieve** raises the surface where the value is higher, by up to **Altura** (height).
 
+## Compositing
+
+![The editor with the compositing nodes open and a night look](imagenes/composicion.png)
+
+Compositing changes the whole image once it is computed, so you can turn day into night or a render into a comic without waiting for it again. Press Shift + N, or choose **Ver > Composición de la imagen** (View > Image compositing). It opens in the same place as the material nodes, and the two buttons at the top switch between them.
+
+The quickest start is a button under **Aspectos hechos** (ready-made looks): **Cine** (film), **Sueño** (dream), **Niebla** (fog), **Cómic**, **Noche** (night), **Antigua** (old photograph), **Estrellas** (star rays), **Píxeles** (pixels) and **Maqueta** (scale model).
+
+![One render as it is and with five looks](imagenes/aspectos.png)
+
+Nodes are connected, moved and removed like those of materials, except that these can also be animated. A node that changes the image goes in just before **Resultado** (result); the others are left loose for you to connect. An image input with nothing connected takes the scene.
+
+| Node | What it does |
+|---|---|
+| **Escena**, **Color** | The computed image, and a plain color |
+| **Distancia** (distance) | Dark near the camera and bright far away, between two distances in meters. Use it to add fog, or to blur what is far |
+| **Forma** (shape) | A soft oval, box or band, to change only part of the image |
+| **Tono** (tone) | Exposure, contrast, saturation, warmth and hue |
+| **Luces** (lights) | Separate colors for shadows, midtones and highlights |
+| **Degradado**, **Mezclar**, **Cuenta** | Two-color blend, seven ways to mix two images, and arithmetic |
+| **Buscar** (find) | A mask of everything with a similar color |
+| **Planos** (flat) | Reduces the image to a few tones |
+| **Grano** (grain) | Film grain, different in each frame |
+| **Desenfocar** (blur) | In every direction or only one. **Cuánto** accepts a mask, so each part can have its own blur |
+| **Resplandor** (glow) | A halo, star rays or a horizontal streak around whatever is brighter than **Umbral** (threshold) |
+| **Contornos** (outlines) | A mask of the edges of the image, or of the objects by their distance |
+| **Mosaico** (mosaic) | Squares or dots |
+| **Lente** (lens) | Bends the image, separates its colors and darkens the corners |
+| **Mover** (move) | Moves, rotates and scales the image; outside, nothing, a repetition or a mirror |
+| **Montaje** (clip) | A clip of the video editor: its image, or its outline as a mask |
+| **Un objeto** (an object) | A mask of one object: the part that is seen, or all of it even if something covers it |
+| **Máscara** (mask) | Turns a mask inside out, or takes the brightness, red, green or blue of an image |
+
+### Animating the values
+
+Press the diamond at the top of a node to save its values at the current frame. Go to another frame and change any of them, and another key is added. A filled diamond means that there is a key at this frame, and an orange outline that there are keys elsewhere; press it again to remove the key. **Clave anterior** and **Clave siguiente** (previous and next key) jump between them. Press Space to see the result move.
+
+### Separate objects and other images
+
+![The torus keeps its color while the rest of the scene turns gray](imagenes/separar.png)
+
+**To change everything except one object**, as above:
+
+1. Add **Tono** and lower **Color** to -1. The whole image turns gray.
+2. Add **Mezclar**. Connect **Tono** to **Uno** and the scene to **Otro**.
+3. Select the object, add **Un objeto** and press **Usar el elegido** (use the selected one). Connect it to **Cuánto**.
+
+**To place an image, a video or a title behind an object**, add it to the timeline and set how it blends to **Solo en nodos**. Then add **Montaje**, press **Elegir...** (choose) until you see its name, and connect it to **Mezclar**. A second **Montaje** set to **Silueta** (outline) works as its mask.
+
+Sizes are percentages of the height of the image, so the export looks like the view. Compositing comes after the scene and before the finish in **Mundo y cámara** and the clips of the video editor. It is saved in the project, applied to every exported frame, and seen in the working view, but not while you edit a mesh or sculpt.
+
 ## UV coordinates
 
 In edit mode, the first page of the panel is **UV**. It shows the image with the selected faces on top, or all of them if none is selected.
@@ -534,14 +590,14 @@ To make particles hit an object, select it and choose **Fijo** (fixed) on the ph
 
 ```
 cargo run --release --bin edilpir-cli -- render output.png [file] [samples]
-cargo run --release --bin edilpir-cli -- animate output.avi scene.edil [samples]
+cargo run --release --bin edilpir-cli -- animate output.mp4 scene.edil [samples]
 cargo run --release --bin edilpir-cli -- convert input.edil output.glb
 cargo run --release --bin edilpir-cli -- bench [file]
 cargo run --release --bin edilpir-cli -- bench-render [file]
 cargo run --release --bin edilpir-stress -- [objetos | malla | pesos | caos | archivos | solidos | cambiar | cielo] [seconds] [seed]
 ```
 
-`animate` writes a video if the name ends in `.avi` or `.gif`, and a folder of images if it doesn't.
+`animate` writes a video if the name ends in `.mp4`, `.avi` or `.gif`, and a folder of images if it doesn't.
 
 The stress tests cover objects, meshes, weights, random input, damaged files, chained solid operations, import and export, and sky accuracy, in that order. Each benchmark takes about 30 seconds. Close other programs to get reliable figures.
 
@@ -558,13 +614,14 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - With automatic weights, small dents may appear at armpits and groins; painting weights fixes them. Very large rotations make the joint narrower.
 - A skeleton can have up to 255 bones and belongs to a single object. If several objects share one in a glTF file, each gets its own copy.
 - Bones only rotate. If a glTF file also moves or resizes them, the rotation is imported and a warning is shown.
-- Up to 16 sounds per project, of up to ten minutes in stereo each, and only from uncompressed `.wav` files.
-- Up to 24 clips in the video editing rows. Videos must be `.avi` with Motion JPEG images, such as those Edilpir exports; `.mp4` files need converting first. Each file can take up to 512 MB. The position, size and opacity of a clip have no keys: they only change with its fades and its zoom.
+- Up to 16 sounds per project, of up to ten minutes in stereo each, from uncompressed `.wav`, `.mp3`, `.flac` or `.m4a` files. High-efficiency AAC loses its highest frequencies. They take the space of uncompressed sound in the project: about 10 MB per minute.
+- Up to 24 clips in the video editing rows. Videos can be `.mp4`, `.mov`, `.m4v`, `.webm` or `.mkv` with H.264, H.265 (also called HEVC) or VP9, all of them in 8 or 10-bit color, or `.avi` with Motion JPEG images, such as those Edilpir exports. HDR videos are converted to the colors of a normal screen. AV1, VP8, interlaced video, 12-bit color and color other than 4:2:0 need converting first; the program tells you so. In `.webm` and `.mkv` files, AAC, MP3 and uncompressed sound is read, but Opus and Vorbis, the usual ones in `.webm`, are not: the video comes in without sound. An H.264 frame at 1080p takes about 25 ms in order and about 40 when jumping to it. Decoding a 10-bit 4K H.265 frame takes about 30 ms and a 4K VP9 one about 15, so 24 frames per second are within reach on a 6-core processor; heavier files, or a busy scene, may drop frames. Exporting isn't affected. Playing backwards is slower. Each file can take up to 512 MB. The fades, the slow zoom and the blend mode of a clip have no keys.
+- An exported `.mp4` uses H.264 with 8-bit color and a fixed quality, up to 4096 × 2304 pixels.
 - An `.avi` can take up to 4 GB. Its frames are compressed one by one, so it takes more space than modern formats.
-- Clones: up to 20,000 per object. Physics accepts up to 4,000 copies per scene, or 4 million triangles; it ignores their appearance effect, so all of them are there from the start. The copies of a cloth or a liquid all move the same way. Rounded cubes repeated 576 times take about 41 ms per frame, and 1,056 about 91. While you edit or sculpt the original, only it is shown.
+- Clones: up to 20,000 per object. Physics accepts up to 4,000 copies per scene, or 4 million triangles; it ignores their appearance effect, so all of them are there from the start. The copies of a cloth or a liquid all move the same way. Rounded cubes repeated 576 times take about 41 ms per frame, and 1,056 about 91; a tight pile of about 4,000 cubes takes about 75 ms on average and 110 at the worst moment. Balls are quicker, and rings and other hollow shapes slower: 1,000 rings take about 50 ms on average. While you edit or sculpt the original, only it is shown.
 - 3D text uses one font, the first suitable one found in the system, and a single line. A project keeps its letters on a computer without that font, but changing the text there uses another one.
 - Physics uses every thread. On an i5-10400, a cloth with 10,000 vertices takes 12 to 14 ms per frame, and 200 colliding boxes take 12 to 19 ms.
-- Liquids: up to 100,000 drops; 12,000 with three floating objects take about 39 ms per frame. Wind carries the splashes and pushes the surface a little. They don't wake objects set to **Aguanta**, and wet cloth doesn't change color. A canvas under 170 kg of water stretches by more than it would in reality, and a few drops may get through in a violent fall. Drops that fall 10 m below everything else disappear.
+- Liquids: up to 100,000 drops; 12,000 with three floating objects take about 39 ms per frame. Wind carries the splashes and pushes the surface a little. They don't wake objects set to **Aguanta**, and wet cloth doesn't change color. A canvas under 170 kg of water stretches by about 1 %. Drops that fall 10 m below everything else disappear.
 - Cloth collides at its vertices: a spike finer than the mesh can poke through between them. Very fast collisions between cloths can pass through.
 - Orthographic is a property of the view: it isn't saved in the file or animated with the camera.
 - Joining and subtracting need closed objects. The commands that apply the result at once also need them without bones or animation. All of the result gets a single material.
@@ -579,6 +636,7 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - The result of the modifiers can't exceed 4 million triangles.
 - Cameras, lights, morph targets and compressed meshes are not read from glTF. Emission and ambient occlusion images are ignored. Files that require an unknown extension are rejected with a message.
 - A material can have up to 48 nodes, and their values can't be animated. The working view shows only their color; roughness, metal, glass and relief appear in the render. Other formats don't have these nodes: `.glb` and `.obj` get the average color and values.
+- In the render, the outline of an object follows depth of field and what is seen through clear glass; in the working view it has hard edges. What a **Montaje** or **Un objeto** node shows can't be animated, and the keys of nodes always change smoothly and have no curves. Up to 48 nodes. At 1080p, each object outline adds about 30 ms, or 50 when exporting. At 1080p, the ready-made looks add from 20 to 120 ms to each image. In the working view the light is estimated from the colors on screen, so the glow is weaker than in the render.
 - Hair sways with the keys of its object and with the wind, but not with its bones or with a physics simulation until you convert it to keys. It doesn't collide. An object can have up to 200,000 hairs, or 4 million triangles of hair. A scene with 42,000 hairs renders about three times slower than one without.
 - With unapplied solids, hair limited to some faces may lose part of its area where the cut goes through.
 - Exported models get the hair as a separate mesh with a single color, in its current pose. Particles are not exported to other formats; they do appear in images and video.

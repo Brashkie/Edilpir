@@ -40,8 +40,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb openbox xdotool wmctrl imagemagick fonts-dejavu-core
 
+      # Lo que falle se apunta como aviso, que se lee sin entrar en el registro.
       - name: Pruebas
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/pruebas.txt" || {
+            grep -aA 2 -E "panicked at|^error" "$RUNNER_TEMP/pruebas.txt" | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Avisos del compilador
         run: cargo clippy --workspace --all-targets
@@ -131,8 +138,15 @@ jobs:
           Expand-Archive $file -DestinationPath $env:RUNNER_TEMP
           "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
 
+      # Lo que falle se apunta como aviso, que se lee sin entrar en el registro.
       - name: Pruebas
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/pruebas.txt" || {
+            grep -aA 2 -E "panicked at|^error" "$RUNNER_TEMP/pruebas.txt" | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - name: Programa
         run: cargo build --release --workspace

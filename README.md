@@ -16,7 +16,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/imagenes/cifras-oscuro.svg">
-  <img src="docs/imagenes/cifras-claro.svg" alt="3.7 MB program, 29 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
+  <img src="docs/imagenes/cifras-claro.svg" alt="6.0 MB program, 30 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
 </picture>
 
 </div>
@@ -32,7 +32,7 @@ Add a cube, repeat it in a wave, type a text, press V. Everything stays editable
 Most 3D software expects a powerful graphics card. Edilpir is designed for the computer you already have.
 
 - **Runs on modest hardware.** Everything is computed by the processor, using all its cores. An office PC with integrated graphics is enough.
-- **Light.** One 3.7 MB file, with nothing to install. It uses 29 MB of RAM with the sample scene open and practically no processor time when idle.
+- **Light.** One 6.0 MB file, with nothing to install. It uses 30 MB of RAM with the sample scene open and practically no processor time when idle.
 - **Complete in one place.** Model, sculpt, pose, simulate, animate and render without switching programs.
 - **Its own work, end to end.** The renderer, the physics, the interface, the icons, the file readers and even the video encoder are written from scratch.
 - **Free.** Open source under the GPL.
@@ -82,6 +82,10 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 </tr>
 <tr>
 <td><img src="docs/imagenes/video-montaje.gif" alt="Video: a title and a logo appear over cubes falling through a chrome ring, with a second view in a corner and a fade to black"><br><b>Titles and video editing</b><br>Put images, videos, titles and fades over the scene, and export the finished clip.</td>
+<td><img src="docs/imagenes/composicion.png" alt="The editor with the compositing nodes open: the scene, rendered live, has been turned into a night shot with a glowing lamp"><br><b>Compositing nodes</b><br>Change the finished image by connecting boxes. The render doesn't start over.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/aspectos.png" alt="The same render six times: as it is, and as film, night, comic, fog and old photograph"><br><b>One render, many looks</b><br>Film, night, comic, fog or an old photograph, one click each, and every value can be changed.</td>
 <td><img src="docs/imagenes/buscador.png" alt="Search box with matching actions"><br><b>Find any action</b><br>Press F3 and type what you want to do.</td>
 </tr>
 <tr>
@@ -99,8 +103,9 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | **Curves** | Tubes, ribbons, lathed vases and thick profiles from points you drag; send any object, the camera or a row of clones along them |
 | **3D text** | Solid letters from a font in your system, with thickness, bevel and spacing; the text stays editable |
 | **Sculpting** | Inflate, smooth, grab, flatten, pinch, add layers and carve creases, with symmetry and dynamic detail |
-| **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves for all of them; sound you can trim, split and fade on the timeline; export as video with sound (`.avi`), animated `.gif` or an image sequence |
-| **Video editing** | Images, videos, titles and plain colors over the scene: move, trim, split and stack them on the timeline; fades, slow zoom, four blend modes and background removal |
+| **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves for all of them; sound you can trim, split and fade on the timeline; export as video with sound (`.mp4` or `.avi`), animated `.gif` or an image sequence |
+| **Video editing** | Images, videos, titles and plain colors over the scene: move, trim, split and stack them on the timeline; fades, slow zoom, four blend modes and background removal; keys for position, size, opacity and color, with curves |
+| **Compositing** | Nodes that change the whole image after it is computed: blur, glow, star rays, color balance, outlines, mosaic, lens distortion, grain, masks by color, shape, distance or object; any image, video or title as an ingredient; keys for every value; nine ready-made looks |
 | **Physics** | Break any solid into bricks, chunks or splinters that hold until something hits them; cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind; liquids of any thickness that pour, fill, splash in the wind, carry floating objects and weigh down cloth |
 | **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; nodes, with ready-made wood, marble, rust, brick, stone and leather; UV editor |
 | **Hair** | Up to 200,000 hairs per object, on all of it or on chosen faces; weight, clumps, curls, sway and wind, root and tip colors; brushes to comb, cut, lengthen and lift |
@@ -119,6 +124,9 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | `.png` image | ✓ | ✓ |
 | `.jpg` image | ✓ | |
 | `.wav` sound | ✓ | ✓ |
+| `.mp3`, `.flac`, `.m4a` sound | ✓ | |
+| `.mp4`, `.mov`, `.m4v` video | ✓ (H.264, H.265 and VP9, with sound) | `.mp4` (H.264, with sound) |
+| `.webm`, `.mkv` video | ✓ (VP9, H.264 and H.265; no Opus or Vorbis sound) | |
 | `.avi` video | ✓ (Motion JPEG) | ✓ |
 | `.gif` video | | ✓ |
 
@@ -138,7 +146,7 @@ All figures were measured on a 2020 mid-range PC: Intel Core i5-10400 (6 cores),
 
 | Open scene | Editing | Live render on |
 |---|---:|---:|
-| Sample scene, 46,000 triangles | 29 MB | 94 MB |
+| Sample scene, 46,000 triangles | 30 MB | 94 MB |
 | 100,000 triangles | 35 MB | 103 MB |
 | 1 million triangles | 80 MB | 206 MB |
 | 4 million triangles | 200 MB | 519 MB |
@@ -242,7 +250,13 @@ Version 0.2, in development. It already covers the whole path from an empty scen
 - [x] Window on Linux (early preview)
 - [ ] Linux tested on real desktops
 - [x] Video editing: clips, titles, fades and blending
-- [ ] Compositing with nodes
+- [x] Compositing with nodes, and keys in the video editor
+- [x] Compositing with keys, other images and separate objects
+- [x] Opening `.mp4` and `.mov` videos
+- [x] Exporting to `.mp4`
+- [x] Opening H.265 (HEVC) videos, including 10-bit and HDR
+- [x] Opening VP9 and 10-bit H.264 videos, and `.webm` and `.mkv` files
+- [ ] Opening AV1 and interlaced videos, and Opus sound
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
 

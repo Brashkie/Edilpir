@@ -125,6 +125,8 @@ const Frame = extern struct {
     grid: u32,
     /// En lugar de la imagen, escribe el índice de cada objeto más 1.
     ids: u32,
+    /// Si no es nulo, recibe `near / w` de cada píxel, sin las marcas.
+    far: ?[*]f32,
 };
 
 /// Cuántos trabajos tiene cada fase; el contorno se hace en dos.
@@ -1123,6 +1125,9 @@ fn drawTile(r: *Raster, index: usize) callconv(.c) void {
     };
     if (f.grid != 0 and f.ids == 0) drawGrid(&tile, &r.view);
     if (r.wires() != null) keepDepth(r, &tile);
+    if (f.far) |far| for (tile.depth[0..tile.h], tile.oy..) |*row, y| {
+        @memcpy(far[y * f.width + tile.ox ..][0..tile.w], row[0..tile.w]);
+    };
     const canvas: Canvas = .{
         .color = @ptrCast(&tile.color),
         .depth = @ptrCast(&tile.depth),

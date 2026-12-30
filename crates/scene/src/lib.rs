@@ -20,7 +20,7 @@ mod store;
 mod swarm;
 mod texture;
 
-pub use animation::{Curves, Ease, MAX_FRAME, Motion, Side, Timeline, Tints, Track};
+pub use animation::{Curves, Ease, MAX_FRAME, Motion, Moves, Side, Timeline, Tints, Track};
 pub use document::Document;
 pub use texture::{Texture, encode_png, stored_png};
 pub use format::{load, save};

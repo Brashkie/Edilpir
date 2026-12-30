@@ -238,7 +238,8 @@ pub const modes = [_]Command{
 pub const live: Command = .{ .name = "Render en vivo", .icon = .light, .order = .live, .keys = "V" };
 pub const denoise: Command = .{ .name = "Quitar ruido", .icon = .clean, .order = .denoise };
 pub const timeline: Command = .{ .name = "Animación", .icon = .film, .order = .timeline };
-pub const nodes: Command = .{ .name = "Nodos del material", .icon = .nodes, .order = .nodes, .keys = "N" };
+pub const nodes: Command = .{ .name = "Nodos del material", .icon = .nodes, .order = .nodes, .value = 0, .keys = "N" };
+const composing: Command = .{ .name = "Composición de la imagen", .icon = .nodes, .order = .nodes, .value = 1, .keys = "Mayús N" };
 pub const split: Command = .{ .name = "Cuatro vistas", .icon = .panes, .order = .split, .keys = "Q" };
 
 pub const sides = [_]Command{
@@ -254,6 +255,7 @@ const seeing = [_]Command{
     denoise,
     timeline,
     nodes,
+    composing,
     .{ .name = "Reproducir o parar", .icon = .play, .order = .play, .keys = "Espacio" },
     line,
     .{ .name = "Encuadrar", .icon = .frame, .order = .focus, .keys = "F" },
@@ -306,7 +308,7 @@ pub fn isOn(c: Command, g: *const Given) bool {
         .live => g.live,
         .denoise => g.denoise,
         .timeline => g.timeline,
-        .nodes => g.nodes,
+        .nodes => g.nodes == c.value + 1,
         .box => g.boxing,
         .flat => g.flat,
         .split => g.split,
@@ -513,7 +515,7 @@ export fn edilpir_menu_key(s: *Shell, code: u32) void {
         interface.up => s.step -= 1,
         interface.down => s.step += 1,
         interface.backspace => {
-            interface.edilpir_words_erase(&s.words);
+            interface.eraseWords(&s.words);
             s.chosen = 0;
         },
         else => {},

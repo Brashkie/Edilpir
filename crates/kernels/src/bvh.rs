@@ -22,7 +22,6 @@ unsafe extern "C" {
         pool: *mut Raw,
         out: *mut Tree,
     );
-    fn edilpir_bvh_boxes(boxes: *const [Point; 2], count: usize, pool: *mut Raw, out: *mut Tree);
     fn edilpir_bvh_free(tree: *mut Tree);
 }
 
@@ -48,12 +47,6 @@ impl Bvh {
         Bvh::make(|out| unsafe {
             edilpir_bvh_mesh(p, positions.len(), t, triangles.len(), pool.raw(), out);
         })
-    }
-
-    /// Las hojas son directamente los índices de `boxes`: esquina menor y mayor.
-    pub fn of_boxes(boxes: &[[Point; 2]], pool: &Pool) -> Bvh {
-        // SAFETY: longitud exacta.
-        Bvh::make(|out| unsafe { edilpir_bvh_boxes(boxes.as_ptr(), boxes.len(), pool.raw(), out) })
     }
 
     pub fn nodes(&self) -> *const Node {

@@ -88,22 +88,13 @@ pub const Finish = struct {
 
     /// Lo mismo sobre una imagen que ya está hecha. La luz se deduce de cada color.
     pub fn retouch(pool: *tasks.Pool, lens: Lens, width: usize, height: usize, image: [*]u32) void {
-        var table: [256]f32 = undefined;
-        for (&table, 0..) |*light, code| {
-            var low: f32 = 0;
-            var high: f32 = whitest;
-            for (0..24) |_| {
-                const middle = (low + high) / 2;
-                if (Grade.shown(all4(middle))[0] * 255 < @as(f32, @floatFromInt(code))) low = middle else high = middle;
-            }
-            light.* = high;
-        }
+        const table = guess();
         var f: Finish = .{};
         defer f.free();
         f.apply(pool, lens, 1, width, height, .{ .codes = .{ .image = image, .table = &table } }, image);
     }
 
-    fn apply(f: *Finish, pool: *tasks.Pool, wanted: Lens, exposure: f32, width: usize, height: usize, source: Source, out: [*]u32) void {
+    pub fn apply(f: *Finish, pool: *tasks.Pool, wanted: Lens, exposure: f32, width: usize, height: usize, source: Source, out: [*]u32) void {
         const lens = wanted.clean();
         var all: [levels]Level = @splat(.{});
         var count: usize = 0;
@@ -151,17 +142,35 @@ pub const Finish = struct {
     }
 };
 
+/// La luz que se vería como cada valor.
+pub fn guess() [256]f32 {
+    var table: [256]f32 = undefined;
+    for (&table, 0..) |*light, code| {
+        var low: f32 = 0;
+        var high: f32 = whitest;
+        for (0..24) |_| {
+            const middle = (low + high) / 2;
+            if (Grade.shown(all4(middle))[0] * 255 < @as(f32, @floatFromInt(code))) low = middle else high = middle;
+        }
+        light.* = high;
+    }
+    return table;
+}
+
 /// La luz con la que `shown` llega al blanco.
 const whitest = 12.1;
 
 /// De dónde sale la luz de cada píxel.
-const Source = union(enum) {
+pub const Source = union(enum) {
     light: [*]const Dot,
+    /// Todos los rojos seguidos, después los verdes y los azules.
+    planes: struct { at: [*]const f32, count: usize },
     codes: struct { image: [*]const u32, table: *const [256]f32 },
 
-    inline fn at(s: Source, i: usize) F {
+    pub inline fn at(s: Source, i: usize) F {
         switch (s) {
             .light => |light| return light[i],
+            .planes => |p| return .{ p.at[i], p.at[p.count + i], p.at[p.count * 2 + i], 0 },
             .codes => |c| {
                 const p = c.image[i];
                 return .{ c.table[p >> 16 & 255], c.table[p >> 8 & 255], c.table[p & 255], 0 };

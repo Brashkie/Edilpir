@@ -1,5 +1,6 @@
 //! Entrada al render del núcleo (`native/render.zig`).
 
+use crate::shader::Node;
 use crate::tasks::{Pool, Raw};
 use crate::{Instance, Pixel};
 use std::ptr::NonNull;
@@ -133,13 +134,68 @@ struct Shown {
     pixels: *mut Pixel,
 }
 
+/// Coincide con `View` de `native/render.zig`.
+#[repr(C)]
+struct View {
+    nodes: *const Node,
+    count: usize,
+    z: *const f32,
+    near: f32,
+    tan_half_fov: f32,
+    frame: u32,
+    guests: *const RawGuest,
+    guest_count: usize,
+}
+
+/// Coincide con `Guest` de `native/compose.zig`.
+#[repr(C)]
+struct RawGuest {
+    op: u32,
+    mode: u32,
+    which: u32,
+    width: u32,
+    height: u32,
+    pixels: *const u32,
+}
+
+/// Una imagen que usan los nodos de la composición, además de la escena: algo del montaje, o la
+/// silueta de un objeto.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guest {
+    /// Para quién es: lo que da `compose::wants`.
+    pub of: (u32, u32, u32),
+    /// Puede medir otra cosa que la escena.
+    size: (u32, u32),
+    /// `0xAARRGGBB`, con el color sin oscurecer.
+    pixels: Vec<u32>,
+}
+
+impl Guest {
+    pub fn new(of: (u32, u32, u32), (width, height): (usize, usize), pixels: Vec<u32>) -> Guest {
+        assert!(pixels.len() == width * height && pixels.len() < 1 << 30);
+        Guest { of, size: (width as u32, height as u32), pixels }
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    /// Vale mientras se preste la lista.
+    fn raw(list: &[Guest]) -> Vec<RawGuest> {
+        let one = |g: &Guest| RawGuest { op: g.of.0, mode: g.of.1, which: g.of.2, width: g.size.0, height: g.size.1, pixels: g.pixels.as_ptr() };
+        list.iter().map(one).collect()
+    }
+}
+
 unsafe extern "C" {
     fn edilpir_render_open(pool: *mut Raw, table: *const Table) -> *mut Shown;
     fn edilpir_render_close(render: *mut Shown);
     fn edilpir_render_scene(
         render: *mut Shown, instances: *mut Instance, shapes: *const Shape, count: usize, world: *const World,
     );
-    fn edilpir_finish_view(pool: *mut Raw, lens: *const Lens, width: usize, height: usize, image: *mut u32);
+    fn edilpir_render_compose(render: *mut Shown, nodes: *const Node, count: usize, frame: u32, guests: *const RawGuest, guest_count: usize);
+    fn edilpir_render_watch(render: *mut Shown, list: *const Outline, count: usize, marks: *const u64, objects: usize);
+    fn edilpir_finish_view(pool: *mut Raw, lens: *const Lens, view: *const View, width: usize, height: usize, image: *mut u32);
     fn edilpir_render_finish(render: *mut Shown, lens: *const Lens);
     fn edilpir_render_view(render: *mut Shown, camera: *const Camera, width: u32, height: u32);
     fn edilpir_render_advance(render: *mut Shown, budget: u64) -> bool;
@@ -147,11 +203,57 @@ unsafe extern "C" {
     fn edilpir_render_enlarge(small: *const u32, out: *mut u32, width: usize, height: usize);
 }
 
-/// Pone el acabado, sin el desenfoque, a una imagen que ya está hecha.
-pub fn finish_view(pool: &Pool, lens: &Lens, width: usize, height: usize, image: &mut [u32]) {
+/// La silueta de un objeto, que se mide al trazar: así sigue el desenfoque y lo que se ve a
+/// través de un cristal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(C)]
+pub struct Outline {
+    /// 1 si se quiere entera, aunque algo la tape.
+    pub mode: u32,
+    /// Lo que eligen los nodos, desde 1.
+    pub which: u32,
+}
+
+/// Las que se pueden medir a la vez.
+pub const MOST_OUTLINES: usize = 64;
+
+/// Los nodos de la composición, el fotograma, para lo que cambia en cada uno, y las imágenes que
+/// usan. La que falte se ve negra.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Steps<'a> {
+    pub nodes: &'a [Node],
+    pub frame: u32,
+    pub guests: &'a [Guest],
+}
+
+/// Lo lejos que está cada punto de una imagen.
+#[derive(Clone, Copy, Debug)]
+pub struct Depth<'a> {
+    /// `near / z`, o 0 donde no hay nada.
+    pub z: &'a [f32],
+    pub near: f32,
+    pub tan_half_fov: f32,
+}
+
+/// Hace la composición y pone el acabado, sin el desenfoque, a una imagen que ya está hecha.
+pub fn finish_view(
+    pool: &Pool, lens: &Lens, steps: Steps, depth: Option<Depth>, (width, height): (usize, usize), image: &mut [u32],
+) {
     assert_eq!(image.len(), width * height);
-    // SAFETY: la imagen mide lo que se dice.
-    unsafe { edilpir_finish_view(pool.raw(), lens, width, height, image.as_mut_ptr()) };
+    assert!(depth.is_none_or(|d| d.z.len() == image.len()));
+    let guests = Guest::raw(steps.guests);
+    let view = View {
+        guests: guests.as_ptr(),
+        guest_count: guests.len(),
+        nodes: steps.nodes.as_ptr(),
+        count: steps.nodes.len(),
+        z: depth.map_or(std::ptr::null(), |d| d.z.as_ptr()),
+        near: depth.map_or(1.0, |d| d.near),
+        tan_half_fov: depth.map_or(1.0, |d| d.tan_half_fov),
+        frame: steps.frame,
+    };
+    // SAFETY: la imagen, las distancias y las demás imágenes miden lo que se dice.
+    unsafe { edilpir_finish_view(pool.raw(), lens, &view, width, height, image.as_mut_ptr()) };
 }
 
 pub struct Render {
@@ -203,6 +305,21 @@ impl Render {
     pub fn set_finish(&mut self, lens: &Lens) {
         // SAFETY: solo copia los valores.
         unsafe { edilpir_render_finish(self.raw.as_ptr(), lens) };
+    }
+
+    /// Cambia la composición sin descartar lo acumulado.
+    pub fn set_steps(&mut self, steps: Steps) {
+        let guests = Guest::raw(steps.guests);
+        // SAFETY: el núcleo los comprueba y los copia, y las imágenes miden lo que dicen.
+        unsafe { edilpir_render_compose(self.raw.as_ptr(), steps.nodes.as_ptr(), steps.nodes.len(), steps.frame, guests.as_ptr(), guests.len()) };
+    }
+
+    /// Qué siluetas hay que medir, y de cuáles es cada objeto: un bit por cada una. Si no son
+    /// las de antes, descarta lo acumulado. Con otra escena hay que volver a decirlo.
+    pub fn watch(&mut self, list: &[Outline], marks: &[u64]) {
+        assert!(list.len() <= MOST_OUTLINES && (list.is_empty() || marks.len() == self.instances.len()));
+        // SAFETY: medidas comprobadas; el núcleo las copia.
+        unsafe { edilpir_render_watch(self.raw.as_ptr(), list.as_ptr(), list.len(), marks.as_ptr(), marks.len()) };
     }
 
     /// Cambia la vista y descarta lo acumulado.

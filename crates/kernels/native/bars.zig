@@ -175,7 +175,8 @@ pub const Given = extern struct {
     live: bool,
     denoise: bool,
     timeline: bool,
-    nodes: bool,
+    /// Qué nodos se ven, desde 1, o 0.
+    nodes: u8,
     /// El próximo arrastre será un recuadro.
     boxing: bool,
     /// Sin perspectiva.

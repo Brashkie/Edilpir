@@ -665,7 +665,7 @@ fn control(editor: &mut Editor, size: (u32, u32), name: &str, nth: usize, by: (i
     true
 }
 
-/// Material de un objeto al azar: añade nodos, los conecta como caiga y los cambia.
+/// Material de un objeto al azar, o la composición: añade nodos, los conecta como caiga y los cambia.
 fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     let count = editor.document.scene.objects.len() as u32;
     if count == 0 {
@@ -678,6 +678,10 @@ fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     if edilpir_ui::spot("Quitar todos los nodos", 0).is_none() {
         control(editor, size, "Nodos del material", 0, (0, 0));
     }
+    if r.next(2) == 0 {
+        return composition(editor, r, size);
+    }
+    control(editor, size, "Del material", 0, (0, 0));
     const NAMES: [&str; 18] = [
         "Dibujo", "Color", "Colocar", "Ruido", "Celdas", "Ondas", "Cuadros", "Ladrillos", "Degradado", "Mezclar",
         "Cuenta", "Bordes", "Madera", "Mármol", "Óxido", "Piedra", "Quitar nodo", "Quitar todos los nodos",
@@ -690,6 +694,30 @@ fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
         let input = ["Lugar", "Valor", "Uno", "Otro", "Escala", "Color", "Relieve", "Vidrio", "Metal"][r.next(9) as usize];
         let spots = [format!("Sale {kind}"), format!("Entra {input}")].map(|name| edilpir_ui::spot(&name, r.next(3) as usize));
         if let [Some(a), Some(b)] = spots {
+            control(editor, size, &format!("Sale {kind}"), 0, (b.x - a.x, b.y - a.y));
+        }
+    }
+    used
+}
+
+/// La composición al azar, como `materials`.
+fn composition(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    control(editor, size, "Composición", 0, (0, 0));
+    const NAMES: [&str; 37] = [
+        "Montaje", "Un objeto", "Máscara", "Clave del nodo", "Clave anterior", "Clave siguiente", "Elegir...", "Usar el elegido", "Escena", "Distancia", "Color", "Forma", "Tono", "Luces", "Degradado", "Mezclar", "Cuenta", "Buscar", "Planos", "Grano",
+        "Desenfocar", "Resplandor", "Contornos", "Mosaico", "Lente", "Mover", "Cine", "Sueño", "Niebla", "Cómic", "Noche",
+        "Antigua", "Estrellas", "Píxeles", "Maqueta", "Quitar nodo", "Quitar todos los nodos",
+    ];
+    const ENTRIES: [&str; 7] = ["Imagen", "Uno", "Otro", "Cuánto", "Valor", "Primero", "Color"];
+    let mut used = false;
+    for _ in 0..2 + r.next(10) {
+        if r.next(6) == 0 {
+            editor.document.set_frame(r.next(40) as f32);
+        }
+        used |= control(editor, size, NAMES[r.next(37) as usize], r.next(3) as usize / 2, (0, 0));
+        let kind = ["Forma", "Distancia", "Tono", "Contornos", "Desenfocar", "Mezclar"][r.next(6) as usize];
+        let spots = [format!("Sale {kind}"), format!("Entra {}", ENTRIES[r.next(7) as usize])];
+        if let [Some(a), Some(b)] = spots.map(|name| edilpir_ui::spot(&name, r.next(3) as usize)) {
             control(editor, size, &format!("Sale {kind}"), 0, (b.x - a.x, b.y - a.y));
         }
     }
@@ -752,7 +780,7 @@ fn breaking(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     // Alta, para que se vea la página entera.
     let size = (size.0.max(700), 2200);
     editor.document.select(Some(editor.document.scene.objects[r.next(count) as usize].id));
-    control(editor, size, "Material", 0, (0, 0));
+    control(editor, size, "Del material", 0, (0, 0));
     for name in ["Clave del material", "Emisión", "Metal", "Quitar todas"] {
         if r.next(3) > 0 {
             control(editor, size, name, 0, (r.next(100) as i32, 0));
@@ -782,7 +810,11 @@ fn montage(scene: &mut Scene, png: &[u8]) {
     (picture.size, picture.at, picture.key) = (0.4, [0.3, 0.7], 0.2);
     let mut card = Piece::card([0.2, 0.1, 0.4], 0, 20);
     (card.rise, card.fall, card.blend) = (0.2, 0.3, 1);
-    for piece in [picture, Piece::title("Edilpir ñ", 5, 30), card] {
+    let mut title = Piece::title("Edilpir ñ", 5, 30);
+    title.keys.set(5, [0.0, 0.2, 0.5, 0.1, 0.0, 1.0, 1.0, 1.0]);
+    title.keys.set(25, [1.0, 0.8, 0.5, 0.3, 0.0, 1.0, 0.5, 0.0]);
+    title.keys.set_slope(5, 1, Side::Out, Some(0.1));
+    for piece in [picture, title, card] {
         scene.add_clip(piece).expect("montaje");
     }
 }
@@ -990,6 +1022,19 @@ fn damaged_files(limit: Duration, seed: u64) {
     assert!(ring.paint_weights(&[touch]));
     scene.timeline.camera.set(5, [0.0, 1.0, 0.0, 4.0, 0.5, 0.3]);
     scene.timeline.camera.set_slope(5, 3, Side::Out, Some(0.7));
+    let step = |op, links| Node { op, mode: 0, links, values: [0.5; 12], at: [0.0; 2] };
+    let alone = [u32::MAX; 6];
+    let two = |a, b| [a, b, u32::MAX, u32::MAX, u32::MAX, u32::MAX];
+    // Imagen, distancia, desenfoque según la distancia y resultado.
+    // Y algo del montaje, un objeto y una máscara, con claves en el desenfoque.
+    let steps = [
+        step(1, alone), step(2, alone), step(13, two(0, 1)), step(19, alone), step(20, alone), step(21, two(4, u32::MAX)),
+        step(8, two(2, 3)), step(0, two(6, u32::MAX)),
+    ];
+    let mut moves = scene.timeline.moves().clone();
+    moves[2].set(0, [0.5; 12]);
+    moves[2].set(9, [0.8; 12]);
+    scene.timeline.compose(&steps, moves).expect("composición");
     scene.pose(0.0);
     let cloth = &mut scene.objects.last_mut().expect("toro");
     let cloth = Shared::make_mut(cloth);

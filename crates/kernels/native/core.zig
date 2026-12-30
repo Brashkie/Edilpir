@@ -4,6 +4,7 @@
 const std = @import("std");
 const m = @import("math.zig");
 const shader = @import("shader.zig");
+const compose = @import("compose.zig");
 
 /// Solo actúa en las compilaciones de prueba: dice qué ha pasado y para.
 pub const panic = std.debug.simple_panic;
@@ -15,6 +16,7 @@ comptime {
     @export(&m.nearestTurn, .{ .name = "edilpir_nearest_turn" });
     @export(&shader.attach, .{ .name = "edilpir_shader_attach" });
     @export(&shader.check, .{ .name = "edilpir_shader_check" });
+    @export(&compose.check, .{ .name = "edilpir_compose_check" });
     @export(&shader.average, .{ .name = "edilpir_shader_average" });
     _ = @import("graph.zig");
     _ = @import("geometry.zig");

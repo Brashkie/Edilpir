@@ -153,6 +153,7 @@ struct Frame {
     cull: u32,
     grid: u32,
     ids: u32,
+    far: *mut f32,
 }
 
 #[derive(Default)]
@@ -232,7 +233,8 @@ impl Raster {
     /// Dibuja en `pixels`, que tiene `width * height`. `seen` recibe qué marcas se
     /// ven. `run(n, tarea)` debe ejecutar la tarea una vez con cada número menor
     /// que `n`, en cualquier hilo, y volver al terminar. `done` se llama tras cada
-    /// fase. Devuelve cuántos triángulos se han dibujado.
+    /// fase. `far`, si está, recibe lo cerca que está cada píxel: `near / z`, o 0 si no hay
+    /// nada. Devuelve cuántos triángulos se han dibujado.
     ///
     /// # Safety
     ///
@@ -247,12 +249,14 @@ impl Raster {
         seen: &mut [bool],
         wires: Option<&Wires>,
         pixels: &mut [u32],
+        far: Option<&mut [f32]>,
         threads: usize,
         run: impl Fn(usize, &(dyn Fn(usize) + Sync)),
         mut done: impl FnMut(Phase),
     ) -> usize {
         assert_eq!(pixels.len(), view.width as usize * view.height as usize);
         assert_eq!(seen.len(), marks.len());
+        assert!(far.as_ref().is_none_or(|far| far.len() == pixels.len()));
         assert!(view.width.max(view.height) <= 16384 && !pixels.is_empty());
         let wires = wires.map(Wires::raw);
         let frame = Frame {
@@ -276,6 +280,7 @@ impl Raster {
             cull: view.cull as u32,
             grid: view.grid as u32,
             ids: view.ids as u32,
+            far: far.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
         };
         let mut plan = Plan::default();
         // SAFETY: todo lo que indica `frame` vive hasta el final de esta función.

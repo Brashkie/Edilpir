@@ -1,7 +1,7 @@
 //! Editor: `edilpir [proyecto.edil | modelo.glb | modelo.gltf | modelo.obj]`
 #![windows_subsystem = "windows"]
 
-use edilpir::{Editor, Request, demo_scene, is_film, is_project, is_sound, load_scene, new_scene, save_png};
+use edilpir::{SOUNDS, Editor, Request, demo_scene, is_film, is_project, is_sound, load_scene, new_scene, save_png};
 use edilpir_platform::{Answer, Event, FileKind, Window, run};
 #[cfg(not(windows))]
 use edilpir::dialogs::{Chooser, Dialog, Host, Question};
@@ -10,15 +10,16 @@ use std::sync::Arc;
 
 const PROJECT: FileKind = FileKind { name: "Proyecto de Edilpir", extensions: &["edil"] };
 const OPENABLE: FileKind =
-    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj", "wav", "avi"] };
-const SOUND: FileKind = FileKind { name: "Sonido WAV", extensions: &["wav"] };
-const CLIP: FileKind = FileKind { name: "Imagen o vídeo AVI", extensions: &["png", "jpg", "jpeg", "avi"] };
+    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj", "wav", "mp3", "flac", "m4a", "mp4", "mov", "m4v", "webm", "mkv", "avi"] };
+const SOUND: FileKind = FileKind { name: "Sonido WAV, MP3, FLAC o M4A", extensions: SOUNDS };
+const CLIP: FileKind = FileKind { name: "Imagen o vídeo", extensions: &["png", "jpg", "jpeg", "mp4", "mov", "m4v", "webm", "mkv", "avi"] };
 const MODEL: FileKind = FileKind { name: "Modelo glTF (.glb) u OBJ", extensions: &["glb", "obj"] };
 const PNG: FileKind = FileKind { name: "Imagen PNG", extensions: &["png"] };
-const FILMS: [FileKind; 3] = [
-    FileKind { name: "Secuencia de imágenes PNG", extensions: &["png"] },
+const FILMS: [FileKind; 4] = [
+    FileKind { name: "Vídeo MP4", extensions: &["mp4"] },
     FileKind { name: "Vídeo AVI", extensions: &["avi"] },
     FileKind { name: "Animación GIF", extensions: &["gif"] },
+    FileKind { name: "Secuencia de imágenes PNG", extensions: &["png"] },
 ];
 const IMAGE: FileKind =
     FileKind { name: "Imagen PNG o JPEG", extensions: &["png", "jpg", "jpeg"] };

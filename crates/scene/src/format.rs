@@ -227,12 +227,15 @@ fn encode(scene: &Scene) -> Vec<u8> {
             cut: [s.skip, s.keep, s.rise, s.fall],
         })
         .collect();
+    let moves: Vec<Keys> = scene.timeline.clips.iter().filter(|c| !c.is_empty()).map(|c| Keys::new(&c.keys)).collect();
     let clips: Vec<files::Clip> = scene
         .timeline
         .clips
         .iter()
         .filter(|c| !c.is_empty())
-        .map(|c| files::Clip {
+        .zip(&moves)
+        .map(|(c, keys)| files::Clip {
+            keys: keys.view(),
             name: c.name.as_bytes().into(),
             data: c.data[..].into(),
             kind: c.kind as u32,
@@ -245,6 +248,9 @@ fn encode(scene: &Scene) -> Vec<u8> {
             ],
         })
         .collect();
+    let steps = scene.timeline.steps();
+    let kept: Vec<Keys> = scene.timeline.moves[..steps.len()].iter().map(Keys::new).collect();
+    let kept: Vec<files::Track> = kept.iter().map(Keys::view).collect();
     files::write_project(&Project {
         meshes: meshes[..].into(),
         images: images[..].into(),
@@ -261,6 +267,8 @@ fn encode(scene: &Scene) -> Vec<u8> {
         lens: w.lens.to_array(),
         sounds: sounds[..].into(),
         clips: clips[..].into(),
+        steps: steps.into(),
+        moves: kept[..].into(),
     })
 }
 
@@ -401,7 +409,10 @@ fn build(p: &Project) -> Result<Scene, String> {
         scene.objects.push(object);
     }
     scene.timeline =
-        Timeline { end: p.end, fps: p.fps, camera: track(&p.camera), weather: track(&p.weather), ..Timeline::default() };
+        Timeline { end: p.end, fps: p.fps, camera: track(&p.camera), weather: track(&p.weather), steps: p.steps[..].into(), ..Timeline::default() };
+    for (to, t) in scene.timeline.moves.iter_mut().zip(p.moves.iter()) {
+        *to = track(t);
+    }
     for (to, s) in scene.timeline.sounds.iter_mut().zip(p.sounds.iter()) {
         let samples = Samples::from(&s.samples[..]);
         let [skip, keep, rise, fall] = s.cut;
@@ -413,6 +424,7 @@ fn build(p: &Project) -> Result<Scene, String> {
         *to = Clip {
             name: text(&c.name)[..].into(),
             data: c.data[..].into(),
+            keys: track(&c.keys),
             kind: [ClipKind::Picture, ClipKind::Film, ClipKind::Title, ClipKind::Card][(c.kind as usize).clamp(1, 4) - 1],
             start: c.start,
             length: c.length,
@@ -509,6 +521,10 @@ mod tests {
         Shared::make_mut(&mut scene.objects[1]).set_nodes(&nodes).unwrap();
         // Hacia delante o sin resultado no se pueden calcular.
         assert!(Shared::make_mut(&mut scene.objects[1]).set_nodes(&nodes[..1]).is_err());
+        let blur = crate::Node { op: 13, mode: 2, ..nodes[0] };
+        let last = crate::Node { op: 0, links: [0, NONE, NONE, NONE, NONE, NONE], ..nodes[1] };
+        scene.timeline.set_steps(&[blur, last]).unwrap();
+        assert!(scene.timeline.set_steps(&[blur]).is_err() && scene.timeline.steps().len() == 2);
         assert!(Shared::make_mut(&mut scene.objects[1]).set_nodes(&[nodes[1], nodes[0]]).is_err());
         scene.pose(0.0);
         scene

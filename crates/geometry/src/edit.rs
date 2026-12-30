@@ -72,13 +72,6 @@ impl EditMesh {
         self.ask(self.input(Op::Edges)).picked().as_chunks().0.to_vec()
     }
 
-    /// Aristas de algunas caras, únicas y ordenadas.
-    pub fn edges_of(&self, faces: &[usize]) -> Vec<Edge> {
-        let list = indices(faces);
-        let input = Input { list: &list, counts: [1, 0, 0, 0, 0], ..self.input(Op::Edges) };
-        self.ask(input).picked().as_chunks().0.to_vec()
-    }
-
     /// Normal de una cara; su longitud es el doble del área.
     pub fn normal(&self, face: usize) -> Vec3 {
         Vec3::from_array(native::polygon_normal(Vec3::arrays(&self.positions), &self.faces[face]))

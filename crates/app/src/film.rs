@@ -1,10 +1,11 @@
-//! Dónde acaba una animación: una carpeta de imágenes, un GIF o un vídeo AVI.
+//! Dónde acaba una animación: un vídeo MP4 o AVI, un GIF o una carpeta de imágenes.
 //!
-//! El GIF y el vídeo se escriben sobre la marcha en un archivo aparte, que toma su nombre al
+//! El GIF y los vídeos se escriben sobre la marcha en un archivo aparte, que toma su nombre al
 //! terminar: si se cancela, no queda nada a medias ni se pierde el que hubiera.
 
 use crate::{file_name, save_png};
 use edilpir_kernels::files::{gif_frame, write_jpeg};
+use edilpir_kernels::pack::Pack;
 use edilpir_kernels::sound::RATE;
 use edilpir_raster::Image;
 use std::ffi::OsString;
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 /// Más deprisa, muchos programas enseñan un GIF a cámara lenta.
 const GIF_FPS: u32 = 50;
 const QUALITY: u32 = 92;
+/// Con esto no se distingue del original a simple vista.
+const MP4_LEVEL: u32 = 18;
 /// Los números de un AVI son de 32 bits.
 const LARGEST: u64 = 0xF000_0000;
 
@@ -26,6 +29,7 @@ const SOUND_HEAD: usize = 100;
 enum Kind {
     Pictures { folder: PathBuf, name: String },
     Gif { file: Draft, last: Vec<u32> },
+    Mp4 { file: Draft, pack: Pack },
     Avi { file: Draft, sizes: Vec<u32>, total: u64, sound: Vec<[i16; 2]> },
 }
 
@@ -85,11 +89,15 @@ impl Drop for Draft {
 }
 
 impl Film {
-    /// Según cómo acabe `path`: `.gif`, `.avi` o, si no, una carpeta nueva con ese nombre.
+    /// Según cómo acabe `path`: `.mp4`, `.avi`, `.gif` o, si no, una carpeta nueva con ese nombre.
     /// `sound` es la mezcla entera, a `RATE`, o nada.
     pub fn new(path: &Path, size: (usize, usize), fps: u32, sound: Vec<[i16; 2]>) -> Result<Film, String> {
         let ends = |kind: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind));
-        let kind = if ends("gif") {
+        let fps = fps.max(1);
+        let kind = if ends("mp4") || ends("m4v") || ends("mov") {
+            let pack = Pack::new(size, fps, MP4_LEVEL, sound)?;
+            Kind::Mp4 { file: Draft::new(path)?, pack }
+        } else if ends("gif") {
             Kind::Gif { file: Draft::new(path)?, last: vec![0; size.0 * size.1] }
         } else if ends("avi") {
             let mut file = Draft::new(path)?;
@@ -104,13 +112,13 @@ impl Film {
             }
             Kind::Pictures { folder, name }
         };
-        Ok(Film { kind, size, fps: fps.max(1), count: 0 })
+        Ok(Film { kind, size, fps, count: 0 })
     }
 
     pub fn place(&self) -> &Path {
         match &self.kind {
             Kind::Pictures { folder, .. } => folder,
-            Kind::Gif { file, .. } | Kind::Avi { file, .. } => &file.path,
+            Kind::Gif { file, .. } | Kind::Mp4 { file, .. } | Kind::Avi { file, .. } => &file.path,
         }
     }
 
@@ -136,6 +144,7 @@ impl Film {
                 let delay = (at(i + 1) - at(i)).min(u16::MAX.into()) as u16;
                 file.write(&gif_frame(image.pixels(), last, self.size, i == 0, delay))
             }
+            Kind::Mp4 { file, pack } => file.write(pack.add(image.pixels())?),
             Kind::Avi { file, sizes, total, sound } => {
                 let mut data = write_jpeg(image.pixels(), self.size, QUALITY);
                 let part = share(sound, self.fps, i);
@@ -165,6 +174,11 @@ impl Film {
             Kind::Gif { file, .. } => {
                 file.write(b";")?;
                 file.finish(&[])
+            }
+            Kind::Mp4 { file, pack } => {
+                let (last, first) = pack.finish();
+                file.write(last)?;
+                file.finish(first)
             }
             Kind::Avi { file, sizes, sound, .. } => {
                 let mut index = Vec::from(*b"idx1");
@@ -319,8 +333,21 @@ mod tests {
             }
         }
         assert!(heard == bytes(&sound));
-        let clip = edilpir_kernels::sound::read_wav(&wav(&sound)).unwrap();
+        let clip = edilpir_kernels::sound::read(&wav(&sound)).unwrap();
         assert_eq!((clip.channels, clip.rate, &clip.samples[..]), (2, RATE, sound.as_flattened()));
+
+        // El MP4 se abre como cualquier otro, con su sonido.
+        let path = folder.join("a.mp4");
+        let mut film = Film::new(&path, (33, 20), 24, sound).unwrap();
+        (0..3).for_each(|i| film.add(&image(i)).unwrap());
+        assert!(!path.exists());
+        film.finish().unwrap();
+        let mp4 = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let clip = edilpir_kernels::sound::read(&mp4).unwrap();
+        assert_eq!((clip.channels, clip.rate), (2, RATE));
+        assert!((RATE as usize / 8..RATE as usize / 8 + 2).contains(&(clip.samples.len() / 2)));
+        assert!(Film::new(&path, (5000, 20), 24, Vec::new()).is_err() && files() == 1);
 
         let path = folder.join("b.gif");
         fs::write(&path, "lo de antes").unwrap();

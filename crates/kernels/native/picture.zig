@@ -498,7 +498,24 @@ pub fn half(a: Allocator, image: Image) Allocator.Error!Image {
     for (0..h) |y| {
         const upper = image.pixels[@min(y * 2, image.height - 1) * image.width ..][0..image.width];
         const lower = image.pixels[@min(y * 2 + 1, image.height - 1) * image.width ..][0..image.width];
-        for (out[y * w ..][0..w], 0..) |*o, x| {
+        // De ocho en ocho lo que se pueda.
+        const V = @Vector(8, u32);
+        const fast = if (image.width >= 2) w / 8 * 8 else 0;
+        var from: usize = 0;
+        while (from < fast) : (from += 8) {
+            var low: V = @splat(0x0002_0002);
+            var high: V = @splat(0x0002_0002);
+            inline for (.{ upper, lower }) |line| {
+                const all: @Vector(16, u32) = line[from * 2 ..][0..16].*;
+                inline for (0..2) |side| {
+                    const p = @shuffle(u32, all, undefined, std.simd.iota(i32, 8) * @as(@Vector(8, i32), @splat(2)) + @as(@Vector(8, i32), @splat(side)));
+                    low += p & @as(V, @splat(0x00FF_00FF));
+                    high += p >> @splat(8) & @as(V, @splat(0x00FF_00FF));
+                }
+            }
+            out[y * w + from ..][0..8].* = (low >> @splat(2) & @as(V, @splat(0x00FF_00FF))) | (high >> @splat(2) & @as(V, @splat(0x00FF_00FF))) << @splat(8);
+        }
+        for (out[y * w ..][fast..w], fast..) |*o, x| {
             const x0 = @min(x * 2, image.width - 1);
             const x1 = @min(x * 2 + 1, image.width - 1);
             // Dos canales por suma, con hueco para que no se mezclen.

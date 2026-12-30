@@ -455,6 +455,10 @@ pub struct Project<'a> {
     pub lens: [f32; 8],
     pub sounds: List<'a, Sound<'a>>,
     pub clips: List<'a, Clip<'a>>,
+    /// La composición.
+    pub steps: List<'a, crate::shader::Node>,
+    /// Las claves de los valores de cada nodo, o ninguna.
+    pub moves: List<'a, Track<'a>>,
 }
 
 /// Algo del montaje.
@@ -472,6 +476,8 @@ pub struct Clip<'a> {
     /// Lo que se salta, lo que tarda en aparecer y en irse, lo que dura entero, opacidad,
     /// centro, tamaño, lo que crece, lo que se quita del fondo y color.
     pub values: [f32; 13],
+    /// Opacidad, centro, tamaño, fondo que se quita y color.
+    pub keys: Track<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -516,6 +522,8 @@ pub fn read_project<R>(data: &[u8], use_it: impl FnOnce(&Project) -> R) -> Resul
         lens: [0.0; 8],
         sounds: List::default(),
         clips: List::default(),
+        steps: List::default(),
+        moves: List::default(),
     };
     let (mut message, mut size) = (std::ptr::null(), 0);
     // SAFETY: lo leído dura lo que la respuesta y `data`, y `use_it` no puede

@@ -5,6 +5,9 @@ use edilpir_kernels::tasks::Pool;
 use edilpir_raster::Image;
 use edilpir_scene::{Clip, ClipKind, Timeline};
 
+/// Forma de mezclarse de lo que solo se ve en los nodos de la composición.
+const ONLY_NODES: u32 = 4;
+
 /// Lo que ya está abierto. Abrir una imagen o un fotograma cuesta mucho más que ponerlo.
 #[derive(Default)]
 pub struct Montage {
@@ -68,14 +71,49 @@ impl Montage {
     /// Pone sobre `image` lo que se ve en un fotograma.
     pub fn draw(&mut self, timeline: &Timeline, frame: u32, stage: Stage, pool: &Pool, image: &mut Image) {
         self.problem = None;
-        self.layers.iter_mut().for_each(|k| k.used = false);
+        self.start();
         for clip in seen(timeline, frame) {
-            if let Err(error) = self.lay(clip, timeline.fps, frame, stage, pool, image) {
+            if let Err(error) = self.lay(&clip, timeline.fps, frame, stage, pool, image) {
                 self.problem = Some(format!("«{}»: {error}", clip.name()));
             }
         }
+        self.finish(timeline);
+    }
+
+    pub(crate) fn start(&mut self) {
+        self.layers.iter_mut().for_each(|k| k.used = false);
+    }
+
+    /// Suelta lo que no se ha usado desde `start`.
+    pub(crate) fn finish(&mut self, timeline: &Timeline) {
         self.layers.retain(|k| k.used);
         self.reels.retain(|(of, _)| timeline.clips.iter().any(|c| of.is(c)));
+    }
+
+    /// Solo lo que hay en un sitio del montaje, en `0xAARRGGBB`. `None` si entonces no se ve.
+    pub(crate) fn alone(&mut self, timeline: &Timeline, which: usize, frame: u32, stage: Stage, size: (usize, usize), pool: &Pool) -> Result<Option<Vec<u32>>, String> {
+        let Some(clip) = timeline.clips.get(which).filter(|c| c.strength(frame, timeline.fps) > 0.0) else { return Ok(None) };
+        let mut clip = clip.posed(frame);
+        clip.blend = 0;
+        if clip.strength(frame, timeline.fps) <= 0.0 {
+            return Ok(None);
+        }
+        // Lo que cambia de un fondo negro a uno blanco es lo que deja ver.
+        let mut both = [0, 0xFF_FFFF].map(|back| {
+            let mut image = Image::new(size.0, size.1);
+            image.pixels_mut().fill(back);
+            image
+        });
+        for image in &mut both {
+            self.lay(&clip, timeline.fps, frame, stage, pool, image).map_err(|e| format!("«{}»: {e}", clip.name()))?;
+        }
+        let [dark, light] = &both;
+        let lift = |(d, l): (&u32, &u32)| {
+            let cover = 255 - (l >> 8 & 255).saturating_sub(d >> 8 & 255);
+            let part = |shift: u32| ((d >> shift & 255) * 255 + cover / 2).checked_div(cover).unwrap_or(0).min(255) << shift;
+            cover << 24 | part(16) | part(8) | part(0)
+        };
+        Ok(Some(dark.pixels().iter().zip(light.pixels()).map(lift).collect()))
     }
 
     /// Si en un fotograma algo tapa la escena entera: entonces no hace falta calcularla.
@@ -85,13 +123,13 @@ impl Montage {
             if clip.kind() == ClipKind::Title || clip.blend != 0 || clip.strength(frame, timeline.fps) < 1.0 {
                 return false;
             }
-            let Ok((solid, shape)) = self.open(clip, timeline.fps, frame, stage).map(|i| match i {
+            let Ok((solid, shape)) = self.open(&clip, timeline.fps, frame, stage).map(|i| match i {
                 Some(i) => (self.layers[i].solid, self.layers[i].layer.size()),
                 None => (true, size),
             }) else {
                 return false;
             };
-            let p = place(clip, shape, timeline.fps, frame, stage);
+            let p = place(&clip, shape, timeline.fps, frame, stage);
             solid && (0..2).all(|k| p.at[k] <= 0.01 && p.at[k] + p.size[k] >= stage.size[k] - 0.01)
         })
     }
@@ -121,7 +159,7 @@ impl Montage {
             }
             ClipKind::Title => {
                 // A la mayor altura que va a tener, para que no se vea borroso al crecer.
-                let tall = clip.size * stage.size[1] * (1.0 + clip.zoom.max(0.0));
+                let tall = clip.largest() * stage.size[1];
                 Key::Title(clip.name().into(), (tall.round() as usize).clamp(4, 2048), clip.color)
             }
         };
@@ -131,8 +169,7 @@ impl Montage {
         }
         let layer = match &key {
             Key::Picture(at, key) => {
-                let range = if clip.kind() == ClipKind::Film { self.reel(clip)?.frames[*at].clone() } else { 0..clip.data().len() };
-                Layer::picture(&clip.data()[range], *key)?
+                if clip.kind() == ClipKind::Film { self.reel(clip)?.frame(clip.data(), *at, *key)? } else { Layer::picture(clip.data(), *key)? }
             }
             Key::Title(text, height, color) => {
                 let font = edilpir_platform::font_file().ok_or("no hay ninguna letra TrueType instalada")?;
@@ -144,18 +181,18 @@ impl Montage {
         Ok(Some(self.layers.len() - 1))
     }
 
-    fn reel(&mut self, clip: &Clip) -> Result<&Reel, String> {
+    fn reel(&mut self, clip: &Clip) -> Result<&mut Reel, String> {
         let i = self.reels.iter().position(|(of, _)| of.is(clip)).unwrap_or_else(|| {
             self.reels.push((Same(clip.clone()), Reel::open(clip.data())));
             self.reels.len() - 1
         });
-        self.reels[i].1.as_ref().map_err(String::clone)
+        self.reels[i].1.as_mut().map_err(|e| e.clone())
     }
 }
 
-/// Lo que se ve en un fotograma, de abajo arriba.
-fn seen(timeline: &Timeline, frame: u32) -> impl Iterator<Item = &Clip> {
-    timeline.clips.iter().filter(move |c| c.strength(frame, timeline.fps) > 0.0)
+/// Lo que se ve en un fotograma, de abajo arriba, sin lo que solo es para los nodos.
+fn seen(timeline: &Timeline, frame: u32) -> impl Iterator<Item = Clip> {
+    timeline.clips.iter().filter(move |c| c.is_seen(frame) && c.blend != ONLY_NODES).map(move |c| c.posed(frame)).filter(move |c| c.strength(frame, timeline.fps) > 0.0)
 }
 
 /// Dónde cae algo que mide `size` píxeles.
@@ -195,6 +232,14 @@ mod tests {
         assert_eq!(at(&mut montage, &scene, 9, all), [0xFF; 4]);
         assert_eq!(at(&mut montage, &scene, 10, all), [0xFF0000, 0xFF0000, 0x00FF00, 0x00FF00]);
         assert!(montage.hides(&scene.timeline, 10, size) && !montage.hides(&scene.timeline, 20, size));
+        // Con claves, de un lado al otro.
+        let mut moving = scene.clone();
+        let keys = &mut moving.timeline.clips[photo].keys;
+        keys.set(10, [1.0, -0.5, 0.5, 1.0, 0.0, 1.0, 1.0, 1.0]);
+        keys.set(18, [1.0, 1.0, 0.5, 1.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(at(&mut montage, &moving, 10, all), [0xFF; 4]);
+        assert_eq!(at(&mut montage, &moving, 18, all), [0xFF, 0xFF, 0xFF0000, 0xFF0000]);
+        assert!(!montage.hides(&moving.timeline, 10, size));
         // A la mitad y a un lado, y a través de otro color.
         scene.timeline.clips[photo].size = 0.5;
         assert_eq!(at(&mut montage, &scene, 10, all), [0xFF, 0xFF0000, 0x00FF00, 0xFF]);
@@ -218,7 +263,8 @@ mod tests {
             let mut image = Image::new(size.0, size.1);
             montage.draw(&scene.timeline, 0, all, &pool, &mut image);
             let lit = image.pixels().iter().filter(|p| **p == 0xFFFFFF).count();
-            assert!((400..2000).contains(&lit), "{lit}");
+            // Unas letras son más finas que otras.
+            assert!((200..2000).contains(&lit), "{lit}");
         }
     }
 }

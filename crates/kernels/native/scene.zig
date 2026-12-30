@@ -8,6 +8,7 @@
 //! Las estructuras coinciden con las de `crates/scene`, que comprueba sus tamaños.
 
 const std = @import("std");
+const compose = @import("compose.zig");
 const memory = @import("memory.zig");
 const m = @import("math.zig");
 const Node = @import("shader.zig").Node;
@@ -577,8 +578,9 @@ pub const World = extern struct {
         return .{ &o.sun[0], &o.sun[1], &o.sun[2], &o.sky_strength, &o.haze, &l.aperture, &l.focus, &l.exposure, &l.contrast, &l.saturation, &l.warmth, &l.bloom, &l.vignette };
     }
 };
-/// Posición, distancia y giro de la cámara en `camera`, y lo del mundo en `weather`.
-const Timeline = extern struct { end: u32, fps: u32, camera: Track, weather: Track, sounds: [most_sounds]Sound, clips: [most_clips]Clip };
+/// Posición, distancia y giro de la cámara en `camera`, lo del mundo en `weather`, y los
+/// nodos de la composición en `steps`, con las claves de los valores de cada uno en `moves`.
+const Timeline = extern struct { end: u32, fps: u32, camera: Track, weather: Track, sounds: [most_sounds]Sound, clips: [most_clips]Clip, steps: Shared(compose.Node), moves: [compose.most]Track };
 
 /// Lo que cabe en el montaje.
 pub const most_clips = 24;
@@ -591,6 +593,8 @@ pub const Clip = extern struct {
     name: Text,
     /// El archivo tal cual.
     data: Text,
+    /// Claves de `Look`. Con ellas, lo que vale aquí no cuenta.
+    keys: Track,
     kind: enum(u32) { none, picture, film, title, card },
     /// En fotogramas.
     start: u32,
@@ -611,7 +615,23 @@ pub const Clip = extern struct {
     key: f32,
     color: [3]f32,
 
+    /// Lo que se puede animar: opacidad, centro, tamaño, lo que se quita del fondo y color.
+    pub const Look = [8]f32;
+    const bounds = [8][2]f32{ .{ 0, 1 }, .{ -2, 3 }, .{ -2, 3 }, .{ 0.01, 10 }, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 } };
+
+    /// Lo que vale en un fotograma. Fuera de lo que dura, lo que vale en su borde.
+    pub fn look(c: *const Clip, frame: u32) Look {
+        var out: Look = .{ c.opacity, c.at[0], c.at[1], c.size, c.key, c.color[0], c.color[1], c.color[2] };
+        const at = std.math.clamp(frame, c.start, c.start +| (c.length -| 1));
+        // Una pendiente puesta a mano puede llevar la curva fuera de lo que cabe.
+        if (c.keys.sample(@floatFromInt(at), &out)) for (&out, bounds) |*v, b| {
+            v.* = std.math.clamp(v.*, b[0], b[1]);
+        };
+        return out;
+    }
+
     fn equal(x: *const Clip, y: *const Clip) bool {
+        if (!x.keys.equal(y.keys)) return false;
         const from = @offsetOf(Clip, "kind");
         // Lo que hay después del color es relleno.
         const to = @offsetOf(Clip, "color") + @sizeOf([3]f32);
@@ -620,6 +640,10 @@ pub const Clip = extern struct {
             (x.data.items == y.data.items or std.mem.eql(u8, x.data.slice(), y.data.slice()));
     }
 };
+
+export fn edilpir_clip_look(c: *const Clip, frame: u32, out: *Clip.Look) void {
+    out.* = c.look(frame);
+}
 
 /// Los sonidos que caben.
 pub const most_sounds = 16;
@@ -675,7 +699,10 @@ const Scene = extern struct {
         for (&new.timeline.clips) |*o| {
             _ = o.name.retain();
             _ = o.data.retain();
+            _ = o.keys.retain();
         }
+        _ = new.timeline.steps.retain();
+        for (&new.timeline.moves) |t| _ = t.retain();
         return new;
     }
 
@@ -690,7 +717,10 @@ const Scene = extern struct {
         for (&s.timeline.clips) |*o| {
             o.name.release();
             o.data.release();
+            o.keys.release();
         }
+        s.timeline.steps.release();
+        for (&s.timeline.moves) |*t| t.release();
     }
 
     pub fn find(s: *const Scene, id: u32) ?usize {
@@ -715,6 +745,8 @@ const Scene = extern struct {
         if (!x.timeline.camera.equal(y.timeline.camera) or !x.timeline.weather.equal(y.timeline.weather)) return false;
         for (&x.timeline.sounds, &y.timeline.sounds) |*o, *q| if (!o.equal(q)) return false;
         for (&x.timeline.clips, &y.timeline.clips) |*o, *q| if (!o.equal(q)) return false;
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(x.timeline.steps.slice()), std.mem.sliceAsBytes(y.timeline.steps.slice()))) return false;
+        for (x.timeline.moves, y.timeline.moves) |t, o| if (!t.equal(o)) return false;
         if (x.objects.items == y.objects.items) return true;
         for (x.objects.slice(), y.objects.slice()) |o, p| if (!o.savesLike(p)) return false;
         return true;

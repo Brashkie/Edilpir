@@ -7,6 +7,7 @@
 //! Como `picture.zig`, se compila siempre con comprobaciones.
 
 const std = @import("std");
+const compose = @import("compose.zig");
 const picture = @import("picture.zig");
 const shader = @import("shader.zig");
 const Hair = @import("hair.zig").Hair;
@@ -191,6 +192,8 @@ const Clip = extern struct {
     blend: u32 = 0,
     /// En el orden de `Clip` en `scene.zig`.
     values: [13]f32 = @splat(0),
+    /// De `Clip.Look`.
+    keys: Track = .{},
 };
 
 /// Entre qué valores va cada uno.
@@ -219,6 +222,10 @@ const Project = extern struct {
     lens: Lens = .{},
     sounds: List(Sound) = .{},
     clips: List(Clip) = .{},
+    /// La composición.
+    steps: List(compose.Node) = .{},
+    /// Las claves de los valores de cada nodo, o ninguna.
+    moves: List(Track) = .{},
 };
 
 // ---------------------------------------------------------------- escritura
@@ -261,6 +268,13 @@ const Writer = struct {
         try w.text(p.name);
         try w.bytes(p.file.slice());
         try w.close();
+    }
+    /// Cada una, con el número de su pista.
+    fn slopes(w: *Writer, which: usize, t: Track) Allocator.Error!void {
+        for (t.slopes.slice()) |s| {
+            try w.put(@as(u32, @intCast(which)));
+            try w.put(s);
+        }
     }
     fn track(w: *Writer, t: Track, comptime width: usize) Allocator.Error!void {
         try w.put(@as(u32, @intCast(t.frames.count)));
@@ -386,14 +400,8 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         // Pendientes a mano. La pista 0 es la de la cámara.
         const before = w.out.items.len;
         try w.begin("CURV");
-        for (p.camera.slopes.slice()) |s| {
-            try w.put(@as(u32, 0));
-            try w.put(s);
-        }
-        for (objects, 1..) |o, i| for (o.motion.slopes.slice()) |s| {
-            try w.put(@as(u32, @intCast(i)));
-            try w.put(s);
-        };
+        try w.slopes(0, p.camera);
+        for (objects, 1..) |o, i| try w.slopes(i, o.motion);
         if (w.body().len > 0) try w.close() else w.out.shrinkRetainingCapacity(before);
     }
     if (p.weather.frames.count > 0 or for (objects) |o| {
@@ -471,7 +479,35 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
             try w.text(c.data);
         }
         try w.close();
+        if (for (p.clips.slice()) |c| {
+            if (c.keys.frames.count > 0) break true;
+        } else false) {
+            try w.begin("CLAV");
+            for (p.clips.slice()) |c| try w.track(c.keys, 8);
+            try w.close();
+        }
     }
+    if (p.steps.count > 0) {
+        try w.begin("COMP");
+        try w.put(@as(u32, @intCast(p.steps.count)));
+        try w.many(p.steps.slice());
+        try w.close();
+        if (p.moves.count == p.steps.count and for (p.moves.slice()) |t| {
+            if (t.frames.count > 0) break true;
+        } else false) {
+            try w.begin("COMC");
+            for (p.moves.slice()) |t| try w.track(t, compose.value_count);
+            try w.close();
+        }
+    }
+    // Las pendientes a mano de lo que no es movimiento: el mundo, los materiales y el
+    // montaje, en ese orden.
+    const pending = w.out.items.len;
+    try w.begin("PEND");
+    try w.slopes(0, p.weather);
+    for (objects, 1..) |o, i| try w.slopes(i, o.tints);
+    for (p.clips.slice(), objects.len + 1..) |c, i| try w.slopes(i, c.keys);
+    if (w.body().len > 0) try w.close() else w.out.shrinkRetainingCapacity(pending);
     if (physics) {
         try w.begin("FISI");
         try w.put(p.forces);
@@ -601,7 +637,6 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
     var images: std.ArrayListUnmanaged(Picture) = .{};
     var objects: std.ArrayListUnmanaged(Object) = .{};
     var seen: std.AutoHashMapUnmanaged(u32, void) = .{};
-    var camera_slopes: std.ArrayListUnmanaged(Slope) = .{};
     while (true) {
         const tag = (try file.take(4))[0..4];
         const length = std.mem.readInt(u64, (try file.take(8))[0..8], .little);
@@ -707,26 +742,31 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 p.weather = try r.track(13);
                 for (objects.items) |*o| o.tints = try r.track(13);
             },
-            name("CURV") => {
+            name("CURV"), name("PEND") => {
+                const motion = std.mem.eql(u8, tag, "CURV");
+                const clips = @constCast(p.clips.slice());
                 var last: u32 = none;
                 var list: std.ArrayListUnmanaged(Slope) = .{};
                 while (r.data.len > 0) {
-                    const track = try r.u();
+                    const which = try r.u();
                     const slope = try r.slope();
-                    if (track == 0) {
-                        try camera_slopes.append(a, slope);
-                        continue;
-                    }
-                    if (track > objects.items.len or objects.items[track - 1].motion.frames.count == 0) {
+                    const count = objects.items.len;
+                    const own: *Track = if (which == 0)
+                        (if (motion) &p.camera else &p.weather)
+                    else if (which <= count)
+                        (if (motion) &objects.items[which - 1].motion else &objects.items[which - 1].tints)
+                    else if (!motion and which - 1 - count < clips.len)
+                        &clips[which - 1 - count].keys
+                    else
                         return report.say("pendientes de una animación que no existe");
-                    }
-                    const slopes = &objects.items[track - 1].motion.slopes;
+                    // En la cámara y en el mundo sobran, y no hacen daño.
+                    if (own.frames.count == 0 and which > 0) return report.say("pendientes de una animación que no existe");
                     // Las de una pista van seguidas.
-                    if (track != last) list = .{};
-                    last = track;
-                    if (list.items.len == 0) try list.appendSlice(a, slopes.slice());
+                    if (which != last) list = .{};
+                    last = which;
+                    if (list.items.len == 0) try list.appendSlice(a, own.slopes.slice());
                     try list.append(a, slope);
-                    slopes.* = List(Slope).from(list.items);
+                    own.slopes = List(Slope).from(list.items);
                 }
             },
             name("HUES") => for (objects.items) |*o| {
@@ -805,7 +845,7 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                     c.start = @min(try r.u(), 100_000);
                     c.length = std.math.clamp(try r.u(), 1, 100_000);
                     c.blend = try r.u();
-                    if (c.kind == 0 or c.kind > 4 or c.blend > 3) return report.say("montaje desconocido");
+                    if (c.kind == 0 or c.kind > 4 or c.blend > 4) return report.say("montaje desconocido");
                     c.values = try r.floats(13);
                     for (&c.values, clip_limits) |*x, s| x.* = std.math.clamp(x.*, s[0], s[1]);
                     c.data = try r.text();
@@ -813,6 +853,18 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                     if ((c.data.count > 0) != (c.kind <= 2)) return report.say("montaje no válido");
                 }
                 p.clips = List(Clip).from(all);
+            },
+            name("COMP") => {
+                p.steps = try r.copy(compose.Node, try r.u());
+                if (!compose.Node.check(p.steps.slice())) return report.say("composición no válida");
+            },
+            name("COMC") => {
+                const moves = try a.alloc(Track, p.steps.count);
+                for (moves) |*t| t.* = try r.track(compose.value_count);
+                p.moves = List(Track).from(moves);
+            },
+            name("CLAV") => for (@constCast(p.clips.slice())) |*c| {
+                c.keys = try r.track(8);
             },
             name("FISI") => {
                 p.forces = try r.floats(3);
@@ -898,7 +950,6 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
     p.meshes = List(Mesh).from(meshes.items);
     p.images = List(Picture).from(images.items);
     p.objects = List(Object).from(objects.items);
-    p.camera.slopes = List(Slope).from(camera_slopes.items);
 }
 
 fn name(comptime tag: *const [4]u8) u32 {
@@ -976,6 +1027,8 @@ test "ida y vuelta, cortes y daños" {
     child.parent = 0;
     var nodes = [_]shader.Node{ .init(.noise, 0, .{ 1, 2 }), .init(.output, 0, .{ 9, 2 }) };
     nodes[1].links[1] = 0;
+    var steps = [_]compose.Node{ .init(.glow, 1, .{ 1, 2 }), .init(.output, 0, .{ 9, 2 }) };
+    steps[1].links[0] = 0;
     const base: Object = .{
         .name = List(u8).from("Uno"),
         .id = 4,
@@ -1000,6 +1053,10 @@ test "ida y vuelta, cortes y daños" {
     const png: Picture = .{ .name = List(u8).from("a.png"), .file = List(u8).from("datos") };
     var camera = track;
     camera.values.count = 12;
+    var weather = track;
+    weather.values = List(f32).from(&(.{3.0} ** 26));
+    var moves = track;
+    moves.values.count = 16;
     const project: Project = .{
         .meshes = List(Mesh).from(&.{mesh}),
         .images = List(Picture).from(&.{ png, png }),
@@ -1009,6 +1066,10 @@ test "ida y vuelta, cortes y daños" {
         .air = 1,
         .haze = 2,
         .lens = .{ .aperture = 0.1, .bloom = 0.5 },
+        .weather = weather,
+        .steps = List(compose.Node).from(&steps),
+        .moves = List(Track).from(&.{ .{ .frames = List(u32).from(&.{ 2, 9 }), .eases = List(u32).from(&.{ 0, 1 }), .values = List(f32).from(&@as([24]f32, @splat(0.5))) }, .{} }),
+        .clips = List(Clip).from(&.{ .{ .kind = 3, .length = 9, .values = @splat(0.5), .keys = moves }, .{ .kind = 4, .length = 1, .values = @splat(1) } }),
     };
     const good = try write(a, &project);
     var report: Report = .{};
@@ -1017,6 +1078,7 @@ test "ida y vuelta, cortes y daños" {
     try testing.expectEqualSlices(u8, good, try write(a, &back));
     try testing.expectEqual(2, back.objects.slice()[1].pins.count);
     try testing.expectEqual(0, back.objects.slice()[1].nodes.slice()[1].links[1]);
+    try testing.expect(back.weather.slopes.count == 2 and back.clips.slice()[0].keys.slopes.count == 2);
     try testing.expectEqual(2, back.objects.slice()[1].bones.slice()[1].track.slopes.count);
     var bad = try a.dupe(u8, good);
     for (0..good.len) |i| {
@@ -1031,7 +1093,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENTSONISONCCLIP";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENTSONISONCCLIPCLAVPENDCOMP";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

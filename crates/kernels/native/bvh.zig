@@ -636,11 +636,6 @@ export fn edilpir_bvh_mesh(positions: [*]const P, position_count: usize, triangl
     out.* = if (count < nodes_.leaf_bit and source.valid(pool)) build(source, 4, pool) else .{ .nodes = null, .node_count = 0, .packets = null, .packet_count = 0 };
 }
 
-/// Árbol cuyas hojas son directamente los números de las cajas.
-export fn edilpir_bvh_boxes(boxes: [*]const [2]P, count: usize, pool: ?*Pool, out: *Tree) void {
-    out.* = build(.{ .boxes = boxes[0..count] }, 1, pool);
-}
-
 export fn edilpir_bvh_free(tree: *Tree) void {
     free(tree);
 }

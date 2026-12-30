@@ -348,10 +348,6 @@ export fn edilpir_center(to_world: *const m.Affine, positions: [*]const P, chose
     out.* = m.point(to_world, @floatCast(total / @as(D, @splat(@floatFromInt(count)))));
 }
 
-export fn edilpir_valid_scale(s: f32) f32 {
-    return validScale(s);
-}
-
 // ------------------------------------------------------------------ pruebas
 
 const testing = std.testing;

@@ -61,6 +61,8 @@ unsafe extern "C" {
     pub(crate) fn edilpir_track_set_ease(track: *mut RawTrack, frame: u32, ease: u32);
     pub(crate) fn edilpir_track_remove(track: *mut RawTrack, frame: u32) -> bool;
     pub(crate) fn edilpir_track_shift(track: *mut RawTrack, from: u32, to: u32) -> bool;
+    pub(crate) fn edilpir_track_slide(track: *mut RawTrack, by: i32);
+    pub(crate) fn edilpir_track_grow(track: *mut RawTrack, value: usize, by: f32);
     pub(crate) fn edilpir_track_at(track: *const RawTrack, at: f32, out: *mut f32, width: usize) -> bool;
     pub(crate) fn edilpir_track_find(track: *const RawTrack, frame: u32) -> usize;
     pub(crate) fn edilpir_track_before(track: *const RawTrack, frame: u32) -> usize;

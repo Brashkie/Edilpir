@@ -1,6 +1,11 @@
-//! Sonidos: leer un WAV y mezclar los de una escena.
+//! Sonidos: leer un archivo y mezclar los de una escena.
 
 const std = @import("std");
+const memory = @import("memory.zig");
+const mp3 = @import("mp3.zig");
+const flac = @import("flac.zig");
+const mp4 = @import("mp4.zig");
+const aac = @import("aac.zig");
 
 /// Muestras por segundo de la mezcla, que siempre tiene dos canales.
 pub const rate = 44_100;
@@ -17,7 +22,7 @@ const Layout = extern struct {
 };
 
 /// Lo que ha ido mal, o `ok`.
-const Result = enum(u32) { ok, not_wav, unknown, broken };
+const Result = enum(u32) { ok, not_wav, unknown, broken, long };
 
 fn word(data: []const u8, at: usize) u32 {
     return std.mem.readInt(u32, data[at..][0..4], .little);
@@ -67,12 +72,52 @@ fn look(data: []const u8, out: *Layout) Result {
     return .broken;
 }
 
-export fn edilpir_sound_look(data: [*]const u8, size: usize, out: *Layout) Result {
-    return look(data[0..size], out);
+/// Lee un WAV, un MP3, un FLAC o el sonido de un `.mp4`, de hasta `most` muestras entre todos los canales. Las deja
+/// en `samples`, que hay que soltar con `edilpir_sound_free`.
+export fn edilpir_sound_read(data: [*]const u8, size: usize, most: usize, out: *Layout, samples: *?[*]i16) Result {
+    const all = data[0..size];
+    samples.* = null;
+    const own = all[mp3.tags(all)..];
+    const packed_ = flac.isOne(own);
+    const boxed = mp4.isOne(all);
+    if (!packed_ and !boxed and (size >= 4 and std.mem.eql(u8, all[0..4], "RIFF") or !mp3.isOne(all))) {
+        const result = look(all, out);
+        if (result != .ok) return result;
+        out.channels = @min(out.channels, 2);
+        if (out.count > most / out.channels) return .long;
+        var whole_: Layout = undefined;
+        _ = look(all, &whole_);
+        const list = memory.must(memory.a.alloc(i16, out.count * out.channels));
+        edilpir_sound_load(data, size, &whole_, list.ptr);
+        samples.* = list.ptr;
+        return .ok;
+    }
+    // Una más de las que caben, para saber si se pasa.
+    var clip = if (packed_) flac.read(own, most) else if (boxed) fromFilm(all, most) else mp3.read(all, most);
+    const list = memory.must(clip.samples.toOwnedSlice(memory.a));
+    if (list.len == 0 or list.len > most) {
+        memory.a.free(list);
+        return if (list.len == 0) .broken else .long;
+    }
+    out.* = .{ .count = list.len / clip.channels, .channels = clip.channels, .rate = clip.rate, .bits = 16 };
+    samples.* = list.ptr;
+    return .ok;
+}
+
+/// El sonido de un vídeo, o de un `.m4a`.
+fn fromFilm(data: []const u8, most: usize) mp3.Clip {
+    var arena = std.heap.ArenaAllocator.init(memory.a);
+    defer arena.deinit();
+    var all = memory.must(mp4.read(arena.allocator(), data));
+    return if (all.first(.sound)) |t| aac.read(data, t, most) else .{};
+}
+
+export fn edilpir_sound_free(samples: [*]i16, count: usize) void {
+    memory.a.free(samples[0..count]);
 }
 
 /// Pasa las muestras a 16 bits. De más de dos canales se queda con los dos primeros.
-export fn edilpir_sound_load(data: [*]const u8, size: usize, l: *const Layout, out: [*]i16) void {
+fn edilpir_sound_load(data: [*]const u8, size: usize, l: *const Layout, out: [*]i16) void {
     const wide = l.bits / 8;
     const all = data[0..size][l.from..][0 .. l.count * l.channels * wide];
     const kept = @min(l.channels, 2);
@@ -182,6 +227,18 @@ test "se leen todos los formatos, y lo dañado no hace daño" {
         defer testing.allocator.free(samples);
         edilpir_sound_load(&bad, size, &out, samples.ptr);
     }
+}
+
+test "se sabe qué es cada archivo" {
+    var out: Layout = undefined;
+    var samples: ?[*]i16 = null;
+    var file: [60]u8 = ("RIFF\x3c\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00data\x10\x00\x00\x00" ++ "\x01\x00\x02\x00" ** 4).*;
+    try testing.expectEqual(Result.ok, edilpir_sound_read(&file, file.len, 100, &out, &samples));
+    try testing.expectEqualSlices(i16, &([2]i16{ 1, 2 } ** 4), samples.?[0 .. out.count * out.channels]);
+    edilpir_sound_free(samples.?, out.count * out.channels);
+    try testing.expectEqual(Result.long, edilpir_sound_read(&file, file.len, 7, &out, &samples));
+    try testing.expectEqual(Result.not_wav, edilpir_sound_read("OggS" ** 9, 36, 100, &out, &samples));
+    try testing.expectEqual(Result.broken, edilpir_sound_read("fLaC" ** 9, 36, 100, &out, &samples));
 }
 
 test "la mezcla pone cada sonido en su momento, y a otra velocidad si hace falta" {

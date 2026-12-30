@@ -105,7 +105,6 @@ unsafe extern "C" {
         out: *mut Point,
     ) -> bool;
     fn edilpir_center(to_world: *const [Point; 4], positions: *const Point, chosen: *const u32, count: usize, out: *mut Point);
-    safe fn edilpir_valid_scale(s: f32) -> f32;
 }
 
 // En todas estas llamadas los punteros son a valores propios del tamaño que se espera.
@@ -204,9 +203,4 @@ pub fn center(to_world: &[Point; 4], positions: &[Point], chosen: &[u32]) -> Opt
     // SAFETY: índices comprobados.
     unsafe { edilpir_center(to_world, positions.as_ptr(), chosen.as_ptr(), chosen.len(), &mut out) };
     Some(out)
-}
-
-/// Evita escalas nulas, que no se pueden invertir, sin perder el signo.
-pub fn valid_scale(s: f32) -> f32 {
-    edilpir_valid_scale(s)
 }

@@ -77,7 +77,16 @@ pub const Scene = extern struct {
     /// Radio de la abertura y distancia enfocada, o 0 para enfocar el centro.
     aperture: f32,
     focus: f32,
+    /// Las siluetas que se piden: cuántas, de cuáles es cada objeto, un bit por cada una, y
+    /// cuáles se quieren enteras aunque algo las tape. Se suman, juntas, las de cada píxel.
+    outline_count: u32,
+    marks: [*]const u64,
+    entire: u64,
+    outlines: [*]f32,
 };
+
+/// Rayos por muestra con los que se mide una silueta.
+pub const outline_rays = 2;
 
 pub const Light = extern struct {
     sun_direction: [3]f32,
@@ -94,7 +103,8 @@ pub const Pixel = extern struct {
     albedo: [3]f32,
     depth: f32,
     normal: [3]f32,
-    pad: f32,
+    /// Cuántas veces no era el cielo.
+    hits: f32,
 
-    pub const none: Pixel = .{ .color = @splat(0), .count = 0, .albedo = @splat(0), .depth = 0, .normal = @splat(0), .pad = 0 };
+    pub const none: Pixel = .{ .color = @splat(0), .count = 0, .albedo = @splat(0), .depth = 0, .normal = @splat(0), .hits = 0 };
 };

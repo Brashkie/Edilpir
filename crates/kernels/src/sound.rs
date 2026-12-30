@@ -27,8 +27,8 @@ struct Raw {
 }
 
 unsafe extern "C" {
-    fn edilpir_sound_look(data: *const u8, size: usize, out: *mut Layout) -> u32;
-    fn edilpir_sound_load(data: *const u8, size: usize, layout: *const Layout, out: *mut i16);
+    fn edilpir_sound_read(data: *const u8, size: usize, most: usize, out: *mut Layout, samples: *mut *mut i16) -> u32;
+    fn edilpir_sound_free(samples: *mut i16, count: usize);
     fn edilpir_sound_mix(voices: *const Raw, count: usize, from: u64, pairs: usize, out: *mut [i16; 2]);
 }
 
@@ -40,20 +40,29 @@ pub struct Clip {
     pub rate: u32,
 }
 
-pub fn read_wav(data: &[u8]) -> Result<Clip, String> {
+/// Diez minutos en estéreo.
+pub const LONGEST: usize = 60 * 10 * 48_000 * 2;
+
+/// Lee un WAV, un MP3, un FLAC o el sonido de un `.mp4` o un `.m4a`.
+pub fn read(data: &[u8]) -> Result<Clip, String> {
     let mut l = Layout::default();
+    let mut found = std::ptr::null_mut();
     // SAFETY: solo se lee `data`.
-    match unsafe { edilpir_sound_look(data.as_ptr(), data.len(), &mut l) } {
+    match unsafe { edilpir_sound_read(data.as_ptr(), data.len(), LONGEST, &mut l, &mut found) } {
         0 => {}
-        1 => return Err("no es un sonido WAV".into()),
+        1 => return Err("no es un sonido WAV, MP3, FLAC ni M4A".into()),
+        4 => return Err("el sonido es demasiado largo: como mucho, diez minutos".into()),
         2 => return Err("el WAV está comprimido: guárdalo sin comprimir (PCM)".into()),
-        _ => return Err("el WAV está vacío o dañado".into()),
+        _ => return Err("el sonido está vacío o dañado".into()),
     }
-    let channels = l.channels.min(2);
-    let mut samples = vec![0; l.count * channels as usize];
-    // SAFETY: lo que dice `l` está comprobado con estos mismos datos, y cabe.
-    unsafe { edilpir_sound_load(data.as_ptr(), data.len(), &l, samples.as_mut_ptr()) };
-    Ok(Clip { samples, channels, rate: l.rate })
+    let count = l.count * l.channels as usize;
+    // SAFETY: si ha ido bien, son `count` muestras, que se copian antes de soltarlas.
+    let samples = unsafe {
+        let samples = std::slice::from_raw_parts(found, count).to_vec();
+        edilpir_sound_free(found, count);
+        samples
+    };
+    Ok(Clip { samples, channels: l.channels, rate: l.rate })
 }
 
 /// Lo que suena en una mezcla.

@@ -14,6 +14,9 @@ typedef struct {
     float one, two, three;
 } Face;
 
+/* Va con el número del triángulo si lo más cercano cae dentro, y no en una arista. */
+#define FLAT 0x80000000u
+
 static inline __attribute__((always_inline)) float clamp01(float x) {
     x = x > 0 ? x : 0;
     return x < 1 ? x : 1;
@@ -47,7 +50,8 @@ static inline __attribute__((always_inline)) void look(const Face *restrict face
             float low = va < vb ? va : vb;
             low = vc < low ? vc : low;
             float d = low > 0 ? height * height : edge;
-            which[i] = d < best[i] ? own : which[i];
+            unsigned found = low > 0 ? own | FLAT : own;
+            which[i] = d < best[i] ? found : which[i];
             best[i] = d < best[i] ? d : best[i];
         }
     }

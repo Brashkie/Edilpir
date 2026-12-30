@@ -3,10 +3,12 @@
 use super::{BUDGET, Editor};
 use crate::Orbit;
 use crate::film::Film;
+use crate::guests::{Guests, Sight};
 use crate::montage::{Montage, Stage};
 use edilpir_pathtrace::PathTracer;
 use edilpir_raster::Image;
 use edilpir_scene::{Linked, Scene, Simulation};
+use edilpir_kernels::render::Steps;
 use edilpir_kernels::tasks::Pool;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use std::time::Duration;
 pub struct Sequence {
     scene: Scene,
     montage: Montage,
+    guests: Guests,
     physics: Option<Simulation>,
     linked: Linked,
     /// Como se ve el fotograma actual.
@@ -24,6 +27,7 @@ pub struct Sequence {
     posed: bool,
     orbit: Orbit,
     tracer: PathTracer,
+    pool: Arc<Pool>,
     image: Image,
     film: Film,
     size: (usize, usize),
@@ -48,12 +52,14 @@ impl Sequence {
         Ok(Sequence {
             scene: scene.clone(),
             montage: Montage::default(),
+            guests: Guests::default(),
             physics: scene.is_physical().then(|| Simulation::new(scene, pool.clone())).transpose()?,
             linked: Linked::default(),
             seen: Scene::default(),
             posed: false,
             orbit,
-            tracer: PathTracer::new(pool),
+            tracer: PathTracer::new(pool.clone()),
+            pool,
             image: Image::default(),
             film,
             size,
@@ -121,7 +127,15 @@ impl Sequence {
                 return Ok(false);
             }
             self.tracer.set_scene(&self.seen);
-            self.tracer.set_view(self.orbit.camera(), self.size.0, self.size.1);
+            let nodes = self.scene.timeline.steps_at(frame as f32);
+            let camera = self.orbit.camera();
+            let sight = Sight { frame, camera, size: self.size, stage: Stage::whole(self.size), fine: 0 };
+            self.guests.update(&self.seen, &nodes, sight, &self.pool);
+            if let Some(problem) = self.guests.problem() {
+                return Err(problem.to_owned());
+            }
+            self.tracer.set_steps(Steps { nodes: &nodes, frame, guests: self.guests.list() });
+            self.tracer.set_view(camera, self.size.0, self.size.1);
             self.ready = true;
         }
         self.tracer.advance(budget);
@@ -152,7 +166,7 @@ impl Sequence {
 impl Editor {
     /// En qué se ha pedido exportar la animación: imágenes, AVI o GIF.
     pub fn film_format(&self) -> usize {
-        self.strip.panel.format as usize % 3
+        self.strip.panel.format as usize % 4
     }
 
     /// Empieza a exportar la animación. `draw` va avanzando.

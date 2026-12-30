@@ -224,6 +224,34 @@ pub const Track = extern struct {
         return true;
     }
 
+    /// Mueve todas las claves a la vez. Las que quedarían antes del comienzo se juntan en
+    /// una sola, con lo que valía la pista en ese momento.
+    pub fn slide(t: *Track, by: i32) void {
+        if (by == 0) return;
+        const k = t.own() orelse return;
+        const move: f32 = @floatFromInt(by);
+        const w = k.width;
+        if (k.frames.items[0] + move < 0) {
+            var value: [widest]f32 = undefined;
+            k.sample(-move, value[0..w]);
+            const ease = k.eases.items[k.later(-move) -| 1];
+            while (k.frames.items.len > 0 and k.frames.items[0] + move <= 0) k.drop(0);
+            const flat: [widest * 2]f32 = @splat(0);
+            k.insert(0, -move, value[0..w], ease, flat[0 .. w * 2], 0);
+        }
+        while (k.frames.items.len > 1 and k.frames.items[k.frames.items.len - 1] + move > max_frame) k.drop(k.frames.items.len - 1);
+        for (k.frames.items) |*f| f.* = std.math.clamp(f.* + move, 0, max_frame);
+    }
+
+    /// Multiplica un valor en todas las claves.
+    pub fn grow(t: *Track, value: usize, by: f32) void {
+        const k = t.own() orelse return;
+        for (0..k.frames.items.len) |i| {
+            k.values.items[i * k.width + value] *= by;
+            for (0..2) |side| k.slopes.items[(i * 2 + side) * k.width + value] *= by;
+        }
+    }
+
     /// Valores en un instante. Falso si no hay claves.
     pub fn sample(t: Track, at: f32, out: []f32) bool {
         const k = t.keys orelse return false;
@@ -294,6 +322,14 @@ export fn edilpir_track_remove(t: *Track, frame: u32) bool {
 
 export fn edilpir_track_shift(t: *Track, from: u32, to: u32) bool {
     return t.shift(from, to);
+}
+
+export fn edilpir_track_slide(t: *Track, by: i32) void {
+    t.slide(by);
+}
+
+export fn edilpir_track_grow(t: *Track, value: usize, by: f32) void {
+    t.grow(value, by);
 }
 
 export fn edilpir_track_at(t: *const Track, at: f32, out: [*]f32, width: usize) bool {
@@ -377,4 +413,27 @@ test "las curvas pasan por sus claves y no se salen" {
     try testing.expect((try sampled(t, 15))[0] > 6 and !t.equal(other));
     try testing.expectEqual((try sampled(other, 15))[1], (try sampled(t, 15))[1]);
     try testing.expectEqual(try sampled(other, 9), try sampled(t, 9));
+}
+
+test "todas las claves se mueven y crecen a la vez" {
+    var t: Track = .{};
+    defer t.release();
+    t.slide(5);
+    for ([_]u32{ 4, 10, 20 }, [_][2]f32{ .{ 0, 1 }, .{ 6, 1 }, .{ 9, 3 } }) |f, v| t.set(f, &v);
+    t.setEase(4, ease_linear);
+    var old = t.retain();
+    defer old.release();
+    t.slide(7);
+    for (0..30) |f| try testing.expectEqual(try sampled(old, @floatFromInt(f)), try sampled(t, @floatFromInt(f + 7)));
+    // Las que se salen por delante se juntan en una, y lo demás vale lo mismo.
+    t.slide(-14);
+    try testing.expect(t.count() == 3 and t.frameOf(0) == 0 and t.frameOf(1) == 3);
+    for (0..4) |f| try testing.expectApproxEqAbs((try sampled(old, @floatFromInt(f + 7)))[0], (try sampled(t, @floatFromInt(f)))[0], 1e-5);
+    t.slide(-90);
+    try testing.expect(t.count() == 1 and t.frameOf(0) == 0);
+    try testing.expectEqual([2]f32{ 9, 3 }, try sampled(t, 0));
+    t.slide(max_frame + 9);
+    try testing.expectEqual(max_frame, t.frameOf(0));
+    t.grow(1, 2);
+    try testing.expectEqual([2]f32{ 9, 6 }, try sampled(t, 0));
 }

@@ -535,7 +535,7 @@ pub const Liquid = struct {
         // Lo que empuja cada gota tiembla. Ni de golpe ni sin seguir al agua que la rodea.
         const most_kick = @sqrt(m.length(gravity) * l.size);
         const follow = 1 - @exp(-dt * 15);
-        for (l.tugs.items, w.speed.items, w.light.items, l.dry.items) |t, *speed, *light, dry| {
+        for (l.tugs.items, w.speed.items, w.light.items, l.dry.items, 0..) |t, *speed, *light, dry, i| {
             light.* = dry;
             if (dry == 0 or !(t.around > 0)) continue;
             // Como con los cuerpos: se mueve a la vez que el líquido que la toca. Hasta el
@@ -546,6 +546,8 @@ pub const Liquid = struct {
             if (strong > most_kick) kick *= splat(most_kick / strong);
             speed.* += kick;
             speed.* += (t.flow / splat(t.around) - speed.*) * splat(follow * (1 - share));
+            // Las gotas cuentan con que siga así: si está tirante no puede.
+            speed.* = w.held(i, speed.*);
             // Con muchísimo más peso que el suyo se estiraría como una goma.
             light.* = dry * @max(share, 0.01);
         }
@@ -853,12 +855,13 @@ const Now = struct {
     fn settle(n: *const Now, _: usize, from: usize, to: usize) void {
         const l = n.l;
         // Al apretarse de golpe no puede salir más deprisa de lo que venía: se inventaría
-        // energía. Lo de más es lo que la gravedad le da en lo que mide una gota.
-        const more = 0.5 * @sqrt(m.length(n.gravity) * n.kernel.size);
+        // energía. Lo de más es lo que la gravedad le da en lo que mide una gota, y se suma en
+        // energía: sumado a la velocidad, a una gota rápida se le regalaría mucha más.
+        const more = 0.25 * m.length(n.gravity) * n.kernel.size;
         const wind: V = n.w.settings.wind;
         const windy = dot(wind, wind) > 0;
         for (l.drops.items[from..to], l.contacts.items[from..to], l.pace.items[from..to], l.counts.items[from..to]) |*d, *all, pace, count| {
-            const fastest = pace + more;
+            const fastest = @sqrt(pace * pace + more);
             d.speed = (d.at - d.last) / splat(n.dt);
             const v = m.length(d.speed);
             if (v > fastest) d.speed *= splat(fastest / v);

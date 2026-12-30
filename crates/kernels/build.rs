@@ -61,11 +61,11 @@ fn main() {
         archive.push(object);
     }
     // Estos llevan dentro las dos versiones.
-    for name in ["closest", "layers"] {
+    for name in ["closest", "layers", "compose"] {
         let object = out.join(format!("{name}.o")).display().to_string();
         jobs.push(owned(&[
             "cc", "-c", &format!("native/{name}.c"), "-o", &object, "-target", &target, "-O3", "-std=c11",
-            "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-math-errno", "-fno-sanitize=undefined",
+            "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-math-errno", "-fno-sanitize=undefined", "-fstrict-aliasing",
             "-fno-stack-protector",
         ]));
         archive.push(object);

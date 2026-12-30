@@ -1,5 +1,6 @@
 //! Lo que se pone en el montaje: imágenes con su transparencia, títulos, y los fotogramas de
-//! un vídeo AVI de imágenes JPEG, que es lo que graba el propio programa y muchas cámaras.
+//! un vídeo: los AVI de imágenes JPEG, que es lo que graba el propio programa y muchas
+//! cámaras, se miran aquí, y los `.mp4` en `film.zig`.
 //!
 //! Los archivos vienen de fuera: véase la nota de `picture.zig`.
 
@@ -7,6 +8,8 @@ const std = @import("std");
 const picture = @import("picture.zig");
 const font = @import("font.zig");
 const movie = @import("movie.zig");
+const film = @import("film.zig");
+const mp4 = @import("mp4.zig");
 const Allocator = std.mem.Allocator;
 const Report = picture.Report;
 const Failure = picture.Failure;
@@ -18,7 +21,7 @@ const List = std.ArrayListUnmanaged;
 /// Pasa una imagen a como se mezcla: B, G, R y opacidad, con el color multiplicado por ella.
 /// Con `key` mayor que cero se quita el color de la esquina de arriba a la izquierda y los
 /// que se le parecen: más, cuanto mayor sea.
-fn mixable(image: Image, key: f32) void {
+pub fn mixable(image: Image, key: f32) void {
     const none: [4]u8 = @bitCast(image.pixels[0]);
     const back = parts(none);
     for (image.pixels) |*p| {
@@ -60,7 +63,7 @@ fn whole(c: [4]u8, alpha: u8) u32 {
     return by(c[2], a) | by(c[1], a) << 8 | by(c[0], a) << 16 | a << 24;
 }
 
-fn present(a: Allocator, image: Image, out: *picture.Opened) Allocator.Error!void {
+pub fn present(a: Allocator, image: Image, out: *picture.Opened) Allocator.Error!void {
     out.mean = @splat(0);
     var level = image;
     while (true) {
@@ -125,12 +128,14 @@ const Reel = extern struct {
     format: Part = .{ .from = 0, .len = 0 },
     /// Fotogramas por segundo.
     rate: f32 = 0,
+    /// Los fotogramas dependen unos de otros: hay que pedírselos a `edilpir_film_open`.
+    woven: bool = false,
     message: [*]const u8 = undefined,
     message_size: usize = 0,
 };
 
 /// Dos horas a 60 por segundo.
-const most_frames = 2 * 3600 * 60;
+pub const most_frames = 2 * 3600 * 60;
 
 const Walk = struct {
     a: Allocator,
@@ -193,8 +198,38 @@ const Walk = struct {
     }
 };
 
+/// Un `.mp4` o un `.mov`.
+fn openBoxes(a: Allocator, data: []const u8, out: *Reel, report: *Report) Failure!void {
+    var all = try mp4.read(a, data);
+    const t = all.first(.image) orelse return report.say(if (all.first(.sound) != null) "ese archivo solo tiene sonido" else "el vídeo está vacío o dañado");
+    const is = struct {
+        fn is(code: [4]u8, names: []const *const [4]u8) bool {
+            for (names) |n| if (std.mem.eql(u8, &code, n)) return true;
+            return false;
+        }
+    }.is;
+    out.woven = is(t.code, &.{ "avc1", "avc3" }) or film.isNew(t.code) or is(t.code, &.{"vp09"});
+    if (is(t.code, &.{ "av01", "vp08" })) return report.say("este vídeo es AV1 o VP8, que aún no se admiten: guárdalo como H.264 o VP9");
+    if (!out.woven and !is(t.code, &.{ "jpeg", "mjpa", "mjpg", "MJPG" })) {
+        for (&t.code) |*c| if (!std.ascii.isAlphanumeric(c.*)) {
+            c.* = '?';
+        };
+        return report.print("este vídeo es de una clase que no se admite ({s}): guárdalo como H.264", .{t.code});
+    }
+    const p = try film.plan(a, t);
+    const frames = try a.alloc(Part, p.shown.len);
+    for (frames, p.shown) |*o, tag| {
+        const s = p.samples[p.places[tag]];
+        o.* = .{ .from = s.from, .len = s.len };
+    }
+    out.rate = p.rate;
+    out.frames = frames.ptr;
+    out.frame_count = frames.len;
+}
+
 fn openReel(a: Allocator, data: []const u8, out: *Reel, report: *Report) Failure!void {
-    if (data.len < 12 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "AVI ")) return report.say("no es un vídeo AVI");
+    if (mp4.isOne(data)) return openBoxes(a, data, out, report);
+    if (data.len < 12 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "AVI ")) return report.say("no es un vídeo MP4, MOV, WebM, MKV ni AVI");
     var w: Walk = .{ .a = a, .data = data, .report = report, .out = out };
     try w.list(0, data.len, 0);
     if (w.frames.items.len == 0) return report.say("el vídeo está vacío o dañado");
@@ -242,7 +277,7 @@ export fn edilpir_reel_open(data: [*]const u8, size: usize, out: *Reel) ?*pictur
     return own;
 }
 
-fn fail(own: *picture.Arena, out: *picture.Opened, report: *const Report) void {
+pub fn fail(own: *picture.Arena, out: *picture.Opened, report: *const Report) void {
     out.count = 0;
     const text = own.allocator().dupe(u8, report.text) catch "";
     out.message = text.ptr;

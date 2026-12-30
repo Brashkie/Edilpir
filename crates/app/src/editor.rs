@@ -19,6 +19,7 @@ mod weights;
 pub use sequence::Sequence;
 
 mod links;
+use crate::guests::{Guests, Sight};
 use crate::orbit::native;
 use crate::modeling::{EditState, Mode, Selection, Viewpoint};
 use crate::{Orbit, file_name, instances, is_film, is_image, is_project, is_sound, load_texture, project};
@@ -26,6 +27,9 @@ use edilpir_geometry::{Crossing, Edge, EditMesh, Mesh, Solid, edge};
 use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{center, Drag, Motion, MotionKind, Tool};
 use edilpir_math::{Affine, Vec3, vec3};
+use edilpir_kernels::compose::needs_depth;
+use edilpir_kernels::shader::Node;
+use edilpir_kernels::render::{Depth, Steps, finish_view};
 use edilpir_pathtrace::{PathTracer, Waker};
 use edilpir_platform::{Button, Event, Font, Key, Modifiers, Pointer, rasterize_font};
 use panels::Menu;
@@ -172,6 +176,8 @@ enum Stage {
 struct Live {
     tracer: PathTracer,
     scene: Option<Scene>,
+    frame: u32,
+    nodes: Vec<Node>,
     view: Option<(Camera, usize, usize)>,
     stage: Stage,
     preview: Image,
@@ -193,6 +199,8 @@ pub struct Editor {
     view: Image,
     /// Lo que se pone encima de la escena, y la vista con ello.
     montage: crate::montage::Montage,
+    /// Lo que usan los nodos de la composición, de la vista activa.
+    guests: Guests,
     mounted: Image,
     is_mounted: bool,
     frame: Vec<u32>,
@@ -247,6 +255,10 @@ pub struct Editor {
 #[derive(PartialEq)]
 struct Shown {
     scene: Scene,
+    /// Fotograma, si la composición puede depender de él.
+    frame: u32,
+    /// Dónde cae lo del montaje.
+    stage: crate::montage::Stage,
     selected: HashSet<ObjectId>,
     camera: Camera,
     size: (usize, usize),
@@ -269,6 +281,8 @@ impl Editor {
             live: Live {
                 tracer: PathTracer::new(pool.clone()),
                 scene: None,
+                frame: 0,
+                nodes: Vec::new(),
                 view: None,
                 stage: Stage::Preview,
                 preview: Image::default(),
@@ -292,6 +306,7 @@ impl Editor {
             skeleton: None,
             joints: skeleton::Settings::default(),
             montage: Default::default(),
+            guests: Guests::default(),
             mounted: Image::default(),
             is_mounted: false,
             strip: timeline::Strip::default(),
@@ -701,7 +716,7 @@ impl Editor {
             (Key::Char('X') | Key::Delete, _) => self.delete(),
             (Key::Char('A'), _) => self.select_all(),
             (Key::Char('Q'), _) => self.toggle_split(),
-            (Key::Char('N'), _) => self.toggle_nodes(),
+            (Key::Char('N'), _) => self.toggle_nodes(shift as u32),
             (Key::Char('V'), _) => self.is_live = !self.is_live,
             (Key::Char('F') | Key::Home, _) => self.focus(),
             (Key::F12, _) => return Some(Request::ExportImage),
@@ -1918,8 +1933,14 @@ impl Editor {
             self.live.preparing = live && !self.live.ready(scene);
         }
         // Mover el ratón por la interfaz no debe costar un dibujo de la escena.
+        // Sin composición da igual en qué fotograma esté lo que no se mueve.
+        let nodes = &scene.timeline.steps_at(self.now() as f32)[..];
+        let frame = if nodes.is_empty() { 0 } else { self.now() };
+        let stage = crate::montage::Stage::within((vw, vh), self.strip.size());
         let show = Shown {
             scene: scene.clone(),
+            frame,
+            stage,
             selected: self.document.selected(),
             camera,
             size: (vw, vh),
@@ -1928,8 +1949,11 @@ impl Editor {
             shaped: self.shaped(),
         };
         let mut elapsed = None;
+        let sight = Sight { frame, camera, size: (vw, vh), stage, fine: if live { 0 } else { 2 } };
         if live && !self.live.preparing {
-            again = self.live.update(scene, camera, vw, vh, &mut self.view);
+            self.live.stale |= self.guests.update(scene, nodes, sight, &self.pool);
+            let steps = Steps { nodes, frame, guests: self.guests.list() };
+            again = self.live.update(scene, steps, camera, (vw, vh), &mut self.view);
             self.shown = None;
         } else if let Some((_, time)) = self.shown.as_ref().filter(|(s, _)| *s == show) {
             elapsed = Some(*time);
@@ -1961,14 +1985,21 @@ impl Editor {
                 list[i].highlighted = if modified { &[] } else { edit.highlighted() };
             }
             let options = Options { grid: true, ..Default::default() };
+            self.renderer.far = (!working && needs_depth(nodes)).then(|| self.renderer.far.take().unwrap_or_default());
             self.renderer.render_edited(&list, wires.as_ref(), &camera, options, &mut self.view);
             // Al modelar o esculpir hacen falta los colores tal cual.
             if !working {
-                edilpir_kernels::render::finish_view(&self.pool, &scene.world.lens, vw, vh, self.view.pixels_mut());
+                self.guests.update(scene, nodes, sight, &self.pool);
+                let steps = Steps { nodes, frame, guests: self.guests.list() };
+                let depth = self.renderer.far.as_ref().map(|z| Depth { z, near: camera.near, tan_half_fov: camera.tan_half_fov });
+                finish_view(&self.pool, &scene.world.lens, steps, depth, (vw, vh), self.view.pixels_mut());
             }
             self.live.stale |= main;
             let time = start.elapsed().as_secs_f32() * 1e3;
             self.shown = Some((show, time));
+        }
+        if let Some(problem) = self.guests.problem() {
+            self.message = problem.to_owned();
         }
         (again, elapsed.unwrap_or_else(|| start.elapsed().as_secs_f32() * 1e3))
     }
@@ -2025,9 +2056,16 @@ impl Live {
 
     /// Avanza el render y actualiza `image` cuando hay algo mejor que mostrar.
     /// Devuelve si queda trabajo.
-    fn update(&mut self, scene: &Scene, camera: Camera, w: usize, h: usize, image: &mut Image) -> bool {
+    fn update(&mut self, scene: &Scene, steps: Steps, camera: Camera, (w, h): (usize, usize), image: &mut Image) -> bool {
         let view = Some((camera, w, h));
         let mut new_scene = self.scene.as_ref() != Some(scene);
+        // La composición también se hace al final.
+        if self.stale || self.frame != steps.frame || self.nodes != steps.nodes {
+            self.tracer.set_steps(steps);
+            self.frame = steps.frame;
+            self.nodes = steps.nodes.to_vec();
+            self.stale = true;
+        }
         if let Some(old) = self.scene.as_mut().filter(|_| new_scene) {
             // El acabado se aplica al final: no hace falta empezar de nuevo.
             let (before, now) = (old.world.lens, scene.world.lens);
@@ -3426,6 +3464,160 @@ mod tests {
     }
 
     #[test]
+    fn composition_nodes_are_keyed_and_show_clips_and_objects() {
+        let mut e = editor();
+        e.side.width = 14.0;
+        let id = e.document.scene.objects[0].id;
+        e.document.scene.add_clip(edilpir_scene::Clip::card([1.0, 0.0, 0.0], 0, 50)).unwrap();
+        e.document.scene.timeline.clips[0].blend = 4;
+        press(&mut e, Key::Char('N'));
+        frame(&mut e);
+        tap(&mut e, "Composición", 0);
+        let light = |e: &mut Editor| {
+            frame(e);
+            e.view.pixels().iter().map(|p| (p >> 8 & 255) as u64).sum::<u64>() / e.view.pixels().len() as u64
+        };
+        let values = |e: &Editor, op: u32| e.document.scene.timeline.steps_at(e.now() as f32).iter().find(|n| n.op == op).unwrap().values;
+        // «Tono», con una clave ahora y otra después, al cambiarlo.
+        let plain = light(&mut e);
+        tap(&mut e, "Tono", 0);
+        tap(&mut e, "Clave del nodo", 0);
+        assert!(e.document.scene.timeline.has_moves());
+        e.go_to(20);
+        frame(&mut e);
+        let at = find(&mut e, "Exposición", 0);
+        move_to(&mut e, at);
+        e.event(Event::MouseDown { button: Button::Left, x: at.0, y: at.1, modifiers: Modifiers::default() });
+        frame(&mut e);
+        move_to(&mut e, (at.0 - 100, at.1));
+        frame(&mut e);
+        e.event(Event::MouseUp { button: Button::Left, x: at.0 - 100, y: at.1 });
+        frame(&mut e);
+        let now = values(&e, 5)[0];
+        assert!(now < -1.0, "{now}");
+        let dark = light(&mut e);
+        e.go_to(10);
+        let middle = values(&e, 5)[0];
+        assert!((middle - now / 2.0).abs() < 1e-3, "{middle} {now}");
+        let half = light(&mut e);
+        assert!(dark < half && half < plain, "{dark} {half} {plain}");
+        tap(&mut e, "Clave siguiente", 0);
+        assert_eq!(e.now(), 20);
+        tap(&mut e, "Clave anterior", 0);
+        assert_eq!(e.now(), 0);
+        // Al añadir y quitar otros, cada uno sigue con las suyas.
+        tap(&mut e, "Mosaico", 0);
+        let moves = |e: &Editor| {
+            let t = &e.document.scene.timeline;
+            t.steps().iter().zip(t.moves()).filter(|(_, m)| !m.is_empty()).map(|(n, _)| n.op).collect::<Vec<_>>()
+        };
+        assert_eq!(moves(&e), [5]);
+        tap(&mut e, "Clave del nodo", 0);
+        e.go_to(20);
+        tap(&mut e, "Clave del nodo", 0);
+        assert!(moves(&e).is_empty());
+        e.step_history(true);
+        assert_eq!(moves(&e), [5]);
+        tap(&mut e, "Quitar todos los nodos", 0);
+        assert!(!e.document.scene.timeline.has_moves());
+
+        // Lo del montaje solo está en su nodo, y el objeto elegido, en el suyo.
+        e.go_to(0);
+        frame(&mut e);
+        tap(&mut e, "Montaje", 0);
+        tap(&mut e, "Elegir...", 0);
+        assert_eq!(values(&e, 19)[0], 1.0);
+        e.document.select(Some(id));
+        tap(&mut e, "Un objeto", 0);
+        tap(&mut e, "Usar el elegido", 0);
+        assert_eq!(values(&e, 20)[0], id.0 as f32 + 1.0);
+        frame(&mut e);
+        // La silueta en rojo, sobre la escena.
+        let mut steps = e.document.scene.timeline.steps().to_vec();
+        let at = |op: u32| steps.iter().position(|n| n.op == op).unwrap() as u32;
+        let (scene, clip, object) = (at(1), at(19), at(20));
+        let mut mix = steps[0];
+        (mix.op, mix.mode, mix.links) = (8, 0, [scene, clip, object, u32::MAX, u32::MAX, u32::MAX]);
+        let last = steps.pop().unwrap();
+        steps.push(mix);
+        steps.push(edilpir_scene::Node { links: [3, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], ..last });
+        e.document.scene.timeline.set_steps(&steps).unwrap();
+        let reds = |e: &mut Editor| {
+            frame(e);
+            e.view.pixels().iter().filter(|p| **p >> 16 & 255 > 250 && **p & 0xFFFF == 0).count()
+        };
+        let red = reds(&mut e);
+        assert!(red > 500 && red < e.view.pixels().len() / 2, "{red} de {}", e.view.pixels().len());
+        // En el render, lo mismo.
+        e.is_live = true;
+        for _ in 0..400 {
+            frame(&mut e);
+            if e.live.passes() >= 2 {
+                break;
+            }
+        }
+        let live = reds(&mut e);
+        assert!(live.abs_diff(red) < red / 20, "{live} {red}");
+        e.go_to(60);
+        assert_eq!(reds(&mut e), 0);
+    }
+
+    #[test]
+    fn the_composition_changes_the_view_and_the_render_without_starting_over() {
+        let mut e = editor();
+        e.side.width = 14.0;
+        let light = |e: &Editor| e.view.pixels().iter().map(|p| (p >> 8 & 255) as u64).sum::<u64>() / e.view.pixels().len() as u64;
+        let ops = |e: &Editor| e.document.scene.timeline.steps().iter().map(|n| n.op).collect::<Vec<_>>();
+        // No hace falta tener nada elegido, y se cambia de una lista a la otra.
+        press(&mut e, Key::Char('N'));
+        frame(&mut e);
+        tap(&mut e, "Composición", 0);
+        assert_eq!(e.graph.shown(), 2);
+        frame(&mut e);
+        let before = light(&e);
+        tap(&mut e, "Noche", 0);
+        frame(&mut e);
+        assert_eq!(ops(&e), [1, 5, 14, 17, 0]);
+        assert!(light(&e) < before * 2 / 3, "{} {before}", light(&e));
+        e.step_history(true);
+        frame(&mut e);
+        assert!(ops(&e).is_empty() && light(&e) == before);
+        // Lo que cambia la imagen entra en el camino; una máscara, no.
+        tap(&mut e, "Mosaico", 0);
+        tap(&mut e, "Tono", 0);
+        tap(&mut e, "Contornos", 0);
+        let steps = e.document.scene.timeline.steps().to_vec();
+        assert_eq!(ops(&e), [1, 16, 5, 15, 0]);
+        assert_eq!([steps[1].links[0], steps[2].links[0], steps[3].links[0], steps[4].links[0]], [0, 1, 2, 2]);
+        // Al modelar se ven los colores tal cual.
+        let id = e.document.scene.objects[0].id;
+        e.document.select(Some(id));
+        tap(&mut e, "Noche", 0);
+        press(&mut e, Key::Tab);
+        frame(&mut e);
+        assert!(light(&e) > before * 2 / 3);
+        press(&mut e, Key::Tab);
+        // En el render se hace con lo que ya hay.
+        e.is_live = true;
+        for _ in 0..400 {
+            frame(&mut e);
+            if e.live.passes() >= 4 {
+                break;
+            }
+        }
+        let (passes, dark) = (e.live.passes(), light(&e));
+        assert!(passes >= 4);
+        e.document.scene.timeline.set_steps(&[]).unwrap();
+        frame(&mut e);
+        assert!(e.live.passes() >= passes && light(&e) > dark * 3 / 2, "{dark} {}", light(&e));
+        // Con la tecla se vuelve a los del material, y otra vez los cierra.
+        press(&mut e, Key::Char('N'));
+        assert_eq!(e.graph.shown(), 1);
+        press(&mut e, Key::Char('N'));
+        assert_eq!(e.graph.shown(), 0);
+    }
+
+    #[test]
     fn a_block_of_water_falls_and_takes_the_look_of_water() {
         let mut e = editor();
         e.side.width = 20.0;
@@ -4156,7 +4348,7 @@ mod tests {
         press(&mut e, Key::Escape);
         assert!(e.sequence.is_none() && e.message.starts_with("Cancelado"));
         e.strip.panel.size = 2;
-        for (name, start) in [("vuelta.gif", b"GIF8"), ("vuelta.avi", b"RIFF")] {
+        for (name, start) in [("vuelta.gif", &b"GIF8"[..]), ("vuelta.avi", b"RIFF"), ("vuelta.mp4", b"\0\0\0\x20ftyp")] {
             e.export_sequence(&folder.join(name));
             while e.sequence.is_some() {
                 frame(&mut e);
@@ -4250,10 +4442,70 @@ mod tests {
         let place = corner(&mut e);
         let blue = seen(&mut e, place);
         assert!(blue & 0xFF > 250 && blue >> 8 < 0x0404, "{blue:06x}");
+        // Un vídeo como los de un móvil, con su sonido.
+        e.document.scene.timeline.clips.fill(Default::default());
+        let phone = folder.join("movil.mp4");
+        std::fs::write(&phone, include_bytes!("../../kernels/native/woven.mp4")).unwrap();
+        e.event(Event::FileDropped(phone));
+        assert!(clip(&e, 0).kind() == edilpir_scene::ClipKind::Film && clip(&e, 0).length == 12, "{}", e.message);
+        assert!(!e.document.scene.timeline.sounds[0].is_empty(), "{}", e.message);
+        let red = seen(&mut e, place);
+        assert!(red >> 16 > 200 && red & 0xFF < 60, "{red:06x}");
         std::fs::write(folder.join("Mal.avi"), b"RIFF").unwrap();
         e.add_clip(&folder.join("Mal.avi"));
         assert!(e.message.contains("Mal.avi"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn clips_are_animated_with_keys() {
+        let mut e = editor();
+        press(&mut e, Key::Escape);
+        e.strip.open = true;
+        let title = edilpir_scene::Clip::title("Hola", 10, 41);
+        e.document.scene.add_clip(title).unwrap();
+        e.strip.panel.clip = 1;
+        let clip = |e: &Editor| e.document.scene.timeline.clips[0].clone();
+        e.go_to(10);
+        tap(&mut e, "Clave", 0);
+        assert!(clip(&e).keys.has(10), "{}", e.message);
+        // En otro fotograma, cambiar un valor pone otra clave.
+        e.go_to(40);
+        let at = find(&mut e, "X", 0);
+        drag_from(&mut e, at, (at.0 + 60, at.1));
+        let moved = clip(&e);
+        let far = moved.look(40)[1];
+        assert!(moved.keys.has(40) && far > 0.52 && moved.look(10)[1] == 0.5, "{far}");
+        assert!((moved.look(25)[1] - (0.5 + far) / 2.0).abs() < 0.01);
+        // El paso, y mover la clave por su rombo, y la pieza con ellas.
+        tap(&mut e, "Suave", 0);
+        assert_eq!(clip(&e).keys.ease_at(40).unwrap().1, edilpir_scene::Ease::Linear);
+        let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
+        let x = |f: f32| left + (f / 100.0 * wide as f32).round() as i32;
+        let base = 800 - 24 - 8;
+        drag_from(&mut e, (x(40.0), base), (x(30.0), base));
+        assert!(clip(&e).keys.has(30) && !clip(&e).keys.has(40), "{:?}", clip(&e).keys);
+        drag_from(&mut e, (x(20.0), base - 9), (x(40.0), base - 9));
+        assert_eq!((clip(&e).start, clip(&e).keys.frames().collect::<Vec<_>>()), (30, vec![30, 50]));
+        assert_eq!(clip(&e).look(50)[1], far);
+        // En las curvas se ven las suyas.
+        tap(&mut e, "Curvas", 0);
+        assert_eq!(e.curve().2, 5);
+        tap(&mut e, "Posición", 0);
+        tap(&mut e, "Curvas", 0);
+        // Quitadas todas, se queda como estaba.
+        for f in [30, 50] {
+            e.go_to(f);
+            tap(&mut e, "Clave", 0);
+        }
+        assert!(clip(&e).keys.is_empty() && clip(&e).at[0] == far);
+        // Elegirla de un clic no empieza a escribir en ningún control.
+        e.strip.panel.clip = 0;
+        frame(&mut e);
+        click(&mut e, (x(45.0), base - 9));
+        assert!(e.strip.panel.clip == 1 && !e.input.is_typing(), "{}", e.strip.panel.clip);
+        e.step_history(true);
+        assert!(clip(&e).keys.has(50));
     }
 
     // ---- mapas

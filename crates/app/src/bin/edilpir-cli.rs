@@ -5,6 +5,9 @@ use edilpir_geometry::torus;
 use edilpir_pathtrace::PathTracer;
 use edilpir_raster::{Image, Options, Renderer};
 use edilpir_scene::{Linked, Scene};
+use edilpir::guests::{Guests, Sight};
+use edilpir::montage::Stage;
+use edilpir_kernels::render::Steps;
 use edilpir_kernels::tasks::Pool;
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,7 +17,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Uso:
   edilpir-cli render <salida.png> [archivo] [muestras]   Path tracing a 1920x1080 (64 muestras)
-  edilpir-cli animate <salida> <archivo> [muestras]      Vídeo .avi, animación .gif o carpeta de imágenes (32 muestras)
+  edilpir-cli animate <salida> <archivo> [muestras]      Vídeo .mp4 o .avi, animación .gif o carpeta de imágenes (32 muestras)
   edilpir-cli convert <entrada> <salida>                 De .edil, .glb, .gltf u .obj a .edil, .glb u .obj
   edilpir-cli bench [archivo]                            Mide el rasterizador a 1920x1080
   edilpir-cli bench-render [archivo]                     Mide el path tracer a 1280x720
@@ -98,9 +101,17 @@ fn animate(output: &str, scene: &Scene, samples: &str) -> Result<(), String> {
 fn render(output: &str, scene: &Scene, samples: &str) -> Result<(), String> {
     let samples = count(samples)?;
     let start = Instant::now();
-    let mut tracer = PathTracer::new(Arc::new(Pool::with_all_cores()));
+    let pool = Arc::new(Pool::with_all_cores());
+    let mut tracer = PathTracer::new(pool.clone());
     tracer.set_scene(scene);
-    tracer.set_view(frame_all(scene).camera(), WIDTH, HEIGHT);
+    let (nodes, camera) = (scene.timeline.steps_at(0.0), frame_all(scene).camera());
+    let mut guests = Guests::default();
+    guests.update(scene, &nodes, Sight { frame: 0, camera, size: (WIDTH, HEIGHT), stage: Stage::whole((WIDTH, HEIGHT)), fine: 0 }, &pool);
+    if let Some(problem) = guests.problem() {
+        return Err(problem.to_owned());
+    }
+    tracer.set_steps(Steps { nodes: &nodes, frame: 0, guests: guests.list() });
+    tracer.set_view(camera, WIDTH, HEIGHT);
     while tracer.passes() < samples {
         tracer.advance(Duration::MAX);
     }

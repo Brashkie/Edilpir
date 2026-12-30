@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 /// Tamaños de las imágenes que se exportan, en el orden en que los nombra el núcleo.
 const SIZES: [(usize, usize); 3] = [(1280, 720), (1920, 1080), (640, 360)];
 
+const EASES: [Ease; 3] = [Ease::Smooth, Ease::Linear, Ease::Hold];
+
 /// En lugar de un objeto, se escribe el texto del título elegido.
 pub(super) const TITLE: ObjectId = ObjectId(u32::MAX - 1);
 
@@ -90,7 +92,7 @@ struct Given {
     key_count: usize,
     camera: *const c_void,
     curve: *const c_void,
-    /// Cámara, hueso, objeto, material o mundo.
+    /// Cámara, hueso, objeto, material, mundo o algo del montaje.
     kind: u32,
     both: bool,
     sounds: *const Sound,
@@ -161,6 +163,10 @@ struct Act {
     raise: bool,
     drop: bool,
     write: bool,
+    /// Poner o quitar su clave, cambiar su paso o moverla.
+    key: bool,
+    step: bool,
+    slide: bool,
     which_clip: u32,
     looks: Looks,
 }
@@ -241,7 +247,7 @@ impl Editor {
             return;
         }
         let scene = &self.document.scene;
-        if scene.is_animated() || scene.is_physical() || scene.timeline.has_sound() || scene.timeline.has_clips() {
+        if scene.is_animated() || scene.is_physical() || scene.timeline.has_sound() || scene.timeline.has_clips() || scene.timeline.has_moves() {
             self.strip.playing = Some((Instant::now(), self.now()));
             self.message.clear();
         } else {
@@ -249,13 +255,13 @@ impl Editor {
         }
     }
 
-    /// Añade un WAV que empieza en el fotograma actual.
+    /// Añade un sonido que empieza en el fotograma actual.
     pub fn add_sound(&mut self, path: &std::path::Path) {
         let start = self.now();
         let name = path.file_stem().map_or("Sonido".into(), |n| n.to_string_lossy().into_owned());
         let read = || {
             let data = std::fs::read(path).map_err(|e| e.to_string())?;
-            Sound::new(&name, &edilpir_kernels::sound::read_wav(&data)?, start)
+            Sound::new(&name, &edilpir_kernels::sound::read(&data)?, start)
         };
         self.document.checkpoint();
         match read().and_then(|sound| self.document.scene.add_sound(sound)) {
@@ -288,28 +294,28 @@ impl Editor {
         let name = crate::file_name(path);
         let (start, t) = (self.now(), &self.document.scene.timeline);
         let (fps, length) = (t.fps, t.end.saturating_sub(start).saturating_add(1).min(t.fps * 4));
-        let film = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
+        let film = crate::is_film(path);
         let read = || {
             let data = std::fs::read(path).map_err(|e| e.to_string())?;
             if film {
                 let (clip, reel) = Clip::film(&name, &data, start, fps)?;
                 // Un sonido que no se entiende no impide ver el vídeo.
-                let sound = reel.sound.and_then(|wav| Sound::new(&name, &edilpir_kernels::sound::read_wav(&wav).ok()?, start).ok());
-                Ok((clip, sound))
+                let heard = reel.listen(&data).map(|heard| heard.and_then(|s| Sound::new(&name, &s, start)));
+                Ok((clip, heard))
             } else {
                 Clip::picture(&name, &data, start, length).map(|clip| (clip, None))
             }
         };
         match read() {
-            Ok((clip, sound)) => {
+            Ok((clip, heard)) => {
                 let end = clip.start + clip.length;
                 self.place_clip(clip);
-                if let Some(sound) = sound {
-                    // Si no cabe, el vídeo se queda mudo.
-                    let _ = self.document.scene.add_sound(sound);
-                }
+                let mute = heard.and_then(|s| s.and_then(|s| self.document.scene.add_sound(s)).err());
                 if end > self.document.scene.timeline.end + 1 && film {
                     self.message = format!("«{name}» dura hasta el fotograma {end}: cambia «Final» si lo quieres entero");
+                }
+                if let Some(error) = mute {
+                    self.message = format!("«{name}» se ha quedado mudo: {error}");
                 }
             }
             Err(error) => self.message = format!("{}: {error}", path.display()),
@@ -509,6 +515,16 @@ impl Editor {
         true
     }
 
+    /// Mueve una clave de algo del montaje. Si caería sobre otra, no hace nada.
+    fn shift_clip_key(&mut self, which: usize, from: u32, to: u32) -> bool {
+        let keys = &self.document.scene.timeline.clips[which].keys;
+        if !keys.has(from) || keys.has(to) {
+            return false;
+        }
+        self.begin_change();
+        self.document.scene.timeline.clips[which].keys.shift(from, to)
+    }
+
     /// Si lo que manda tiene claves de movimiento, y si las tiene de material o de luz.
     fn curve_kinds(&self) -> (bool, bool) {
         let scene = &self.document.scene;
@@ -529,6 +545,10 @@ impl Editor {
     /// el material de uno y la luz de la otra.
     pub(super) fn curve(&self) -> (Option<&dyn Curves>, *const c_void, u32) {
         let scene = &self.document.scene;
+        if let Some(i) = self.chosen_clip() {
+            let keys = &scene.timeline.clips[i].keys;
+            return (Some(keys), raw(keys), 5);
+        }
         let object = self.document.selection().map(|id| scene.get(id));
         if self.sees_look() {
             return match object.flatten() {
@@ -546,6 +566,9 @@ impl Editor {
 
     fn change_curve(&mut self, change: impl FnOnce(&mut dyn Curves)) {
         self.begin_change();
+        if let Some(i) = self.chosen_clip() {
+            return change(&mut self.document.scene.timeline.clips[i].keys);
+        }
         let (id, bone, look) = (self.document.selection(), self.posed_bone(), self.sees_look());
         let scene = &mut self.document.scene;
         match (id, bone) {
@@ -605,7 +628,7 @@ impl Editor {
             camera: raw(&scene.timeline.camera),
             curve,
             kind,
-            both: moves && look,
+            both: moves && look && kind != 5,
             sounds: scene.timeline.sounds.as_ptr(),
             clips: scene.timeline.clips.as_ptr(),
             writing: self.shell.naming() == Some(TITLE),
@@ -662,10 +685,42 @@ impl Editor {
             self.write_title(&text);
         } else if act.look {
             self.begin_change();
+            let now = self.now();
             let (clip, l) = (&mut self.document.scene.timeline.clips[which], &act.looks);
+            // Antes de moverlo: son los valores de donde estaba.
+            let [r, g, b] = l.color;
+            clip.set_look([l.opacity, l.at[0], l.at[1], l.size, l.key, r, g, b], now);
+            // Al recortarlo por delante las claves se quedan donde estaban.
+            if l.length == clip.length {
+                clip.move_to(l.start);
+            }
             (clip.start, clip.length, clip.blend) = (l.start, l.length, l.blend);
-            (clip.skip, clip.rise, clip.fall, clip.opacity) = (l.skip, l.rise, l.fall, l.opacity);
-            (clip.at, clip.size, clip.zoom, clip.key, clip.color) = (l.at, l.size, l.zoom, l.key, l.color);
+            (clip.skip, clip.rise, clip.fall, clip.zoom) = (l.skip, l.rise, l.fall, l.zoom);
+        } else if act.key {
+            self.document.checkpoint();
+            let now = self.now();
+            let clip = &mut self.document.scene.timeline.clips[which];
+            let (at, look) = (clip.near(now), clip.look(now));
+            // Sin la última se queda como estaba en ella.
+            if clip.keys.has(at) {
+                clip.keys.remove(at);
+                if clip.keys.is_empty() {
+                    clip.set_look(look, now);
+                }
+                self.message = "Clave quitada".into();
+            } else {
+                clip.keys.set(at, look);
+                self.message = format!("Clave de «{}» en el fotograma {at}", clip.name());
+            }
+        } else if act.step {
+            let now = self.now();
+            self.document.checkpoint();
+            let clip = &mut self.document.scene.timeline.clips[which];
+            if let Some((at, _)) = clip.keys.ease_at(clip.near(now)) {
+                clip.keys.set_ease(at, EASES[act.new_ease as usize]);
+            }
+        } else if act.slide && self.shift_clip_key(which, act.from, act.target) {
+            self.strip.panel.grab.frame = act.target;
         }
         if act.mute {
             self.document.checkpoint();
@@ -693,10 +748,15 @@ impl Editor {
             self.remove_key();
         }
         if act.ease {
-            self.set_ease([Ease::Smooth, Ease::Linear, Ease::Hold][act.new_ease as usize]);
+            self.set_ease(EASES[act.new_ease as usize]);
         }
         let mut frame = act.frame;
-        if act.shift && self.shift_keys(act.camera, act.from, act.target) {
+        let shifted = act.shift
+            && match self.chosen_clip().filter(|_| act.graph) {
+                Some(i) => self.shift_clip_key(i, act.from, act.target),
+                None => self.shift_keys(act.camera, act.from, act.target),
+            };
+        if shifted {
             let panel = &mut self.strip.panel;
             if act.graph {
                 (panel.graph.frame, frame) = (act.target, act.target);
