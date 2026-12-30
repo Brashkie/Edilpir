@@ -4,6 +4,7 @@ pub mod dialogs;
 mod editor;
 pub mod film;
 mod modeling;
+mod montage;
 mod orbit;
 mod png;
 
@@ -22,6 +23,14 @@ use std::sync::{Arc, LazyLock};
 
 pub fn is_project(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("edil"))
+}
+
+pub fn is_sound(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+}
+
+pub fn is_film(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"))
 }
 
 pub fn is_image(path: &Path) -> bool {

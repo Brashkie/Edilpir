@@ -62,6 +62,9 @@ const assembly = struct {
     }
 };
 
+/// Si el procesador tiene AVX2.
+pub const ready = assembly.ready;
+
 /// Avanza cada una `step`, o lo que le quede.
 pub fn advance(d: *Drift) void {
     if (builtin.cpu.arch == .x86_64 and assembly.ready()) return assembly.edilpir_drift(d, &table);

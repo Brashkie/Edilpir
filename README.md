@@ -16,7 +16,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/imagenes/cifras-oscuro.svg">
-  <img src="docs/imagenes/cifras-claro.svg" alt="3.4 MB program, 29 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
+  <img src="docs/imagenes/cifras-claro.svg" alt="3.7 MB program, 29 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
 </picture>
 
 </div>
@@ -32,7 +32,7 @@ Add a cube, repeat it in a wave, type a text, press V. Everything stays editable
 Most 3D software expects a powerful graphics card. Edilpir is designed for the computer you already have.
 
 - **Runs on modest hardware.** Everything is computed by the processor, using all its cores. An office PC with integrated graphics is enough.
-- **Light.** One 3.4 MB file, with nothing to install. It uses 29 MB of RAM with the sample scene open and practically no processor time when idle.
+- **Light.** One 3.7 MB file, with nothing to install. It uses 29 MB of RAM with the sample scene open and practically no processor time when idle.
 - **Complete in one place.** Model, sculpt, pose, simulate, animate and render without switching programs.
 - **Its own work, end to end.** The renderer, the physics, the interface, the icons, the file readers and even the video encoder are written from scratch.
 - **Free.** Open source under the GPL.
@@ -73,8 +73,19 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 <td><img src="docs/imagenes/choques.png" alt="Snow resting on a cube and a ring, next to a ball of fur in the wind"><br><b>Collisions and wind</b><br>Particles land on your objects, even moving ones, and hair bends with the wind.</td>
 </tr>
 <tr>
+<td><img src="docs/imagenes/video-agua.gif" alt="Video: a block of water collapses into a glass tank and lifts an orange cube, a yellow ball and a green cube"><br><b>Liquids</b><br>Water, honey or a running tap. It fills what holds it and floats what is lighter.</td>
+<td><img src="docs/imagenes/sonido.png" alt="The timeline with two sounds drawn as waves, one of them selected"><br><b>Sound</b><br>Drop a recording on the timeline, trim it, fade it, and export the video with it.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/video-clones.gif" alt="Video: hundreds of blue and orange cubes rain on three chrome rings that rise and fall, bounce and pile up on the floor"><br><b>Clones that collide</b><br>Repeat one cube 576 times, press Space, and each copy falls, bounces and piles up on its own.</td>
+<td><img src="docs/imagenes/video-lona.gif" alt="Video: a block of water drops onto an orange canvas held by four posts, which sags, splashes and holds the water with a yellow cube floating in it"><br><b>Water meets cloth</b><br>A canvas sags under the water it holds, and a sheet dropped on a pool floats and drifts with it.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/video-montaje.gif" alt="Video: a title and a logo appear over cubes falling through a chrome ring, with a second view in a corner and a fade to black"><br><b>Titles and video editing</b><br>Put images, videos, titles and fades over the scene, and export the finished clip.</td>
 <td><img src="docs/imagenes/buscador.png" alt="Search box with matching actions"><br><b>Find any action</b><br>Press F3 and type what you want to do.</td>
-<td><img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset"><br><b>Realistic light</b><br>Area lamps, metal, glass and a physical sky. Rendered at 1920×860 in about two minutes.</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset"><br><b>Realistic light</b><br>Area lamps, metal, glass and a physical sky. Rendered at 1920×860 in about two minutes.</td>
 </tr>
 </table>
 
@@ -84,12 +95,13 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 |---|---|
 | **Modeling** | Vertices, edges and faces; extrude, inset, bevel, loop cut, knife; join, subtract and intersect solids, for good or keeping every piece movable |
 | **Modifiers** | Mirror, round corners, smooth, thickness, twist, taper and bend, noise relief, array, ring |
-| **Clones** | Up to 20,000 copies of any object in a grid, a ring, a spiral, along a curve or over another object; step, random, wave, appearance and field effects, all animated without keys |
+| **Clones** | Up to 20,000 copies of any object in a grid, a ring, a spiral, along a curve or over another object; step, random, wave, appearance and field effects, all animated without keys; every copy can fall and collide on its own |
 | **Curves** | Tubes, ribbons, lathed vases and thick profiles from points you drag; send any object, the camera or a row of clones along them |
 | **3D text** | Solid letters from a font in your system, with thickness, bevel and spacing; the text stays editable |
 | **Sculpting** | Inflate, smooth, grab, flatten, pinch, add layers and carve creases, with symmetry and dynamic detail |
-| **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves; export as video (`.avi`), animated `.gif` or an image sequence |
-| **Physics** | Break any solid into bricks, chunks or splinters that hold until something hits them; cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind |
+| **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves for all of them; sound you can trim, split and fade on the timeline; export as video with sound (`.avi`), animated `.gif` or an image sequence |
+| **Video editing** | Images, videos, titles and plain colors over the scene: move, trim, split and stack them on the timeline; fades, slow zoom, four blend modes and background removal |
+| **Physics** | Break any solid into bricks, chunks or splinters that hold until something hits them; cloth that collides with itself, rigid bodies, animated obstacles, gravity and wind; liquids of any thickness that pour, fill, splash in the wind, carry floating objects and weigh down cloth |
 | **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; nodes, with ready-made wood, marble, rust, brick, stone and leather; UV editor |
 | **Hair** | Up to 200,000 hairs per object, on all of it or on chosen faces; weight, clumps, curls, sway and wind, root and tip colors; brushes to comb, cut, lengthen and lift |
 | **Particles** | Fire, smoke, sparks, rain, snow, confetti or copies of any object; wind, swirl, bounce, collisions with still or moving objects, glow that lights the scene |
@@ -106,7 +118,9 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | `.obj` with materials | ✓ | ✓ |
 | `.png` image | ✓ | ✓ |
 | `.jpg` image | ✓ | |
-| `.avi` and `.gif` video | | ✓ |
+| `.wav` sound | ✓ | ✓ |
+| `.avi` video | ✓ (Motion JPEG) | ✓ |
+| `.gif` video | | ✓ |
 
 ## Performance
 
@@ -175,7 +189,7 @@ You can repeat the measurements on your computer with the [benchmarks](docs/GUID
 **You need**
 
 - 64-bit Windows; Edilpir is developed and tested on Windows 11.
-- Or 64-bit Linux, as an early preview: it builds, and its window code passes its tests against a simulated display, but it has not run on a real Linux desktop yet. It needs X11, or Wayland with XWayland, and at least one TrueType font installed. Reports are welcome.
+- Or 64-bit Linux, as an early preview: every version is built and tested automatically on Linux, with the real window open on a virtual display, but nobody has reported using it on a real desktop yet. It needs X11, or Wayland with XWayland, and at least one TrueType font installed. Reports are welcome.
 - Any 64-bit Intel or AMD processor. If it supports AVX2, Edilpir uses it automatically.
 - No graphics card.
 
@@ -193,7 +207,7 @@ To open a project or a model directly, add its path:
 cargo run --release --bin edilpir -- scene.edil
 ```
 
-You can also drag projects, models and images onto the window.
+You can also drag projects, models, images, videos and sounds onto the window.
 
 **First steps**
 
@@ -219,13 +233,16 @@ Version 0.2, in development. It already covers the whole path from an empty scen
 - [x] Hair that sways and follows the wind
 - [x] Materials, material nodes, UVs, sky and path tracing
 - [x] Animation, skeletons and physics
-- [x] Clones with effects, and 3D text
+- [x] Clones with effects that fall and collide, and 3D text
 - [x] Curves, and objects that break into pieces
 - [x] Depth of field, image finish and animated materials
-- [x] Video export
+- [x] Liquids that carry floating objects and weigh down cloth
+- [x] Video export, with sound
 - [x] glTF and OBJ exchange
 - [x] Window on Linux (early preview)
 - [ ] Linux tested on real desktops
+- [x] Video editing: clips, titles, fades and blending
+- [ ] Compositing with nodes
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
 
@@ -236,7 +253,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-Every push is set up to be built and tested on Windows and Linux. On Linux, the tests also open the real window on a virtual display and keep a screenshot of it.
+Every push is built and tested on Windows and Linux. On Linux, the tests also open the real window on a virtual display and keep a screenshot of it.
 
 - [BUILDING.txt](docs/BUILDING.txt): what you need to build Edilpir, and the optional checking tools.
 - [EDILPIR.md](docs/EDILPIR.md): design decisions and plan, in Spanish.

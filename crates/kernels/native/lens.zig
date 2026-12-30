@@ -83,6 +83,27 @@ pub const Finish = struct {
 
     /// Lleva a `out` lo que hay en `image`.
     pub fn run(f: *Finish, pool: *tasks.Pool, wanted: Lens, exposure: f32, width: usize, height: usize, out: [*]u32) void {
+        f.apply(pool, wanted, exposure, width, height, .{ .light = f.image.ptr }, out);
+    }
+
+    /// Lo mismo sobre una imagen que ya está hecha. La luz se deduce de cada color.
+    pub fn retouch(pool: *tasks.Pool, lens: Lens, width: usize, height: usize, image: [*]u32) void {
+        var table: [256]f32 = undefined;
+        for (&table, 0..) |*light, code| {
+            var low: f32 = 0;
+            var high: f32 = whitest;
+            for (0..24) |_| {
+                const middle = (low + high) / 2;
+                if (Grade.shown(all4(middle))[0] * 255 < @as(f32, @floatFromInt(code))) low = middle else high = middle;
+            }
+            light.* = high;
+        }
+        var f: Finish = .{};
+        defer f.free();
+        f.apply(pool, lens, 1, width, height, .{ .codes = .{ .image = image, .table = &table } }, image);
+    }
+
+    fn apply(f: *Finish, pool: *tasks.Pool, wanted: Lens, exposure: f32, width: usize, height: usize, source: Source, out: [*]u32) void {
         const lens = wanted.clean();
         var all: [levels]Level = @splat(.{});
         var count: usize = 0;
@@ -100,7 +121,7 @@ pub const Finish = struct {
             for (0..count) |k| {
                 const big: Level = if (k == 0) .{ .w = width, .h = height } else all[k - 1];
                 const c: Shrink = .{
-                    .in = if (k == 0) f.image.ptr else f.glow.ptr + big.from,
+                    .in = if (k == 0) source else .{ .light = f.glow.ptr + big.from },
                     .out = f.glow.ptr + all[k].from,
                     .big = big,
                     .small = all[k],
@@ -117,7 +138,7 @@ pub const Finish = struct {
         }
         const c: Grade = .{
             .lens = lens,
-            .image = f.image.ptr,
+            .image = source,
             .glow = if (count > 0) f.glow.ptr else null,
             .small = all[0],
             .strength = lens.bloom / @as(f32, @floatFromInt(@max(count, 1))),
@@ -127,6 +148,25 @@ pub const Finish = struct {
             .out = out,
         };
         tasks.split(pool, height, 8, c, Grade.part);
+    }
+};
+
+/// La luz con la que `shown` llega al blanco.
+const whitest = 12.1;
+
+/// De dónde sale la luz de cada píxel.
+const Source = union(enum) {
+    light: [*]const Dot,
+    codes: struct { image: [*]const u32, table: *const [256]f32 },
+
+    inline fn at(s: Source, i: usize) F {
+        switch (s) {
+            .light => |light| return light[i],
+            .codes => |c| {
+                const p = c.image[i];
+                return .{ c.table[p >> 16 & 255], c.table[p >> 8 & 255], c.table[p & 255], 0 };
+            },
+        }
     }
 };
 
@@ -142,7 +182,7 @@ inline fn luma(c: F) f32 {
 
 /// Reduce a la mitad con un filtro suave de cuatro por cuatro.
 const Shrink = struct {
-    in: [*]const Dot,
+    in: Source,
     out: [*]Dot,
     big: Level,
     small: Level,
@@ -153,12 +193,12 @@ const Shrink = struct {
 
     fn part(s: Shrink, _: usize, from: usize, to: usize) void {
         for (from..to) |y| {
-            var rows: [4][*]const Dot = undefined;
-            for (&rows, 0..) |*row, i| row.* = s.in + @min((2 * y + i) -| 1, s.big.h - 1) * s.big.w;
+            var rows: [4]usize = undefined;
+            for (&rows, 0..) |*row, i| row.* = @min((2 * y + i) -| 1, s.big.h - 1) * s.big.w;
             for (s.out[y * s.small.w ..][0..s.small.w], 0..) |*out, x| {
                 var sum: F = all4(0);
                 for (rows, weights) |row, wy| for (weights, 0..) |wx, i| {
-                    var c: F = row[@min((2 * x + i) -| 1, s.big.w - 1)];
+                    var c: F = s.in.at(row + @min((2 * x + i) -| 1, s.big.w - 1));
                     if (s.gain != 0) c = bright(c * all4(s.gain));
                     sum += c * all4(wx * wy);
                 };
@@ -198,7 +238,7 @@ const Add = struct {
 
 const Grade = struct {
     lens: Lens,
-    image: [*]const Dot,
+    image: Source,
     glow: ?[*]const Dot,
     small: Level,
     strength: f32,
@@ -219,7 +259,7 @@ const Grade = struct {
         for (from..to) |y| {
             const dy = @as(f32, @floatFromInt(y)) + 0.5 - cy;
             for (0..g.w) |x| {
-                var c = @as(F, g.image[y * g.w + x]) * gain;
+                var c = g.image.at(y * g.w + x) * gain;
                 // El resplandor ya lleva la exposición.
                 if (g.glow) |glow| c += enlarged(glow, g.small, x, y) * tint * all4(g.strength);
                 const dx = @as(f32, @floatFromInt(x)) + 0.5 - cx;
@@ -280,6 +320,16 @@ test "el acabado hace lo que dice y no se sale en tamaños raros" {
         try testing.expect(out[0] >> 16 > out[0] & 255);
         f.run(pool, .{ .vignette = 1 }, 1, w, h, out.ptr);
         try testing.expect(out[0] & 255 <= out[h / 2 * w + w / 2] & 255);
+        // Una imagen hecha se queda como estaba, o casi, si no se le pide nada.
+        for (out, 0..) |*p, i| p.* = @intCast((i * 2654435761) & 0xFFFFFF);
+        const before = try testing.allocator.dupe(u32, out);
+        defer testing.allocator.free(before);
+        Finish.retouch(pool, .{}, w, h, out.ptr);
+        for (out, before) |p, q| for ([_]u5{ 0, 8, 16 }) |s| {
+            try testing.expect(@abs(@as(i32, @intCast(p >> s & 255)) - @as(i32, @intCast(q >> s & 255))) <= 1);
+        };
+        Finish.retouch(pool, .{ .saturation = -1, .bloom = 0.5 }, w, h, out.ptr);
+        for (out) |p| try testing.expect(p & 255 == p >> 16);
         // Un punto que deslumbra se extiende, y menos cuanto más lejos.
         if (w < 64) continue;
         light[h / 2 * w + w / 2] = .{ 60, 60, 60, 0 };

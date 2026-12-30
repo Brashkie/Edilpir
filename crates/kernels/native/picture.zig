@@ -298,12 +298,14 @@ fn dynamic(bits: *Bits, literals: *Huffman, distances: *Huffman, report: *Report
 
 const signature = "\x89PNG\r\n\x1a\n";
 
-fn readPng(a: Allocator, data: []const u8, report: *Report) Failure!Image {
+/// Con `clear`, en lugar de 255 va la opacidad de cada píxel.
+fn readPng(a: Allocator, data: []const u8, clear: bool, report: *Report) Failure!Image {
     const cut = "PNG incompleto";
     if (!std.mem.startsWith(u8, data, signature)) return report.say("no es una imagen PNG ni JPEG");
     var rest = data[signature.len..];
     var header: ?[]const u8 = null;
     var palette: []const u8 = &.{};
+    var opacity: []const u8 = &.{};
     var packed_data: std.ArrayListUnmanaged(u8) = .{};
     while (true) {
         if (rest.len < 12) return report.say(cut);
@@ -321,6 +323,8 @@ fn readPng(a: Allocator, data: []const u8, report: *Report) Failure!Image {
             header = own;
         } else if (std.mem.eql(u8, kind, "PLTE")) {
             palette = own[0 .. own.len / 3 * 3];
+        } else if (std.mem.eql(u8, kind, "tRNS")) {
+            opacity = own;
         } else if (std.mem.eql(u8, kind, "IDAT")) {
             try packed_data.appendSlice(a, own);
         } else if (std.mem.eql(u8, kind, "IEND")) break;
@@ -402,6 +406,18 @@ fn readPng(a: Allocator, data: []const u8, report: *Report) Failure!Image {
                 else
                     rgb(line[at * 2], line[at * 2 + 2], line[at * 2 + 4]),
             };
+            if (!clear) continue;
+            const wide = depth / 8;
+            const own: u8 = switch (color) {
+                4 => line[(at + 1) * wide],
+                6 => line[(at + 3) * wide],
+                3 => blk: {
+                    const i = line[at * depth / 8] >> @intCast(8 - depth - at * depth % 8) & @as(u8, @intCast((@as(u16, 1) << @intCast(depth)) - 1));
+                    break :blk if (i < opacity.len) opacity[i] else 255;
+                },
+                else => 255,
+            };
+            o.* = o.* & 0xFF_FFFF | @as(u32, own) << 24;
         }
     }
     return .{ .width = width, .height = height, .pixels = pixels };
@@ -475,7 +491,7 @@ fn writePng(a: Allocator, width: usize, height: usize, pixels: []const u32) Allo
 
 // ------------------------------------------------------------- reducciones
 
-fn half(a: Allocator, image: Image) Allocator.Error!Image {
+pub fn half(a: Allocator, image: Image) Allocator.Error!Image {
     const w = @max(image.width / 2, 1);
     const h = @max(image.height / 2, 1);
     const out = try a.alloc(u32, w * h);
@@ -545,9 +561,9 @@ pub export fn edilpir_files_release(own: *Arena) void {
     std.heap.page_allocator.destroy(own);
 }
 
-const Level = extern struct { pixels: [*]const u32, width: u32, height: u32 };
+pub const Level = extern struct { pixels: [*]const u32, width: u32, height: u32 };
 
-const Opened = extern struct {
+pub const Opened = extern struct {
     /// La imagen y sus reducciones a la mitad, hasta 1x1.
     levels: [26]Level,
     /// Cero si no se ha podido leer o, al pedir relieve, si no hay que convertir.
@@ -579,10 +595,14 @@ fn present(a: Allocator, image: Image, out: *Opened) Allocator.Error!void {
     }
 }
 
-fn open(a: Allocator, data: []const u8, out: *Opened, report: *Report) Failure!void {
+/// Lee un PNG o un JPEG, según su contenido.
+pub fn read(a: Allocator, data: []const u8, clear: bool, report: *Report) Failure!Image {
     const is_jpeg = std.mem.startsWith(u8, data, &.{ 0xFF, 0xD8 });
-    const image = if (is_jpeg) try jpeg.read(a, data, report) else try readPng(a, data, report);
-    try present(a, image, out);
+    return if (is_jpeg) jpeg.read(a, data, report) else readPng(a, data, clear, report);
+}
+
+fn open(a: Allocator, data: []const u8, out: *Opened, report: *Report) Failure!void {
+    try present(a, try read(a, data, false, report), out);
 }
 
 /// Lee un PNG o un JPEG, según su contenido. Nulo si no hay memoria.
@@ -732,15 +752,15 @@ test "tipos y filtros de PNG" {
     // Paleta de 2 bits: índices 0, 1, 2.
     var file = try testPng(a, .{ 3, 1 }, 2, 3, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, &.{ 0, 0b0001_1000 });
     const colors = [3]u32{ rgb(1, 2, 3), rgb(4, 5, 6), rgb(7, 8, 9) };
-    try testing.expectEqualSlices(u32, &colors, (try readPng(a, file, &report)).pixels);
+    try testing.expectEqualSlices(u32, &colors, (try readPng(a, file, false, &report)).pixels);
     // Gris con los filtros izquierda, arriba, media y Paeth.
     file = try testPng(a, .{ 2, 4 }, 8, 0, "", &.{ 1, 10, 5, 2, 1, 1, 3, 5, 5, 4, 1, 1 });
-    for ([8]u8{ 10, 15, 11, 16, 10, 18, 11, 19 }, (try readPng(a, file, &report)).pixels) |v, p| {
+    for ([8]u8{ 10, 15, 11, 16, 10, 18, 11, 19 }, (try readPng(a, file, false, &report)).pixels) |v, p| {
         try testing.expectEqual(rgb(v, v, v), p);
     }
     // Gris de 1 bit y de 16.
     file = try testPng(a, .{ 2, 1 }, 1, 0, "", &.{ 0, 0b0100_0000 });
-    try testing.expectEqualSlices(u32, &.{ rgb(0, 0, 0), rgb(255, 255, 255) }, (try readPng(a, file, &report)).pixels);
+    try testing.expectEqualSlices(u32, &.{ rgb(0, 0, 0), rgb(255, 255, 255) }, (try readPng(a, file, false, &report)).pixels);
     file = try testPng(a, .{ 1, 1 }, 16, 0, "", &.{ 0, 200, 9 });
-    try testing.expectEqual(rgb(200, 200, 200), (try readPng(a, file, &report)).pixels[0]);
+    try testing.expectEqual(rgb(200, 200, 200), (try readPng(a, file, false, &report)).pixels[0]);
 }

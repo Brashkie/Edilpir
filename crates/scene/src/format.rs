@@ -6,6 +6,9 @@ use crate::{
     Bone, Curves, Ease, Material, Maps, Object, ObjectId, Pattern, Scene, Shared, Side, Sky, Texture, Timeline, Track,
     Lens, Transform, World,
 };
+use crate::montage::{Clip, ClipKind};
+use crate::sound::Sound;
+use crate::store::Samples;
 use edilpir_geometry::{Faces, Mesh, Modifiers};
 use edilpir_kernels::files::{self, NONE, Project, Slope};
 use edilpir_math::Vec3;
@@ -209,6 +212,39 @@ fn encode(scene: &Scene) -> Vec<u8> {
     let camera = Keys::new(&scene.timeline.camera);
     let weather = Keys::new(&scene.timeline.weather);
     let w = &scene.world;
+    let sounds: Vec<files::Sound> = scene
+        .timeline
+        .sounds
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| files::Sound {
+            name: s.name.as_bytes().into(),
+            samples: s.samples[..].into(),
+            channels: s.channels,
+            rate: s.rate,
+            start: s.start,
+            volume: s.volume,
+            cut: [s.skip, s.keep, s.rise, s.fall],
+        })
+        .collect();
+    let clips: Vec<files::Clip> = scene
+        .timeline
+        .clips
+        .iter()
+        .filter(|c| !c.is_empty())
+        .map(|c| files::Clip {
+            name: c.name.as_bytes().into(),
+            data: c.data[..].into(),
+            kind: c.kind as u32,
+            start: c.start,
+            length: c.length,
+            blend: c.blend,
+            values: [
+                c.skip, c.rise, c.fall, c.whole, c.opacity, c.at[0], c.at[1], c.size, c.zoom, c.key, c.color[0], c.color[1],
+                c.color[2],
+            ],
+        })
+        .collect();
     files::write_project(&Project {
         meshes: meshes[..].into(),
         images: images[..].into(),
@@ -223,6 +259,8 @@ fn encode(scene: &Scene) -> Vec<u8> {
         world: [w.sun_azimuth, w.sun_elevation, w.sun_strength, w.sky_strength],
         forces: [w.gravity, w.wind, w.wind_azimuth],
         lens: w.lens.to_array(),
+        sounds: sounds[..].into(),
+        clips: clips[..].into(),
     })
 }
 
@@ -362,7 +400,35 @@ fn build(p: &Project) -> Result<Scene, String> {
         }
         scene.objects.push(object);
     }
-    scene.timeline = Timeline { end: p.end, fps: p.fps, camera: track(&p.camera), weather: track(&p.weather) };
+    scene.timeline =
+        Timeline { end: p.end, fps: p.fps, camera: track(&p.camera), weather: track(&p.weather), ..Timeline::default() };
+    for (to, s) in scene.timeline.sounds.iter_mut().zip(p.sounds.iter()) {
+        let samples = Samples::from(&s.samples[..]);
+        let [skip, keep, rise, fall] = s.cut;
+        let name = text(&s.name)[..].into();
+        *to = Sound { name, samples, channels: s.channels, rate: s.rate, start: s.start, volume: s.volume, skip, keep, rise, fall };
+    }
+    for (to, c) in scene.timeline.clips.iter_mut().zip(p.clips.iter()) {
+        let [skip, rise, fall, whole, opacity, x, y, size, zoom, key, r, g, b] = c.values;
+        *to = Clip {
+            name: text(&c.name)[..].into(),
+            data: c.data[..].into(),
+            kind: [ClipKind::Picture, ClipKind::Film, ClipKind::Title, ClipKind::Card][(c.kind as usize).clamp(1, 4) - 1],
+            start: c.start,
+            length: c.length,
+            blend: c.blend,
+            skip,
+            rise,
+            fall,
+            whole,
+            opacity,
+            at: [x, y],
+            size,
+            zoom,
+            key,
+            color: [r, g, b],
+        };
+    }
     let [sun_azimuth, sun_elevation, sun_strength, sky_strength] = p.world;
     let sky = if p.air != 0 { Sky::Air } else { Sky::Plain };
     let [gravity, wind, wind_azimuth] = p.forces;

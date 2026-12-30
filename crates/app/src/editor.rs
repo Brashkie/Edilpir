@@ -21,7 +21,7 @@ pub use sequence::Sequence;
 mod links;
 use crate::orbit::native;
 use crate::modeling::{EditState, Mode, Selection, Viewpoint};
-use crate::{Orbit, file_name, instances, is_image, is_project, load_texture, project};
+use crate::{Orbit, file_name, instances, is_film, is_image, is_project, is_sound, load_texture, project};
 use edilpir_geometry::{Crossing, Edge, EditMesh, Mesh, Solid, edge};
 use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{center, Drag, Motion, MotionKind, Tool};
@@ -63,6 +63,10 @@ pub enum Request {
     ExportModel,
     /// Elegir dónde guardar la animación, imagen a imagen.
     ExportSequence,
+    /// Elegir un sonido para la animación.
+    OpenSound,
+    /// Elegir una imagen o un vídeo para el montaje.
+    OpenClip,
     /// Elegir una imagen para el material.
     OpenTexture(Slot),
     Close,
@@ -187,6 +191,10 @@ pub struct Editor {
     is_live: bool,
     font: Font,
     view: Image,
+    /// Lo que se pone encima de la escena, y la vista con ello.
+    montage: crate::montage::Montage,
+    mounted: Image,
+    is_mounted: bool,
     frame: Vec<u32>,
     area: Rect,
     panes: panes::Panes,
@@ -204,6 +212,10 @@ pub struct Editor {
     skeleton: Option<skeleton::Skeleton>,
     joints: skeleton::Settings,
     strip: timeline::Strip,
+    /// Lo que está sonando mientras se reproduce.
+    player: Option<edilpir_platform::Player>,
+    /// Los sonidos que se mezclaron para ello.
+    heard: [edilpir_scene::Sound; edilpir_scene::MOST_SOUNDS],
     graph: nodes::Graph,
     physics: physics::State,
     links: links::State,
@@ -279,7 +291,12 @@ impl Editor {
             curves: curves::State::default(),
             skeleton: None,
             joints: skeleton::Settings::default(),
+            montage: Default::default(),
+            mounted: Image::default(),
+            is_mounted: false,
             strip: timeline::Strip::default(),
+            player: None,
+            heard: Default::default(),
             graph: nodes::Graph::default(),
             physics: physics::State::default(),
             links: links::State::default(),
@@ -425,7 +442,12 @@ impl Editor {
                 }
             }
             Event::FileDropped(path) if is_project(&path) => return Some(Request::OpenPath(path)),
+            // Con la animación a la vista y nada elegido, una imagen es para el montaje.
+            Event::FileDropped(path) if is_film(&path) || (is_image(&path) && self.strip.open && self.document.selected().is_empty()) => {
+                self.add_clip(&path)
+            }
             Event::FileDropped(path) if is_image(&path) => self.set_texture(&path, Slot::Color),
+            Event::FileDropped(path) if is_sound(&path) => self.add_sound(&path),
             Event::FileDropped(path) => self.import(&path),
             Event::CloseRequested => return Some(Request::Close),
             Event::Redraw => {}
@@ -827,6 +849,9 @@ impl Editor {
         let Some(id) = self.shell.naming() else { return };
         let name = self.shell.words.trim().to_owned();
         self.shell.name(None);
+        if id == timeline::TITLE {
+            return self.finish_title(&name);
+        }
         if !name.is_empty() && self.document.scene.get(id).is_some_and(|o| *o.name != *name) {
             self.document.checkpoint();
             let Some(object) = self.document.scene.get_mut(id) else { return };
@@ -1726,7 +1751,7 @@ impl Editor {
         let (top, left, bottom) = (px(32.0), px(42.0), px(24.0));
         let right = ((self.side.width * px(17.0) as f32).round() as i32).clamp(0, (w - left).max(0));
         let strip = if self.strip.open {
-            timeline::height(&self.font, px(4.0), self.strip.panel.graph.open)
+            timeline::height(&self.font, px(4.0), self.strip.panel.graph.open, self.chosen_clip().is_some(), &self.document.scene.timeline)
         } else if self.graph.open {
             nodes::height(&self.font, px(4.0)).min((h - top - bottom) * 2 / 3).max(0)
         } else {
@@ -1761,7 +1786,11 @@ impl Editor {
             again |= more;
             elapsed += time;
             let (r, vw) = (e.area, e.area.w as usize);
-            for (y, row) in e.view.pixels().chunks(vw.max(1)).enumerate() {
+            if !e.panes.is_side() {
+                e.mount();
+            }
+            let view = if e.is_mounted && !e.panes.is_side() { &e.mounted } else { &e.view };
+            for (y, row) in view.pixels().chunks(vw.max(1)).enumerate() {
                 let to = (r.y as usize + y) * width + r.x as usize;
                 e.frame[to..to + vw].copy_from_slice(row);
             }
@@ -1858,6 +1887,23 @@ impl Editor {
         }
     }
 
+    /// Pone el montaje encima de la vista principal, sin cambiarla.
+    fn mount(&mut self) {
+        self.is_mounted = self.shows_montage() && self.sequence.is_none();
+        if !self.is_mounted {
+            return;
+        }
+        let size = (self.view.width(), self.view.height());
+        self.mounted.resize(size.0, size.1);
+        self.mounted.pixels_mut().copy_from_slice(self.view.pixels());
+        let stage = crate::montage::Stage::within(size, self.strip.size());
+        let frame = self.now();
+        self.montage.draw(&self.document.scene.timeline, frame, stage, &self.pool, &mut self.mounted);
+        if let Some(problem) = self.montage.problem() {
+            self.message = problem.to_owned();
+        }
+    }
+
     /// Pone al día la imagen de la vista activa. Devuelve si le queda trabajo y lo que
     /// se tardó en dibujar lo que enseña.
     fn draw_view(&mut self, scene: &Scene, exporting: bool) -> (bool, f32) {
@@ -1916,6 +1962,10 @@ impl Editor {
             }
             let options = Options { grid: true, ..Default::default() };
             self.renderer.render_edited(&list, wires.as_ref(), &camera, options, &mut self.view);
+            // Al modelar o esculpir hacen falta los colores tal cual.
+            if !working {
+                edilpir_kernels::render::finish_view(&self.pool, &scene.world.lens, vw, vh, self.view.pixels_mut());
+            }
             self.live.stale |= main;
             let time = start.elapsed().as_secs_f32() * 1e3;
             self.shown = Some((show, time));
@@ -1982,6 +2032,8 @@ impl Live {
             // El acabado se aplica al final: no hace falta empezar de nuevo.
             let (before, now) = (old.world.lens, scene.world.lens);
             old.world.lens = now;
+            // El montaje y el sonido van aparte.
+            old.timeline.clone_from(&scene.timeline);
             new_scene = old != scene || (before.aperture, before.focus) != (now.aperture, now.focus);
             if !new_scene {
                 self.tracer.set_finish(&now);
@@ -3322,6 +3374,150 @@ mod tests {
     }
 
     #[test]
+    fn material_and_light_keys_are_shaped_as_curves() {
+        let mut e = editor();
+        let id = e.document.scene.objects[0].id;
+        e.document.select(Some(id));
+        e.document.scene.get_mut(id).unwrap().key_material(0);
+        let hot = edilpir_scene::Material { emission: 4.0, ..e.document.scene.get(id).unwrap().material };
+        e.document.scene.get_mut(id).unwrap().paint(hot, 50);
+        (e.strip.open, e.strip.panel.graph.open) = (true, true);
+        e.go_to(50);
+        frame(&mut e);
+        tap(&mut e, "Emisión", 0);
+        // La clave está arriba, bajo el margen del 15 %, y se baja a la mitad.
+        let top = 800 - 24 - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline) + timeline::height(&e.font, 4, false, false, &e.document.scene.timeline) + 25 + 4;
+        let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
+        let at = |f: i32, v: f32| (left + (f as f32 / 100.0 * wide as f32).round() as i32, (top as f32 + (4.6 - v) / 5.2 * 170.0).round() as i32);
+        click_at(&mut e, at(50, 4.0).0, at(50, 4.0).1);
+        drag_from(&mut e, at(50, 4.0), at(60, 2.0));
+        let o = e.document.scene.get(id).unwrap();
+        assert!(o.has_key(60) && !o.has_key(50) && (o.tints.at(60.0).unwrap()[5] - 2.0).abs() < 0.06);
+        // Con las dos cosas se elige cuál se ve.
+        e.document.scene.get_mut(id).unwrap().set_key(0);
+        frame(&mut e);
+        assert_eq!(e.curve().2, 2);
+        tap(&mut e, "Material", 0);
+        assert_eq!(e.curve().2, 3);
+        // Y la luz, sin nada elegido. El paso también es el suyo.
+        e.document.select(None);
+        e.document.scene.key_world(0);
+        e.go_to(0);
+        frame(&mut e);
+        assert_eq!(e.curve().2, 4);
+        tap(&mut e, "Desenfoque", 0);
+        tap(&mut e, "Lineal", 0);
+        assert_eq!(e.document.scene.timeline.weather.ease_at(0), Some((0, edilpir_scene::Ease::Linear)));
+    }
+
+    #[test]
+    fn the_finish_is_seen_in_the_working_view_but_not_while_modeling() {
+        let mut e = editor();
+        e.document.select(Some(e.document.scene.objects[0].id));
+        let gray = |e: &mut Editor| {
+            frame(e);
+            e.view.pixels().iter().all(|p| (p & 255).abs_diff(p >> 16 & 255) <= 1)
+        };
+        assert!(!gray(&mut e));
+        e.document.scene.world.lens.saturation = -1.0;
+        assert!(gray(&mut e));
+        press(&mut e, Key::Tab);
+        assert!(!gray(&mut e));
+    }
+
+    #[test]
+    fn a_block_of_water_falls_and_takes_the_look_of_water() {
+        let mut e = editor();
+        e.side.width = 20.0;
+        let id = e.document.scene.objects[0].id;
+        e.document.select(Some(id));
+        tap(&mut e, "Física", 0);
+        tap(&mut e, "Líquido", 0);
+        let own = |e: &Editor| e.document.scene.share(id).unwrap();
+        assert_eq!(own(&e).physics.kind, PhysicsKind::Liquid);
+        tap(&mut e, "Material de agua", 0);
+        assert!(own(&e).material.glass > 0.5 && own(&e).material.roughness < 0.1);
+        // Gotas gordas: basta con ver que cambia de forma y que al volver es la de antes.
+        e.document.scene.get_mut(id).unwrap().physics.gap = 0.15;
+        let solid = own(&e).mesh.clone();
+        e.toggle_playback();
+        let shown = |e: &mut Editor| e.display().objects[0].mesh.clone();
+        for _ in 0..600 {
+            frame(&mut e);
+            if e.now() > 6 {
+                break;
+            }
+        }
+        assert!(e.now() > 6 && !Arc::ptr_eq(&shown(&mut e), &solid));
+        e.toggle_playback();
+        e.go_to(0);
+        frame(&mut e);
+        assert!(own(&e).mesh == solid);
+    }
+
+    #[test]
+    fn sounds_are_added_moved_and_removed_in_the_timeline() {
+        let mut e = editor();
+        let folder = std::env::temp_dir().join(format!("edilpir-sonidos-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("Golpe.wav");
+        // Un segundo a 8000, un canal de 16 bits.
+        let mut wav = Vec::from(*b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        [8000u32, 16000, 2 | 16 << 16].iter().for_each(|v| wav.extend(v.to_le_bytes()));
+        wav.extend(b"data\x80\x3e\0\0");
+        wav.extend((0..8000).flat_map(|i| (i as i16).to_le_bytes()));
+        std::fs::write(&path, wav).unwrap();
+        e.go_to(20);
+        let before = timeline::height(&e.font, 4, false, false, &e.document.scene.timeline);
+        e.event(Event::FileDropped(path));
+        std::fs::write(folder.join("Mal.wav"), b"RIFF").unwrap();
+        e.add_sound(&folder.join("Mal.wav"));
+        assert!(e.message.contains("Mal.wav"));
+        std::fs::remove_dir_all(&folder).unwrap();
+        let sound = |e: &Editor| e.document.scene.timeline.sounds[0].clone();
+        assert!(sound(&e).name() == "Golpe" && sound(&e).start == 20 && e.strip.open);
+        assert!(timeline::height(&e.font, 4, false, false, &e.document.scene.timeline) > before);
+        frame(&mut e);
+        // La fila de sonidos es la última antes de la barra de estado.
+        let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
+        let last = e.document.scene.timeline.end as f32;
+        let at = |f: f32| left + (f / last * wide as f32) as i32;
+        let y = 800 - 24 - 17;
+        drag_from(&mut e, (at(25.0), y), (at(45.0), y));
+        assert!(sound(&e).start.abs_diff(40) <= 1, "{}", sound(&e).start);
+        e.step_history(true);
+        assert_eq!(sound(&e).start, 20);
+        let place = find(&mut e, "Volumen", 0);
+        drag_with(&mut e, place, (place.0 + 30, place.1), Modifiers::default());
+        assert!(sound(&e).volume > 1.0);
+        // Del borde derecho se recorta el final, y del izquierdo, el comienzo sin mover el resto.
+        drag_from(&mut e, (at(44.0) - 2, y), (at(38.0) - 2, y));
+        assert!((sound(&e).length() - 18.0 / 24.0).abs() < 0.05, "{}", sound(&e).length());
+        drag_from(&mut e, (at(20.0) + 2, y), (at(26.0) + 2, y));
+        assert!(sound(&e).start.abs_diff(26) <= 1 && (sound(&e).skip - 0.25).abs() < 0.05, "{:?}", sound(&e).start);
+        assert!((sound(&e).length() - 0.5).abs() < 0.05);
+        // Partir, donde está el fotograma actual.
+        e.go_to(5);
+        tap(&mut e, "Partir aquí", 0);
+        assert!(e.message.contains("partido") && e.document.scene.timeline.sounds[1].is_empty());
+        e.go_to(32);
+        tap(&mut e, "Partir aquí", 0);
+        let second = &e.document.scene.timeline.sounds[1];
+        assert!(second.start == 32 && (second.length() + sound(&e).length() - 0.5).abs() < 0.05);
+        // Al deshacer vuelve entero, y se elige otra vez.
+        e.step_history(true);
+        frame(&mut e);
+        click(&mut e, (at(30.0), y));
+        let place = find(&mut e, "Sube en (s)", 0);
+        drag_with(&mut e, place, (place.0 + 30, place.1), Modifiers::default());
+        assert!(sound(&e).rise > 0.1);
+        tap(&mut e, "Quitar sonido", 0);
+        assert!(!e.document.scene.timeline.has_sound());
+        e.step_history(true);
+        assert!(e.document.scene.timeline.has_sound());
+    }
+
+    #[test]
     fn hair_is_combed_with_a_brush_mirrored_and_undone() {
         let mut e = editor();
         e.side.width = 20.0;
@@ -3817,7 +4013,7 @@ mod tests {
         click(&mut e, c);
         press(&mut e, Key::Char('I')); // abre la línea de tiempo
         frame(&mut e);
-        let height = timeline::height(&e.font, 4, false);
+        let height = timeline::height(&e.font, 4, false, false, &e.document.scene.timeline);
         let bottom = 800 - 24;
         assert_eq!(e.area.y + e.area.h, bottom - height);
         // La regla empieza cuatro letras a la derecha de la barra de la izquierda.
@@ -3855,10 +4051,10 @@ mod tests {
         frame(&mut e);
         frame(&mut e);
         let bottom = 800 - 24;
-        assert_eq!(e.area.y + e.area.h, bottom - timeline::height(&e.font, 4, true));
+        assert_eq!(e.area.y + e.area.h, bottom - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline));
         // X va de 0 a 4, con un margen del 15 %.
         let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
-        let (top, tall) = (bottom - timeline::height(&e.font, 4, true) + timeline::height(&e.font, 4, false) + 25 + 4, 170);
+        let (top, tall) = (bottom - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline) + timeline::height(&e.font, 4, false, false, &e.document.scene.timeline) + 25 + 4, 170);
         let at = |f: f32, v: f32| {
             let y = top as f32 + (4.6 - v) / 5.2 * tall as f32;
             (left + (f / 100.0 * wide as f32).round() as i32, y.round() as i32)
@@ -3967,6 +4163,96 @@ mod tests {
             }
             assert!(std::fs::read(folder.join(name)).unwrap().starts_with(start));
         }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn clips_are_added_moved_written_and_exported() {
+        let folder = std::env::temp_dir().join(format!("edilpir-montaje-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let photo = folder.join("Foto.png");
+        let mut image = Image::new(16, 9);
+        image.pixels_mut().fill(0xFF0000);
+        crate::save_png(&photo, &image).unwrap();
+        let mut e = editor();
+        press(&mut e, Key::Escape);
+        // Con la animación cerrada, una imagen que se suelta es una textura.
+        e.event(Event::FileDropped(photo.clone()));
+        assert!(!e.document.scene.timeline.has_clips());
+        e.strip.open = true;
+        e.go_to(10);
+        frame(&mut e);
+        let seen = |e: &mut Editor, (x, y): (i32, i32)| {
+            frame(e);
+            e.frame[y as usize * SIZE.0 + x as usize]
+        };
+        let corner = |e: &mut Editor| {
+            frame(e);
+            (e.area.x + e.area.w / 2 - 30, e.area.y + e.area.h - 40)
+        };
+        let place = corner(&mut e);
+        let before = seen(&mut e, place);
+        e.event(Event::FileDropped(photo));
+        let clip = |e: &Editor, i: usize| e.document.scene.timeline.clips[i].clone();
+        assert!(clip(&e, 0).name() == "Foto" && clip(&e, 0).start == 10, "{}", e.message);
+        let place = corner(&mut e);
+        assert!(before != 0xFF0000 && seen(&mut e, place) == 0xFF0000);
+        // Antes de que empiece no se ve, y con la animación cerrada tampoco.
+        e.go_to(9);
+        assert!(seen(&mut e, place) != 0xFF0000);
+        e.go_to(12);
+        e.strip.open = false;
+        assert!(seen(&mut e, place) != 0xFF0000);
+        e.strip.open = true;
+        frame(&mut e);
+        // La fila del montaje es la última: se mueve y se recorta como los sonidos.
+        let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
+        let last = e.document.scene.timeline.end as f32;
+        let at = |f: f32| left + (f / last * wide as f32) as i32;
+        let (y, end) = (800 - 24 - 17, 10 + clip(&e, 0).length);
+        drag_from(&mut e, (at(15.0), y), (at(25.0), y));
+        assert!(clip(&e, 0).start.abs_diff(20) <= 1, "{}", clip(&e, 0).start);
+        e.step_history(true);
+        assert_eq!(clip(&e, 0).start, 10);
+        drag_from(&mut e, (left + wide - 2, y), (at(last - 20.0) - 2, y));
+        assert!((clip(&e, 0).start + clip(&e, 0).length).abs_diff(end - 20) <= 1);
+        e.go_to(20);
+        tap(&mut e, "Partir aquí", 0);
+        assert!(clip(&e, 1).start == 20 && clip(&e, 0).length == 10, "{}", e.message);
+        tap(&mut e, "Quitar", 0);
+        assert!(clip(&e, 1).is_empty() && !clip(&e, 0).is_empty());
+
+        // Un título se escribe al ponerlo, y se puede cambiar.
+        e.add_plain_clip(true);
+        frame(&mut e);
+        "Año 3".chars().for_each(|c| drop(e.event(Event::Text(c))));
+        press(&mut e, Key::Enter);
+        assert_eq!(clip(&e, 1).name(), "Año 3");
+        tap(&mut e, "Escribir", 0);
+        "!".chars().for_each(|c| drop(e.event(Event::Text(c))));
+        press(&mut e, Key::Escape);
+        assert_eq!(clip(&e, 1).name(), "Año 3");
+
+        // Exportado, lo que se vuelve a abrir es lo que se puso.
+        e.document.scene.timeline.end = 5;
+        e.document.scene.timeline.clips.fill(Default::default());
+        e.document.scene.add_clip(edilpir_scene::Clip::card([0.0, 0.0, 1.0], 0, 6)).unwrap();
+        (e.strip.panel.samples, e.strip.panel.size) = (1, 2);
+        let film = folder.join("azul.avi");
+        e.export_sequence(&film);
+        while e.sequence.is_some() {
+            frame(&mut e);
+        }
+        e.document.scene.timeline.clips.fill(Default::default());
+        e.go_to(0);
+        e.event(Event::FileDropped(film));
+        assert!(clip(&e, 0).kind() == edilpir_scene::ClipKind::Film && clip(&e, 0).length == 6, "{}", e.message);
+        let place = corner(&mut e);
+        let blue = seen(&mut e, place);
+        assert!(blue & 0xFF > 250 && blue >> 8 < 0x0404, "{blue:06x}");
+        std::fs::write(folder.join("Mal.avi"), b"RIFF").unwrap();
+        e.add_clip(&folder.join("Mal.avi"));
+        assert!(e.message.contains("Mal.avi"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

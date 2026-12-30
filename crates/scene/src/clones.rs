@@ -5,7 +5,7 @@
 use crate::link::Same;
 use crate::store::Copies;
 use crate::swarm::place;
-use crate::{Material, Object, ObjectId, Scene, Shared, Transform};
+use crate::{Material, Object, ObjectId, PhysicsKind, Scene, Shared, Transform};
 use edilpir_kernels::clones::{self, Ground};
 pub use edilpir_kernels::clones::Clones;
 use edilpir_math::Vec3;
@@ -34,6 +34,8 @@ struct Recipe {
     ground: Option<(Same, Transform)>,
     /// Dónde está cada una si van por una curva, y hacia dónde sigue.
     path: Vec<Vec3>,
+    /// Dónde las ha dejado la física, si las mueve ella.
+    placed: Vec<Transform>,
 }
 
 /// Las ya hechas, que sirven mientras no cambie nada de lo que dependen.
@@ -47,10 +49,12 @@ impl Crowds {
     /// Cambia por sus copias los objetos que se repiten y se ven, salvo el de `shaping`.
     pub fn grow(&mut self, scene: &mut Scene, shaping: Option<ObjectId>) {
         let mut old = std::mem::take(&mut self.made);
+        let mut placed = scene.take_placed();
         let (mut added, mut gone) = (Vec::new(), Vec::new());
         for (i, object) in scene.objects.iter().enumerate() {
             let Some(clones) = object.clones().filter(|_| !object.hidden && shaping != Some(object.id)) else { continue };
-            let recipe = Recipe::new(scene, object, clones, self.frame);
+            let mut recipe = Recipe::new(scene, object, clones, self.frame);
+            recipe.placed = placed.remove(&object.id).unwrap_or_default();
             let entry = match old.remove(&object.id) {
                 Some(known) if known.0 == recipe => known,
                 _ => {
@@ -71,6 +75,8 @@ impl Crowds {
 
 impl Recipe {
     fn new(scene: &Scene, object: &Shared, clones: &Clones, frame: f32) -> Recipe {
+        // Las que caen salen de donde están al empezar, y todas a la vez.
+        let clones = &if object.is_crowd() { Clones { from: 0.0, to: 0.0, ..*clones } } else { *clones };
         // De sí mismo no puede ser ni suelo ni campo.
         let other = |id: Option<u32>| id.and_then(|id| scene.get(ObjectId(id))).filter(|o| o.id != object.id);
         let path = other(clones.ground().filter(|_| clones.way == Clones::ALONG)).map_or(Vec::new(), |line| {
@@ -86,6 +92,7 @@ impl Recipe {
         });
         Recipe {
             path,
+            placed: Vec::new(),
             object: object.clone(),
             mesh: Same(object.mesh.clone()),
             clones: *clones,
@@ -96,7 +103,7 @@ impl Recipe {
         }
     }
 
-    fn make(&self) -> Vec<Shared> {
+    fn copies(&self) -> Vec<clones::Copy> {
         let along = self.clones.way == Clones::ALONG;
         let ground = self.ground.as_ref().map(|(mesh, at)| Ground {
             points: if along { Vec3::arrays(&self.path) } else { Vec3::arrays(mesh.0.positions()) },
@@ -104,7 +111,15 @@ impl Recipe {
             place: place(at),
         });
         let (object, now) = (&*self.object, (self.frame, self.fps as f32));
-        let copies = clones::place(&self.clones, object.transform.to_values(), now, self.field.map(Vec3::to_array), ground);
+        let mut copies = clones::place(&self.clones, object.transform.to_values(), now, self.field.map(Vec3::to_array), ground);
+        for (copy, t) in copies.iter_mut().zip(&self.placed) {
+            copy.place = t.to_values();
+        }
+        copies
+    }
+
+    fn make(&self) -> Vec<Shared> {
+        let (object, copies) = (&*self.object, self.copies());
         let mut plain = Object::new(object.mesh.clone(), object.smooth);
         plain.id = object.id.copy();
         plain.name = object.name.clone();
@@ -129,7 +144,51 @@ impl Recipe {
     }
 }
 
+impl Object {
+    /// Si la física trata cada copia como un cuerpo suelto.
+    pub(crate) fn is_crowd(&self) -> bool {
+        !self.clones.is_empty() && (self.physics.kind.is_rigid() || self.physics.kind == PhysicsKind::Wall)
+    }
+}
+
 impl Scene {
+    /// Dónde está cada copia de un objeto en un fotograma.
+    pub(crate) fn crowd(&self, object: &Shared, frame: f32) -> Vec<Transform> {
+        let Some(clones) = object.clones() else { return Vec::new() };
+        Recipe::new(self, object, clones, frame).copies().iter().map(|c| Transform::from_values(c.place)).collect()
+    }
+
+    /// Los objetos de los que depende dónde están las copias de otro.
+    pub(crate) fn around(&self, object: &Object) -> [Option<&Object>; 2] {
+        let find = |id: Option<u32>| id.and_then(|id| self.get(ObjectId(id)));
+        object.clones().map_or([None; 2], |c| [find(c.ground()), find(c.field())])
+    }
+
+    /// Deja apuntado dónde están ahora las copias de un objeto, para cuando se hagan.
+    pub(crate) fn put_placed(&mut self, id: ObjectId, places: &[Transform]) {
+        let Some(mut plain) = self.get(id).map(|o| Object::new(o.mesh.clone(), o.smooth)) else { return };
+        plain.id = id.copy();
+        let plain = Shared::new(plain);
+        self.objects.retain(|o| o.id != id.copy());
+        for t in places {
+            let mut one = plain.clone();
+            Shared::make_mut(&mut one).transform = *t;
+            self.objects.push(one);
+        }
+    }
+
+    fn take_placed(&mut self) -> HashMap<ObjectId, Vec<Transform>> {
+        let is_copy = |o: &Object| o.id != o.id.owner() && o.id == o.id.owner().copy();
+        let mut placed: HashMap<ObjectId, Vec<Transform>> = HashMap::new();
+        for o in self.objects.iter().filter(|o| is_copy(o)) {
+            placed.entry(o.id.owner()).or_default().push(o.transform);
+        }
+        if !placed.is_empty() {
+            self.objects.retain(|o| !is_copy(o));
+        }
+        placed
+    }
+
     /// Convierte las copias en objetos normales, como se ven en el fotograma `frame`. Con
     /// `only`, solo las de ese. Devuelve los números de los nuevos.
     pub fn bake_clones(&mut self, frame: f32, only: Option<ObjectId>) -> Vec<ObjectId> {
@@ -141,11 +200,15 @@ impl Scene {
         let from = shown.objects.len();
         let mut crowds = Crowds { frame, ..Crowds::default() };
         crowds.grow(&mut shown, None);
+        let bodies: HashMap<ObjectId, _> = self.objects.iter().filter(|o| o.is_crowd()).map(|o| (o.id, o.physics)).collect();
         self.objects.retain(|o| !crowds.made.contains_key(&o.id));
         let mut new = Vec::new();
         for object in shown.objects.iter().skip(from) {
             let mut object = object.clone();
             let own = Shared::make_mut(&mut object);
+            if let Some(physics) = bodies.get(&own.id.owner()) {
+                own.physics = *physics;
+            }
             own.id = ObjectId(self.next_id);
             self.next_id += 1;
             new.push(own.id);

@@ -430,6 +430,43 @@ const bolder: [256]u8 = table: {
     break :table t;
 };
 
+/// Una línea de texto, a una altura: lo opaco que es cada píxel. Lo que no es UTF-8 y las
+/// letras que faltan se saltan.
+pub fn line(a: Allocator, data: []const u8, height: usize, text: []const u8) Error!struct { width: usize, pixels: []u8 } {
+    if (height == 0 or height > 4096) return error.Bad;
+    const face = try Face.open(data);
+    const scale = @as(f32, @floatFromInt(height)) / (face.above + face.below);
+    const limit: f32 = @floatFromInt(height * 256);
+    var letters: std.ArrayListUnmanaged(struct { glyph: usize, at: f32 }) = .empty;
+    var end: f32 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        defer i += len;
+        if (i + len > text.len) break;
+        const code = std.unicode.utf8Decode(text[i..][0..len]) catch continue;
+        const g = face.glyph(code) catch 0;
+        if (g == 0) continue;
+        try letters.append(a, .{ .glyph = g, .at = end });
+        end += std.math.clamp(try face.advance(g) * scale, 0, @as(f32, @floatFromInt(height)) * 4);
+        if (end > limit) break;
+    }
+    // Las cursivas se salen un poco de su sitio.
+    const margin = @max(height / 8, 1);
+    const width = @as(usize, @intFromFloat(@ceil(end))) + margin * 2;
+    if (width * height > picture.max_pixels) return error.Bad;
+    const pixels = try a.alloc(u8, width * height);
+    var cover: Cover = .{ .width = width, .height = height, .change = try a.alloc(f32, (width + 2) * height) };
+    @memset(cover.change, 0);
+    for (letters.items) |l| {
+        var pen: Pen(Cover) = .{ .a = a, .face = &face, .cover = &cover };
+        const place: Place = .{ .a = scale, .b = 0, .c = 0, .d = -scale, .e = l.at + @as(f32, @floatFromInt(margin)), .f = @round(face.above * scale) };
+        pen.draw(l.glyph, place) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    }
+    cover.finish(pixels);
+    return .{ .width = width, .pixels = pixels };
+}
+
 const Drawn = extern struct {
     widths: [count]u32,
     /// Los `width * height` píxeles de cada letra, seguidos.

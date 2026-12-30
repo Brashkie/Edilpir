@@ -10,6 +10,9 @@ const interface = @import("ui.zig");
 const Ui = interface.Ui;
 const Rect = interface.Rect;
 const Track = track.Track;
+const scenes = @import("scene.zig");
+const Sound = scenes.Sound;
+const Clip = scenes.Clip;
 const lossy = std.math.lossyCast;
 
 const max_frame = 100_000;
@@ -19,6 +22,11 @@ const handle_color = 0xF0F0F0;
 const colors = [3]u32{ 0xE8606A, 0x7CC850, 0x5C90F5 };
 /// De las claves de los objetos y de la cámara.
 const key_colors = [2]u32{ 0xFFA028, 0x6CC04A };
+const sound_back = 0x24505A;
+const sound_wave = 0x5CC4D8;
+/// De una imagen, un vídeo, un título y un color.
+const clip_colors = [4]u32{ 0x3A5A8C, 0x6A4A94, 0x8A6A2C, 0x4C6A3C };
+const blends = [4][]const u8{ "Normal", "Sumar", "Multiplicar", "Trama" };
 const sizes = [3][]const u8{ "1280x720", "1920x1080", "640x360" };
 const formats = [3][]const u8{ "Imágenes", "Vídeo AVI", "GIF" };
 
@@ -30,7 +38,7 @@ const dead = 3;
 // -------------------------------------------------------------------- estado
 
 const Grab = extern struct {
-    what: enum(u32) { none, head, key, slope } = .none,
+    what: enum(u32) { none, head, key, slope, sound, left, right, clip, clip_left, clip_right } = .none,
     /// De una clave de la regla.
     camera: bool = false,
     frame: u32 = 0,
@@ -39,11 +47,23 @@ const Grab = extern struct {
     start: [2]i32 = .{ 0, 0 },
     offset: f32 = 0,
     side: u32 = 0,
+    /// De un sonido: lo que se saltaba y lo que sonaba. De un clip, lo primero y lo que
+    /// duraba.
+    held: [2]f32 = .{ 0, 0 },
+
+    fn ofSound(g: *const Grab) bool {
+        return g.what == .sound or g.what == .left or g.what == .right;
+    }
+    fn ofClip(g: *const Grab) bool {
+        return g.what == .clip or g.what == .clip_left or g.what == .clip_right;
+    }
 };
 
 const Graph = extern struct {
     open: bool = false,
     group: u32 = 0,
+    /// Se ve el material, o la luz si manda la cámara, y no el movimiento.
+    look: bool = false,
     /// Clave elegida: si hay, qué valor y en qué fotograma.
     chosen: bool = false,
     value: u32 = 0,
@@ -66,6 +86,10 @@ const Panel = extern struct {
     /// Cuál de `formats`.
     format: u32 = 0,
     graph: Graph = .{},
+    /// Sonido elegido, contando desde 1.
+    sound: u32 = 0,
+    /// Lo elegido en el montaje, igual.
+    clip: u32 = 0,
 };
 
 /// Lo que enseña.
@@ -89,7 +113,39 @@ const Given = extern struct {
     camera: *const Track,
     /// Lo que se ve en la gráfica, y qué es.
     curve: ?*const Track,
-    kind: enum(u32) { camera, bone, object },
+    kind: enum(u32) { camera, bone, object, material, world },
+    /// Hay claves de movimiento y también de material o de luz.
+    both: bool,
+    sounds: *const [scenes.most_sounds]Sound,
+    clips: *const Clips,
+    /// Lo que se está escribiendo en el título elegido, si se está.
+    writing: bool,
+    words: [*]const u8,
+    word_len: usize,
+};
+
+const Clips = [scenes.most_clips]Clip;
+
+/// Lo que se puede cambiar de algo del montaje.
+const Looks = extern struct {
+    start: u32 = 0,
+    length: u32 = 0,
+    blend: u32 = 0,
+    skip: f32 = 0,
+    rise: f32 = 0,
+    fall: f32 = 0,
+    opacity: f32 = 0,
+    at: [2]f32 = .{ 0, 0 },
+    size: f32 = 0,
+    zoom: f32 = 0,
+    key: f32 = 0,
+    color: [3]f32 = .{ 0, 0, 0 },
+
+    fn of(c: *const Clip) Looks {
+        var l: Looks = .{};
+        inline for (std.meta.fields(Looks)) |f| @field(l, f.name) = @field(c, f.name);
+        return l;
+    }
 };
 
 /// Lo que hay que hacer. Cada cosa vale si está su marca.
@@ -122,6 +178,32 @@ const Act = extern struct {
     which: u32 = 0,
     value: f32 = 0,
     slope: f32 = 0,
+    /// Cambiar un sonido, o quitarlo.
+    sound: bool = false,
+    mute: bool = false,
+    split: bool = false,
+    which_sound: u32 = 0,
+    start: u32 = 0,
+    volume: f32 = 0,
+    skip: f32 = 0,
+    keep: f32 = 0,
+    rise: f32 = 0,
+    fall: f32 = 0,
+
+    /// Cambiar algo del montaje, partirlo donde está el fotograma actual, ponerlo encima de
+    /// lo demás, quitarlo o escribir su texto.
+    look: bool = false,
+    cut: bool = false,
+    raise: bool = false,
+    drop: bool = false,
+    write: bool = false,
+    which_clip: u32 = 0,
+    looks: Looks = .{},
+
+    fn hear(act: *Act, i: u32, s: *const Sound) void {
+        act.which_sound = i;
+        inline for (.{ "start", "volume", "skip", "keep", "rise", "fall" }) |f| @field(act, f) = @field(s, f);
+    }
 };
 
 // ----------------------------------------------------------------------- eje
@@ -204,10 +286,58 @@ fn graphHeight(text: i32) i32 {
 
 /// Dos filas de controles, la regla y dos filas finas de claves. Las curvas añaden otra
 /// fila de controles y la gráfica.
-export fn edilpir_timeline_height(text: i32, gap: i32, graph_open: bool) i32 {
+export fn edilpir_timeline_height(text: i32, gap: i32, graph_open: bool, sounds: *const [scenes.most_sounds]Sound, clips: *const Clips, chosen: bool, fps: u32) i32 {
     const row = text + gap * 2;
     const graph = if (graph_open) row + graphHeight(text) + gap * 2 else 0;
-    return row * 2 + text + gap + text * 2 + gap * 4 + graph;
+    var rows: [scenes.most_sounds]i32 = undefined;
+    var floors: [scenes.most_clips]i32 = undefined;
+    const more = if (chosen) row + gap else 0;
+    return row * 2 + text + gap + text * 2 + gap * 4 + graph + more + (lanes(sounds, fps, &rows) + storeys(clips, &floors)) * laneHeight(text);
+}
+
+/// En qué fila va cada cosa del montaje, contando desde abajo: encima de todo lo de antes
+/// que se vea a la vez. Devuelve cuántas hacen falta.
+fn storeys(clips: *const Clips, out: *[scenes.most_clips]i32) i32 {
+    var most: i32 = 0;
+    for (clips, out, 0..) |*c, *row, i| {
+        row.* = -1;
+        if (c.kind == .none) continue;
+        row.* = 0;
+        for (clips[0..i], out[0..i]) |*o, other| {
+            if (other >= 0 and c.start < o.start +| o.length and o.start < c.start +| c.length) row.* = @max(row.*, other + 1);
+        }
+        most = @max(most, row.* + 1);
+    }
+    return most;
+}
+
+fn laneHeight(text: i32) i32 {
+    return @divTrunc(text * 3, 2);
+}
+
+/// Lo que dura un sonido, en fotogramas.
+fn lasts(s: *const Sound, fps: u32) f32 {
+    const count: f64 = @floatFromInt(s.part()[1]);
+    return @floatCast(count / @as(f64, @floatFromInt(@max(s.rate, 1))) * @as(f64, @floatFromInt(fps)));
+}
+
+/// Los reparte en filas para que no se tapen. Devuelve cuántas hacen falta.
+fn lanes(sounds: *const [scenes.most_sounds]Sound, fps: u32, out: *[scenes.most_sounds]i32) i32 {
+    var most: i32 = 0;
+    for (sounds, out, 0..) |*s, *row, i| {
+        row.* = -1;
+        if (s.samples.len == 0) continue;
+        const from: f32 = @floatFromInt(s.start);
+        const to = from + lasts(s, fps);
+        row.* = search: for (0..scenes.most_sounds) |r| {
+            for (sounds[0..i], out[0..i]) |*o, other| {
+                const start: f32 = @floatFromInt(o.start);
+                if (other == @as(i32, @intCast(r)) and from < start + lasts(o, fps) and start < to) break;
+            } else break :search @intCast(r);
+        } else 0;
+        most = @max(most, row.* + 1);
+    }
+    return most;
 }
 
 /// Reparte una fila de izquierda a derecha. Lo que no cabe se queda sin sitio, y así no
@@ -265,7 +395,168 @@ export fn edilpir_timeline(u: *Ui, p: *Panel, g: *const Given, act: *Act) void {
     var middle = top;
     middle.x = r.x + gap;
     middle.y += row + gap;
-    u.label(middle.cell(text * 8), g.name[0..g.name_len], interface.dim);
+    if (p.sound > scenes.most_sounds or (p.sound > 0 and g.sounds[p.sound - 1].samples.len == 0)) p.sound = 0;
+    if (p.clip > scenes.most_clips or (p.clip > 0 and g.clips[p.clip - 1].kind == .none)) p.clip = 0;
+    if (p.clip > 0) {
+        p.sound = 0;
+        looks(u, p, g, act, &middle);
+    } else if (p.sound > 0) {
+        // Con un sonido elegido, sus ajustes en lugar de los de las claves.
+        const s = &g.sounds[p.sound - 1];
+        act.hear(p.sound - 1, s);
+        u.label(middle.cell(text * 8), s.name.slice(), interface.dim);
+        act.sound = u.number(middle.cell(text * 8), "Volumen", &act.volume, 0.01, .{ 0, 4 }, false);
+        act.sound = u.number(middle.cell(text * 9), "Sube en (s)", &act.rise, 0.02, .{ 0, 60 }, false) or act.sound;
+        act.sound = u.number(middle.cell(text * 9), "Baja en (s)", &act.fall, 0.02, .{ 0, 60 }, false) or act.sound;
+        act.split = u.button(middle.fit("Partir aquí"), "Partir aquí", false);
+        act.mute = u.button(middle.fit("Quitar sonido"), "Quitar sonido", false);
+    } else keys(u, p, g, act, &middle, now);
+
+    // ---- regla
+    const side = text * 4;
+    const ruler: Rect = .{ .x = r.x + side, .y = middle.y + row + gap, .w = r.w - side - gap * 3, .h = text + gap };
+    if (ruler.w <= 0) return;
+    const axis = Axis.init(p, ruler, act.end, u.input.mouse[0]);
+    const strip: Strip = .{ .u = u, .g = g, .axis = axis, .ruler = ruler, .now = now, .text = text };
+    strip.draw();
+    const first = strip.line(1).y + text;
+    var rows: [scenes.most_sounds]i32 = undefined;
+    var floors: [scenes.most_clips]i32 = undefined;
+    const tall = storeys(g.clips, &floors);
+    const second = first + tall * laneHeight(text);
+    if (tall > 0) reel(u, p, g, act, axis, ruler, first, tall, &floors, now);
+    const bottom = second - 1 + lanes(g.sounds, g.fps, &rows) * laneHeight(text);
+    if (bottom >= second) noise(u, p, g, act, axis, ruler, second, bottom, &rows, now);
+    if (p.graph.open) {
+        var bar: Row = .{ .u = u, .x = r.x + gap, .y = bottom + gap, .h = row, .end = r.x + r.w - gap, .gap = gap };
+        const place: Rect = .{ .x = ruler.x, .y = bar.y + row + gap, .w = ruler.w, .h = graphHeight(text) };
+        curves(u, &p.graph, g, act, &bar, place, axis, now);
+    }
+    const all: Rect = .{ .x = ruler.x - gap * 2, .y = ruler.y, .w = ruler.w + gap * 4, .h = first - 1 - ruler.y };
+    if (u.hold(all)) strip.drag(&p.grab, act) else if (!p.grab.ofSound() and !p.grab.ofClip()) p.grab = .{};
+    if (u.input.pressed and p.grab.what == .key) {
+        p.sound = 0;
+        p.clip = 0;
+    }
+}
+
+/// Los ajustes de lo elegido en el montaje, en dos filas.
+fn looks(u: *Ui, p: *Panel, g: *const Given, act: *Act, middle: *Row) void {
+    const text: i32 = @intCast(u.font.height);
+    const c = &g.clips[p.clip - 1];
+    const l = &act.looks;
+    act.which_clip = p.clip - 1;
+    l.* = .of(c);
+    const left = middle.x;
+    const name = middle.cell(text * 9);
+    if (g.writing) u.entry(name, g.words[0..g.word_len], "Escribe") else u.label(name, c.name.slice(), interface.text_color);
+    var new = u.number(middle.cell(text * 8), "Opacidad", &l.opacity, 0, .{ 0, 1 }, false);
+    new = u.number(middle.cell(text * 7), "Tamaño", &l.size, 0.004, .{ 0.01, 10 }, false) or new;
+    new = u.number(middle.cell(text * 5), "X", &l.at[0], 0.002, .{ -2, 3 }, false) or new;
+    new = u.number(middle.cell(text * 5), "Y", &l.at[1], 0.002, .{ -2, 3 }, false) or new;
+    new = u.number(middle.cell(text * 6), "Crece", &l.zoom, 0.002, .{ -0.9, 4 }, false) or new;
+    if (c.kind == .title or c.kind == .card) {
+        for ([_][]const u8{ "Rojo", "Verde", "Azul" }, &l.color) |shade, *x| new = u.number(middle.cell(text * 6), shade, x, 0, .{ 0, 1 }, false) or new;
+    } else new = u.number(middle.cell(text * 9), "Quitar fondo", &l.key, 0, .{ 0, 1 }, false) or new;
+    middle.x = left;
+    middle.y += middle.h + middle.gap;
+    new = u.number(middle.cell(text * 9), "Aparece en (s)", &l.rise, 0.02, .{ 0, 60 }, false) or new;
+    new = u.number(middle.cell(text * 9), "Se va en (s)", &l.fall, 0.02, .{ 0, 60 }, false) or new;
+    if (u.button(middle.fit("Multiplicar"), blends[c.blend % 4], c.blend != 0)) {
+        l.blend = (c.blend + 1) % 4;
+        new = true;
+    }
+    act.look = new;
+    if (c.kind == .title) act.write = u.button(middle.fit("Escribir"), "Escribir", g.writing);
+    act.cut = u.button(middle.fit("Partir aquí"), "Partir aquí", false);
+    act.raise = u.button(middle.fit("Al frente"), "Al frente", false);
+    act.drop = u.button(middle.fit("Quitar"), "Quitar", false);
+}
+
+/// Las filas del montaje: lo que tapa a lo demás, arriba.
+fn reel(u: *Ui, p: *Panel, g: *const Given, act: *Act, axis: Axis, ruler: Rect, top: i32, tall: i32, floors: *const [scenes.most_clips]i32, now: u32) void {
+    const text: i32 = @intCast(u.font.height);
+    const high = laneHeight(text);
+    const all: Rect = .{ .x = ruler.x, .y = top, .w = ruler.w, .h = tall * high - 1 };
+    u.canvas.fill(all, back);
+    u.label(.{ .x = g.r.x + g.gap, .y = top, .w = text * 4 - g.gap, .h = text }, "Montaje", interface.dim);
+    const held = u.hold(all);
+    const mouse = u.input.mouse;
+    if (u.input.pressed and held) {
+        p.clip = 0;
+        p.sound = 0;
+        p.grab = .{ .what = .clip };
+    }
+    for (g.clips, floors, 0..) |*c, row, i| {
+        if (row < 0) continue;
+        const from = axis.place(@floatFromInt(c.start));
+        const to = axis.place(@floatFromInt(c.start +| c.length));
+        const left = @max(near(from), ruler.x);
+        const right = @min(near(to), ruler.x + ruler.w);
+        if (right <= left) continue;
+        const own: Rect = .{ .x = left, .y = top + (tall - 1 - row) * high, .w = @max(right - left, 2), .h = high - 1 };
+        if (u.input.pressed and held and own.contains(mouse)) {
+            p.clip = @intCast(i + 1);
+            const edge = @min(6, @divTrunc(own.w, 4));
+            p.grab = .{ .frame = c.start, .start = mouse, .what = if (mouse[0] < near(from) + edge) .clip_left else if (mouse[0] >= right - edge) .clip_right else .clip, .held = .{ c.skip, @floatFromInt(c.length) } };
+        }
+        u.canvas.fill(own, clip_colors[@intFromEnum(c.kind) - 1]);
+        // Cómo aparece y cómo se va.
+        const second = @as(f32, @floatFromInt(@max(g.fps, 1))) * axis.scale;
+        const low: f32 = @floatFromInt(own.y + own.h - 1);
+        const up: f32 = @floatFromInt(own.y);
+        const long = to - from;
+        if (c.rise > 0) u.canvas.line(own, .{ from, low }, .{ from + @min(c.rise * second, long), up }, interface.text_color);
+        if (c.fall > 0) u.canvas.line(own, .{ to - @min(c.fall * second, long), up }, .{ to, low }, interface.text_color);
+        if (p.clip == i + 1) border(u, own);
+        u.label(.{ .x = own.x + 6, .y = own.y, .w = own.w - 8, .h = own.h }, c.name.slice(), interface.text_color);
+    }
+    if (axis.shows(now)) u.canvas.fill(.{ .x = axis.pixel(now) - 1, .y = top, .w = 2, .h = all.h }, interface.accent);
+    if (!held) {
+        if (p.grab.ofClip()) p.grab = .{};
+        return;
+    }
+    if (!p.grab.ofClip() or p.clip == 0 or act.drop or act.cut or act.raise) return;
+    if (!p.grab.moving and @abs(mouse[0] - p.grab.start[0]) <= dead) return;
+    p.grab.moving = true;
+    const c = &g.clips[p.clip - 1];
+    const l = &act.looks;
+    act.which_clip = p.clip - 1;
+    l.* = .of(c);
+    const moved = @round(@as(f32, @floatFromInt(mouse[0] - p.grab.start[0])) / axis.scale);
+    const old: f32 = @floatFromInt(p.grab.frame);
+    const fps: f32 = @floatFromInt(@max(g.fps, 1));
+    const skip, const length = p.grab.held;
+    const film = c.kind == .film;
+    switch (p.grab.what) {
+        .clip_left => {
+            // Un vídeo no empieza antes de su comienzo.
+            const least = if (film) @max(-old, -@floor(skip * fps)) else -old;
+            const by = std.math.clamp(moved, least, @max(length - 1, 0));
+            l.start = lossy(u32, old + by);
+            l.length = lossy(u32, length - by);
+            if (film) l.skip = @max(skip + by / fps, 0);
+        },
+        .clip_right => {
+            const most = if (film) @max(@round((c.whole - skip) * fps), 1) else max_frame;
+            l.length = lossy(u32, std.math.clamp(length + moved, 1, most));
+        },
+        else => l.start = lossy(u32, std.math.clamp(old + moved, 0, max_frame)),
+    }
+    act.look = l.start != c.start or l.length != c.length or l.skip != c.skip;
+}
+
+/// El borde de lo elegido.
+fn border(u: *Ui, own: Rect) void {
+    for ([_]Rect{
+        .{ .x = own.x, .y = own.y, .w = own.w, .h = 1 }, .{ .x = own.x, .y = own.y + own.h - 1, .w = own.w, .h = 1 },
+        .{ .x = own.x, .y = own.y, .w = 1, .h = own.h }, .{ .x = own.x + own.w - 1, .y = own.y, .w = 1, .h = own.h },
+    }) |edge| u.canvas.fill(edge, interface.text_color);
+}
+
+/// Los controles de las claves.
+fn keys(u: *Ui, p: *Panel, g: *const Given, act: *Act, middle: *Row, now: u32) void {
+    u.label(middle.cell(@as(i32, @intCast(u.font.height)) * 8), g.name[0..g.name_len], interface.dim);
     const here = if (g.camera_only) g.camera.find(now) != null else std.mem.indexOfScalar(u32, g.keys[0..g.key_count], now) != null;
     act.insert = u.button(middle.fit("Poner clave"), "Poner clave", here);
     act.remove = u.button(middle.fit("Quitar clave"), "Quitar clave", false);
@@ -277,22 +568,92 @@ export fn edilpir_timeline(u: *Ui, p: *Panel, g: *const Given, act: *Act) void {
         }
     }
     if (u.button(middle.fit("Curvas"), "Curvas", p.graph.open)) p.graph.open = !p.graph.open;
+}
 
-    // ---- regla
-    const side = text * 4;
-    const ruler: Rect = .{ .x = r.x + side, .y = middle.y + row + gap, .w = r.w - side - gap * 3, .h = text + gap };
-    if (ruler.w <= 0) return;
-    const axis = Axis.init(p, ruler, act.end, u.input.mouse[0]);
-    const strip: Strip = .{ .u = u, .g = g, .axis = axis, .ruler = ruler, .now = now, .text = text };
-    strip.draw();
-    const bottom = strip.line(1).y + text - 1;
-    if (p.graph.open) {
-        var bar: Row = .{ .u = u, .x = r.x + gap, .y = bottom + gap, .h = row, .end = r.x + r.w - gap, .gap = gap };
-        const place: Rect = .{ .x = ruler.x, .y = bar.y + row + gap, .w = ruler.w, .h = graphHeight(text) };
-        curves(u, &p.graph, g, act, &bar, place, axis, now);
+/// Las filas de sonidos: su forma, elegirlos y moverlos.
+fn noise(u: *Ui, p: *Panel, g: *const Given, act: *Act, axis: Axis, ruler: Rect, top: i32, bottom: i32, rows: *const [scenes.most_sounds]i32, now: u32) void {
+    const text: i32 = @intCast(u.font.height);
+    const high = laneHeight(text);
+    const all: Rect = .{ .x = ruler.x, .y = top, .w = ruler.w, .h = bottom - top };
+    u.canvas.fill(all, back);
+    u.label(.{ .x = g.r.x + g.gap, .y = top, .w = text * 4 - g.gap, .h = text }, "Sonidos", interface.dim);
+    const held = u.hold(all);
+    const mouse = u.input.mouse;
+    if (u.input.pressed and held) {
+        p.sound = 0;
+        p.clip = 0;
+        p.grab = .{ .what = .sound };
     }
-    const all: Rect = .{ .x = ruler.x - gap * 2, .y = ruler.y, .w = ruler.w + gap * 4, .h = bottom - ruler.y };
-    if (u.hold(all)) strip.drag(&p.grab, act) else p.grab = .{};
+    for (g.sounds, rows, 0..) |*s, row, i| {
+        if (row < 0) continue;
+        const from = axis.place(@floatFromInt(s.start));
+        const to = axis.place(@as(f32, @floatFromInt(s.start)) + lasts(s, g.fps));
+        const left = @max(near(from), ruler.x);
+        const right = @min(near(to), ruler.x + ruler.w);
+        if (right <= left) continue;
+        const own: Rect = .{ .x = left, .y = top + row * high, .w = @max(right - left, 2), .h = high - 1 };
+        if (u.input.pressed and held and own.contains(mouse)) {
+            p.sound = @intCast(i + 1);
+            // De un borde se recorta. En uno muy corto queda sitio para moverlo.
+            const edge = @min(6, @divTrunc(own.w, 4));
+            p.grab = .{ .frame = s.start, .start = mouse, .what = if (mouse[0] < near(from) + edge) .left else if (mouse[0] >= near(to) - edge) .right else .sound, .held = .{ s.skip, s.keep } };
+        }
+        u.canvas.fill(own, sound_back);
+        const channels = @max(s.channels, 1);
+        const part = s.part();
+        const each = @as(f32, @floatFromInt(part[1])) / @max(to - from, 1);
+        const count = part[0] + part[1];
+        const second = @as(f32, @floatFromInt(@max(g.fps, 1))) * axis.scale;
+        var x = left;
+        while (x < right) : (x += 1) {
+            // Lo más fuerte de lo que cae en este píxel, mirando unas cuantas muestras.
+            const px: f32 = @floatFromInt(x);
+            const start = part[0] + lossy(usize, (px - from) * each);
+            var gain: f32 = 1;
+            if (s.rise > 0) gain = @min(gain, (px - from) / (s.rise * second));
+            if (s.fall > 0) gain = @min(gain, (to - px) / (s.fall * second));
+            const step = @max(lossy(usize, each / 24), 1);
+            var most: u32 = 0;
+            var k = start;
+            while (k < @min(start + lossy(usize, each) + 1, count)) : (k += step) most = @max(most, @abs(@as(i32, s.samples.slice()[k * channels])));
+            const tall = @max(lossy(i32, @as(f32, @floatFromInt(most)) * @max(gain, 0) * @as(f32, @floatFromInt(own.h - 2)) / 32768), 1);
+            u.canvas.fill(.{ .x = x, .y = own.y + @divTrunc(own.h - tall, 2), .w = 1, .h = tall }, sound_wave);
+        }
+        if (p.sound == i + 1) border(u, own);
+        u.label(.{ .x = own.x + 4, .y = own.y, .w = own.w - 6, .h = own.h }, s.name.slice(), interface.text_color);
+    }
+    if (axis.shows(now)) u.canvas.fill(.{ .x = axis.pixel(now) - 1, .y = top, .w = 2, .h = bottom - top }, interface.accent);
+    if (!held) {
+        if (p.grab.ofSound()) p.grab = .{};
+        return;
+    }
+    if (!p.grab.ofSound() or p.sound == 0 or act.mute or act.split) return;
+    if (!p.grab.moving and @abs(mouse[0] - p.grab.start[0]) <= dead) return;
+    p.grab.moving = true;
+    const s = &g.sounds[p.sound - 1];
+    const moved = @as(f32, @floatFromInt(mouse[0] - p.grab.start[0])) / axis.scale;
+    act.hear(p.sound - 1, s);
+    const old: f32 = @floatFromInt(p.grab.frame);
+    const fps: f32 = @floatFromInt(@max(g.fps, 1));
+    const all_of_it = @as(f32, @floatFromInt(s.samples.len / @max(s.channels, 1))) / @as(f32, @floatFromInt(@max(s.rate, 1)));
+    const skip, const keep = p.grab.held;
+    const long = if (keep > 0) keep else all_of_it - skip;
+    switch (p.grab.what) {
+        .left => {
+            // Se quita por delante, y lo demás suena cuando sonaba.
+            const most = @max(@floor(long * fps) - 1, 0);
+            const by = @round(std.math.clamp(moved, -@min(old, @floor(skip * fps)), most));
+            act.start = lossy(u32, old + by);
+            act.skip = @max(skip + by / fps, 0);
+            act.keep = if (keep > 0) keep - by / fps else 0;
+        },
+        .right => {
+            const end = @round(long * fps + moved) / fps;
+            act.keep = if (end >= all_of_it - skip) 0 else @max(end, 1 / fps);
+        },
+        else => act.start = lossy(u32, @min(@max(@round(old + moved), 0), max_frame)),
+    }
+    act.sound = act.start != s.start or act.skip != s.skip or act.keep != s.keep;
 }
 
 /// La regla y las dos filas de claves.
@@ -431,6 +792,23 @@ const camera_groups = [_]Group{
     .{ .name = "Ángulos", .from = 4, .to = 6, .names = .{ "Giro", "Inclinación", "" }, .scale = degrees },
 };
 const bone_groups = [_]Group{.{ .name = "Rotación", .from = 0, .to = 3, .scale = degrees }};
+const material_groups = [_]Group{
+    .{ .name = "Color", .from = 0, .to = 3, .names = .{ "R", "V", "A" } },
+    .{ .name = "Acabado", .from = 3, .to = 5, .names = .{ "Metal", "Rugosidad", "" } },
+    .{ .name = "Emisión", .from = 5, .to = 6, .names = .{ "Emisión", "", "" } },
+    .{ .name = "Vidrio", .from = 6, .to = 8, .names = .{ "Vidrio", "Refracción", "" } },
+    .{ .name = "Color 2", .from = 8, .to = 11, .names = .{ "R", "V", "A" } },
+    .{ .name = "Dibujo", .from = 11, .to = 13, .names = .{ "Repeticiones", "Relieve", "" } },
+};
+const world_groups = [_]Group{
+    .{ .name = "Sol", .from = 0, .to = 2, .names = .{ "Giro", "Altura", "" }, .scale = degrees },
+    .{ .name = "Luz", .from = 2, .to = 5, .names = .{ "Sol", "Cielo", "Bruma" } },
+    .{ .name = "Desenfoque", .from = 5, .to = 6, .names = .{ "Desenfoque", "", "" } },
+    .{ .name = "Distancia", .from = 6, .to = 7, .names = .{ "Distancia", "", "" } },
+    .{ .name = "Exposición", .from = 7, .to = 8, .names = .{ "Exposición", "", "" } },
+    .{ .name = "Tono", .from = 8, .to = 11, .names = .{ "Contraste", "Color", "Calidez" } },
+    .{ .name = "Brillos", .from = 11, .to = 13, .names = .{ "Resplandor", "Viñeta", "" } },
+};
 const object_groups = [_]Group{
     .{ .name = "Posición", .from = 0, .to = 3 },
     .{ .name = "Rotación", .from = 3, .to = 6, .scale = degrees },
@@ -475,7 +853,17 @@ fn curves(u: *Ui, p: *Graph, g: *const Given, act: *Act, bar: *Row, r: Rect, axi
         .camera => &camera_groups,
         .bone => &bone_groups,
         .object => &object_groups,
+        .material => &material_groups,
+        .world => &world_groups,
     };
+    // Sin las dos cosas no tiene sitio, pero existe, para no cambiar cuál se está usando.
+    const other = if (g.kind == .camera or g.kind == .world) "Luz y lente" else "Material";
+    if (u.button(bar.cell(if (g.both) text * 6 else 0), other, p.look) and g.both) {
+        p.look = !p.look;
+        p.group = 0;
+        p.chosen = false;
+        return;
+    }
     if (p.group >= groups.len) {
         p.group = 0;
         p.chosen = false;

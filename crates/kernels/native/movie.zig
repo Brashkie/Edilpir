@@ -191,9 +191,24 @@ const weave: [64]f32 = table: {
     break :table t;
 };
 
-fn far(a: u32, b: u32) bool {
-    inline for (0..3) |c| if (@abs(@as(i32, channel(a, c)) - channel(b, c)) > slack) return true;
+fn far(a: u32, b: u32, most: u32) bool {
+    inline for (0..3) |c| if (@abs(@as(i32, channel(a, c)) - channel(b, c)) > most) return true;
     return false;
+}
+
+/// Una diferencia pequeña no se ve al pasar, pero al quedarse deja una sombra de lo que
+/// había: a los pocos fotogramas también se pinta.
+const patience = 3;
+const paint_now = 0x80 << 24;
+
+/// Lo que hay que recordar de un píxel que ahora es `p` y se pintó como `q`. Los ocho bits
+/// que no son color cuentan cuánto lleva siendo un poco distinto.
+fn judge(p: u32, q: u32, first: bool) u32 {
+    const color = p & 0xFF_FF_FF;
+    if (first or far(p, q, slack)) return color | paint_now;
+    if (!far(p, q, slack / 4)) return q & 0xFF_FF_FF;
+    const age = (q >> 24 & 0x7F) + 1;
+    return if (age >= patience) color | paint_now else q & 0xFF_FF_FF | age << 24;
 }
 
 fn word(a: Allocator, out: *Bytes, v: usize) Allocator.Error!void {
@@ -215,8 +230,9 @@ fn gif(a: Allocator, pixels: []const u32, last: []u32, w: usize, h: usize, first
     var x0, var y0, var x1, var y1 = .{ w, h, @as(usize, 0), @as(usize, 0) };
     const bins = try a.alloc(Bin, 1 << 15);
     @memset(bins, .{});
-    for (pixels, last, 0..) |p, q, i| {
-        if (!first and !far(p, q)) continue;
+    for (pixels, last, 0..) |p, *q, i| {
+        q.* = judge(p, q.*, first);
+        if (q.* & paint_now == 0) continue;
         x0 = @min(x0, i % w);
         x1 = @max(x1, i % w + 1);
         y0 = @min(y0, i / w);
@@ -240,11 +256,11 @@ fn gif(a: Allocator, pixels: []const u32, last: []u32, w: usize, h: usize, first
         const i = y * w + x;
         const o = &drawn[(y - y0) * (x1 - x0) + x - x0];
         const p = pixels[i];
-        if (!first and !far(p, last[i])) {
+        if (last[i] & paint_now == 0) {
             o.* = clear;
             continue;
         }
-        last[i] = p;
+        last[i] = p & 0xFF_FF_FF;
         const by = weave[y % 8 * 8 + x % 8] * spread;
         var bin: usize = 0;
         inline for (0..3) |c| {
@@ -299,7 +315,7 @@ const coarse = [2][64]u8{ .{
     47, 66, 99, 99, 99, 99, 99, 99,
 } ++ @as([32]u8, @splat(99)) };
 
-const Table = struct {
+pub const Table = struct {
     counts: [16]u8,
     symbols: []const u8,
 
@@ -321,7 +337,7 @@ const Table = struct {
 };
 
 const steps = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b";
-const tables = [4]Table{
+pub const tables = [4]Table{
     .{ .counts = .{ 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 }, .symbols = steps },
     .{ .counts = .{ 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125 }, .symbols = "\x01\x02\x03\x00\x04\x11\x05\x12\x21\x31\x41\x06\x13\x51\x61\x07\x22\x71\x14\x32\x81\x91\xa1\x08\x23\x42\xb1\xc1\x15\x52\xd1\xf0\x24\x33\x62\x72\x82\x09\x0a\x16\x17\x18\x19\x1a\x25\x26\x27\x28\x29\x2a\x34\x35\x36\x37\x38\x39\x3a\x43\x44\x45\x46\x47\x48\x49\x4a\x53\x54\x55\x56\x57\x58\x59\x5a\x63\x64\x65\x66\x67\x68\x69\x6a\x73\x74\x75\x76\x77\x78\x79\x7a\x83\x84\x85\x86\x87\x88\x89\x8a\x92\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa" },
     .{ .counts = .{ 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0 }, .symbols = steps },
@@ -577,6 +593,14 @@ test "un GIF se lee como dice la norma y se parece a lo que era" {
     }
     // Después del primero solo va lo que cambia.
     try testing.expect(sizes[1] < sizes[0] / 3);
+    // Lo que casi no cambia acaba siendo exacto: no queda una sombra.
+    const still = try a.alloc(u32, w * h);
+    for ([_]u32{ 0x404040, 0x434343, 0x434343, 0x434343, 0x434343 }, 0..) |c, k| {
+        @memset(still, c);
+        const data = try gif(a, still, last, w, h, k == 0, 4);
+        _ = try paint(a, if (k == 0) data[32..] else data, canvas, w);
+    }
+    try testing.expectEqual(0x434343, canvas[w * 5 + 7]);
     // Sin cambios también es un fotograma.
     _ = try paint(a, try gif(a, try sample(a, w, h, 38), last, w, h, false, 4), canvas, w);
 }

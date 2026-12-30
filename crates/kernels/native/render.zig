@@ -548,6 +548,12 @@ export fn edilpir_render_scene(shown: *Shown, instances: [*]Instance, shapes: [*
 }
 
 /// Cambia el acabado sin descartar lo acumulado. La abertura y el enfoque son de la escena.
+/// El acabado, sobre una imagen que no sale de un render.
+export fn edilpir_finish_view(pool: *tasks.Pool, lens: *const lenses.Lens, width: usize, height: usize, image: [*]u32) void {
+    const l = lens.clean();
+    if (l.grades() or l.exposure != 0) lenses.Finish.retouch(pool, l, width, height, image);
+}
+
 export fn edilpir_render_finish(shown: *Shown, lens: *const lenses.Lens) void {
     const r = Render.of(shown);
     const old = r.lens;

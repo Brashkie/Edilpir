@@ -32,7 +32,9 @@ comptime {
     _ = @import("skeleton.zig");
     _ = @import("bind.zig");
     _ = @import("side.zig");
+    _ = @import("montage.zig");
     _ = @import("physics.zig");
+    _ = @import("skin.zig");
     _ = @import("tasks.zig");
     _ = @import("comb.zig");
     _ = @import("strands.zig");

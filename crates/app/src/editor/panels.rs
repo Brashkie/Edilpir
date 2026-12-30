@@ -120,6 +120,15 @@ enum Order {
     KeyWorld,
     StopWorld,
     CloneAlong,
+    Watery,
+    OpenSound,
+    OpenClip,
+    AddTitle,
+    AddCard,
+}
+
+fn water() -> Material {
+    Material { color: [0.8, 0.93, 1.0], glass: 1.0, ior: 1.33, roughness: 0.0, ..Material::default() }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -740,6 +749,7 @@ impl Editor {
                 | Order::PinChosen
                 | Order::Unpin
                 | Order::KeepPhysics
+                | Order::Watery
                 | Order::Shave
                 | Order::HairAll
                 | Order::HairChosen
@@ -850,6 +860,9 @@ impl Editor {
         }
         if edit.act.order == Order::KeepPhysics && to.physics.kind != PhysicsKind::None {
             self.keep_physics(to);
+        }
+        if edit.act.order == Order::Watery {
+            to.paint(water(), self.now());
         }
     }
 
@@ -989,6 +1002,10 @@ impl Editor {
                 }
             }
             Order::KeepPhysics => changed |= self.keep_physics(object),
+            Order::Watery => {
+                object.paint(water(), self.now());
+                changed = true;
+            }
             _ => {}
         }
         changed
@@ -1182,6 +1199,9 @@ impl Editor {
         match act.order {
             Order::New => return Some(Request::New),
             Order::Open => return Some(Request::Open),
+            Order::OpenSound => return Some(Request::OpenSound),
+            Order::OpenClip => return Some(Request::OpenClip),
+            Order::AddTitle | Order::AddCard => self.add_plain_clip(act.order == Order::AddTitle),
             Order::Save => return Some(Request::Save),
             Order::SaveAs => return Some(Request::SaveAs),
             Order::ExportModel => return Some(Request::ExportModel),

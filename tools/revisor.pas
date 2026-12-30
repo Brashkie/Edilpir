@@ -59,6 +59,7 @@ type
     Notes: array of AnsiString;
     Version, Next, Last, Rate, CameraKeys: LongWord;
     Seen: AnsiString;
+    Sounds: LongWord;
     procedure Note(const What: AnsiString);
     function Track(var R: TReader; Width: Integer): LongWord;
     procedure Slope(var R: TReader; Width: Integer);
@@ -76,6 +77,8 @@ type
     procedure ReadHair(var R: TReader);
     procedure ReadComb(var R: TReader);
     procedure ReadSwarm(var R: TReader);
+    procedure ReadSounds(var R: TReader);
+    procedure ReadClips(var R: TReader);
     procedure ReadOwn(var R: TReader; Before, Reals, After: Integer; const Name: AnsiString);
     procedure Block(const Tag: AnsiString; var R: TReader);
     procedure CheckMesh(Index: Integer);
@@ -439,7 +442,7 @@ begin
   for I := 0 to High(Objects) do
   begin
     Kind := R.Whole;
-    if Kind > 4 then Bad('física desconocida');
+    if Kind > 5 then Bad('física desconocida');
     Objects[I].Physical := Kind > 0;
     R.Numbers(8);
     R.Numbers(Int64(R.Whole) * 3);
@@ -519,6 +522,49 @@ begin
 end;
 
 { Un ajuste que cada objeto puede tener o no: enteros, números y más enteros. }
+procedure TChecker.ReadSounds(var R: TReader);
+var
+  I, Count, Channels, Speed, Size: LongWord;
+begin
+  Count := R.Whole;
+  if Count > 16 then Bad('demasiados sonidos');
+  Sounds := Count;
+  for I := 1 to Count do
+  begin
+    R.Text;
+    Channels := R.Whole;
+    Speed := R.Whole;
+    R.Whole;
+    R.Numbers(1);
+    if (Channels = 0) or (Channels > 2) or (Speed = 0) or (Speed > 768000) then Bad('sonido no válido');
+    Size := R.Whole;
+    R.Take(Int64(Size) * 2);
+    if (Size = 0) or (Size mod Channels <> 0) then Bad('sonido no válido');
+  end;
+end;
+
+{ Lo que se ve encima de la escena: imágenes, vídeos, títulos y colores. }
+procedure TChecker.ReadClips(var R: TReader);
+var
+  I, K, Count, Kind, Blend: LongWord;
+  Data: AnsiString;
+begin
+  Count := R.Whole;
+  if Count > 24 then Bad('demasiadas cosas en el montaje');
+  for I := 1 to Count do
+  begin
+    R.Text;
+    Kind := R.Whole;
+    { Cuándo empieza y cuánto dura: el programa recorta lo que se pase. }
+    for K := 1 to 2 do R.Whole;
+    Blend := R.Whole;
+    R.Numbers(13);
+    Data := R.Text;
+    if (Kind = 0) or (Kind > 4) or (Blend > 3) then Bad('montaje no válido');
+    if (Data <> '') <> (Kind <= 2) then Bad('montaje no válido');
+  end;
+end;
+
 procedure TChecker.ReadOwn(var R: TReader; Before, Reals, After: Integer; const Name: AnsiString);
 var
   I, K: Integer;
@@ -618,6 +664,9 @@ begin
     'MUND': R.Numbers(4);
     'AIRE': R.Numbers(1);
     'LENT': R.Numbers(8);
+    'SONI': ReadSounds(R);
+    'SONC': R.Numbers(Sounds * 4);
+    'CLIP': ReadClips(R);
     'FISI': ReadPhysics(R);
     'SOLI':
       for I := 0 to High(Objects) do

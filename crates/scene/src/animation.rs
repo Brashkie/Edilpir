@@ -1,6 +1,8 @@
 //! Fotogramas clave. Los guarda e interpola el núcleo en Zig
 //! (`crates/kernels/native/track.zig`).
 
+use crate::montage::{self, Clip};
+use crate::sound::{MOST, Sound};
 use crate::store::{self, Keys};
 use crate::{Lens, Material, Object, ObjectId, Scene, Shared, Transform, World};
 use edilpir_math::vec3;
@@ -147,7 +149,7 @@ fn bit(value: usize, side: Side) -> u32 {
 /// cuál de ellos.
 pub trait Curves {
     /// Todos los valores en un instante; sobran los últimos.
-    fn sample(&self, frame: f32) -> [f32; 9];
+    fn sample(&self, frame: f32) -> [f32; 16];
     /// Pendiente en unidades por fotograma. Con `None` vuelve a ser automática.
     fn set_slope(&mut self, frame: u32, value: usize, side: Side, slope: Option<f32>);
     /// Cambia un valor de una clave que ya existe.
@@ -155,7 +157,7 @@ pub trait Curves {
 }
 
 impl<const N: usize> Curves for Track<N> {
-    fn sample(&self, frame: f32) -> [f32; 9] {
+    fn sample(&self, frame: f32) -> [f32; 16] {
         let values = self.at(frame).unwrap_or([0.0; N]);
         std::array::from_fn(|i| values.get(i).copied().unwrap_or(0.0))
     }
@@ -198,11 +200,14 @@ pub struct Timeline {
     pub camera: Track<6>,
     /// Sol, cielo, objetivo y acabado.
     pub weather: Tints,
+    /// Los huecos libres están vacíos.
+    pub sounds: [Sound; MOST],
+    pub clips: [Clip; montage::MOST],
 }
 
 impl Default for Timeline {
     fn default() -> Self {
-        Timeline { end: 100, fps: 24, camera: Track::default(), weather: Tints::default() }
+        Timeline { end: 100, fps: 24, camera: Track::default(), weather: Tints::default(), sounds: Default::default(), clips: Default::default() }
     }
 }
 

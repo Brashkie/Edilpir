@@ -24,19 +24,26 @@ impl Drop for Arena {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Level {
-    pixels: *const u32,
-    width: u32,
-    height: u32,
+pub(crate) struct Level {
+    pub pixels: *const u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[repr(C)]
-struct Opened {
-    levels: [Level; 26],
-    count: usize,
+pub(crate) struct Opened {
+    pub levels: [Level; 26],
+    pub count: usize,
     mean: [f32; 3],
-    message: *const u8,
-    message_size: usize,
+    pub message: *const u8,
+    pub message_size: usize,
+}
+
+impl Opened {
+    pub fn empty() -> Opened {
+        let empty = Level { pixels: std::ptr::null(), width: 0, height: 0 };
+        Opened { levels: [empty; 26], count: 0, mean: [0.0; 3], message: std::ptr::null(), message_size: 0 }
+    }
 }
 
 #[repr(C)]
@@ -115,9 +122,7 @@ pub struct Picture {
 
 /// Llama al núcleo y copia la imagen, o el mensaje si no la hay.
 fn picture(call: impl FnOnce(*mut Opened) -> *mut c_void) -> Result<Picture, String> {
-    let empty = Level { pixels: std::ptr::null(), width: 0, height: 0 };
-    let mut out =
-        Opened { levels: [empty; 26], count: 0, mean: [0.0; 3], message: std::ptr::null(), message_size: 0 };
+    let mut out = Opened::empty();
     let _arena = Arena::new(call(&mut out));
     if out.count == 0 {
         // SAFETY: el texto dura lo que la respuesta.
@@ -448,6 +453,38 @@ pub struct Project<'a> {
     pub forces: [f32; 3],
     /// Objetivo y acabado, en el orden de `render::Lens`.
     pub lens: [f32; 8],
+    pub sounds: List<'a, Sound<'a>>,
+    pub clips: List<'a, Clip<'a>>,
+}
+
+/// Algo del montaje.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Clip<'a> {
+    /// De un título, lo que dice.
+    pub name: List<'a, u8>,
+    pub data: List<'a, u8>,
+    /// Imagen, vídeo, título o color, desde 1.
+    pub kind: u32,
+    pub start: u32,
+    pub length: u32,
+    pub blend: u32,
+    /// Lo que se salta, lo que tarda en aparecer y en irse, lo que dura entero, opacidad,
+    /// centro, tamaño, lo que crece, lo que se quita del fondo y color.
+    pub values: [f32; 13],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Sound<'a> {
+    pub name: List<'a, u8>,
+    pub samples: List<'a, i16>,
+    pub channels: u32,
+    pub rate: u32,
+    pub start: u32,
+    pub volume: f32,
+    /// Lo que se salta, lo que suena, lo que tarda en subir y en apagarse, en segundos.
+    pub cut: [f32; 4],
 }
 
 /// Archivo completo de un proyecto.
@@ -477,6 +514,8 @@ pub fn read_project<R>(data: &[u8], use_it: impl FnOnce(&Project) -> R) -> Resul
         world: [0.0; 4],
         forces: [0.0; 3],
         lens: [0.0; 8],
+        sounds: List::default(),
+        clips: List::default(),
     };
     let (mut message, mut size) = (std::ptr::null(), 0);
     // SAFETY: lo leído dura lo que la respuesta y `data`, y `use_it` no puede

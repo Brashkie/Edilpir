@@ -578,7 +578,84 @@ pub const World = extern struct {
     }
 };
 /// Posición, distancia y giro de la cámara en `camera`, y lo del mundo en `weather`.
-const Timeline = extern struct { end: u32, fps: u32, camera: Track, weather: Track };
+const Timeline = extern struct { end: u32, fps: u32, camera: Track, weather: Track, sounds: [most_sounds]Sound, clips: [most_clips]Clip };
+
+/// Lo que cabe en el montaje.
+pub const most_clips = 24;
+
+/// Lo que se ve encima de la escena durante un rato: una imagen, un vídeo, un título o un
+/// color. Los de después tapan a los de antes. Coincide con el de
+/// `crates/scene/src/montage.rs`.
+pub const Clip = extern struct {
+    /// De un título, lo que dice.
+    name: Text,
+    /// El archivo tal cual.
+    data: Text,
+    kind: enum(u32) { none, picture, film, title, card },
+    /// En fotogramas.
+    start: u32,
+    length: u32,
+    blend: u32,
+    /// En segundos: lo que se salta del comienzo de un vídeo, lo que tarda en aparecer y en
+    /// irse, y lo que dura el vídeo entero.
+    skip: f32,
+    rise: f32,
+    fall: f32,
+    whole: f32,
+    opacity: f32,
+    /// Dónde cae su centro, de 0 a 1, lo que mide y cuánto crece mientras se ve.
+    at: [2]f32,
+    size: f32,
+    zoom: f32,
+    /// Si no es 0, se quita el color de la esquina y los parecidos.
+    key: f32,
+    color: [3]f32,
+
+    fn equal(x: *const Clip, y: *const Clip) bool {
+        const from = @offsetOf(Clip, "kind");
+        // Lo que hay después del color es relleno.
+        const to = @offsetOf(Clip, "color") + @sizeOf([3]f32);
+        return std.mem.eql(u8, std.mem.asBytes(x)[from..to], std.mem.asBytes(y)[from..to]) and
+            std.mem.eql(u8, x.name.slice(), y.name.slice()) and x.data.len == y.data.len and
+            (x.data.items == y.data.items or std.mem.eql(u8, x.data.slice(), y.data.slice()));
+    }
+};
+
+/// Los sonidos que caben.
+pub const most_sounds = 16;
+
+/// Un sonido de la animación. Coincide con el de `crates/scene/src/sound.rs`.
+pub const Sound = extern struct {
+    name: Text,
+    samples: Shared(i16),
+    channels: u32,
+    rate: u32,
+    /// Fotograma en el que empieza.
+    start: u32,
+    volume: f32,
+    /// En segundos: lo que se salta del comienzo, lo que suena (0, hasta el final), lo que
+    /// tarda en subir y lo que tarda en apagarse.
+    skip: f32,
+    keep: f32,
+    rise: f32,
+    fall: f32,
+
+    /// El primer instante que suena y cuántos lo hacen.
+    pub fn part(s: *const Sound) [2]usize {
+        const all = s.samples.len / @max(s.channels, 1);
+        const speed: f64 = @floatFromInt(s.rate);
+        const from = @min(std.math.lossyCast(usize, @round(s.skip * speed)), all);
+        const count = if (s.keep > 0) std.math.lossyCast(usize, @round(s.keep * speed)) else all;
+        return .{ from, @min(count, all - from) };
+    }
+
+    fn equal(x: *const Sound, y: *const Sound) bool {
+        return x.channels == y.channels and x.rate == y.rate and x.start == y.start and x.volume == y.volume and
+            x.skip == y.skip and x.keep == y.keep and x.rise == y.rise and x.fall == y.fall and
+            std.mem.eql(u8, x.name.slice(), y.name.slice()) and x.samples.len == y.samples.len and
+            (x.samples.items == y.samples.items or std.mem.eql(i16, x.samples.slice(), y.samples.slice()));
+    }
+};
 
 const Scene = extern struct {
     objects: Objects,
@@ -591,6 +668,14 @@ const Scene = extern struct {
         new.objects = s.objects.copy();
         new.timeline.camera = s.timeline.camera.retain();
         new.timeline.weather = s.timeline.weather.retain();
+        for (&new.timeline.sounds) |*o| {
+            _ = o.name.retain();
+            _ = o.samples.retain();
+        }
+        for (&new.timeline.clips) |*o| {
+            _ = o.name.retain();
+            _ = o.data.retain();
+        }
         return new;
     }
 
@@ -598,6 +683,14 @@ const Scene = extern struct {
         s.objects.free();
         s.timeline.camera.release();
         s.timeline.weather.release();
+        for (&s.timeline.sounds) |*o| {
+            o.name.release();
+            o.samples.release();
+        }
+        for (&s.timeline.clips) |*o| {
+            o.name.release();
+            o.data.release();
+        }
     }
 
     pub fn find(s: *const Scene, id: u32) ?usize {
@@ -620,6 +713,8 @@ const Scene = extern struct {
         if (!alike(x.world, y.world) or x.next_id != y.next_id or x.objects.len != y.objects.len) return false;
         if (x.timeline.end != y.timeline.end or x.timeline.fps != y.timeline.fps) return false;
         if (!x.timeline.camera.equal(y.timeline.camera) or !x.timeline.weather.equal(y.timeline.weather)) return false;
+        for (&x.timeline.sounds, &y.timeline.sounds) |*o, *q| if (!o.equal(q)) return false;
+        for (&x.timeline.clips, &y.timeline.clips) |*o, *q| if (!o.equal(q)) return false;
         if (x.objects.items == y.objects.items) return true;
         for (x.objects.slice(), y.objects.slice()) |o, p| if (!o.savesLike(p)) return false;
         return true;

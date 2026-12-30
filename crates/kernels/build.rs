@@ -60,6 +60,16 @@ fn main() {
         jobs.push(args.iter().map(|a| a.to_string()).collect());
         archive.push(object);
     }
+    // Estos llevan dentro las dos versiones.
+    for name in ["closest", "layers"] {
+        let object = out.join(format!("{name}.o")).display().to_string();
+        jobs.push(owned(&[
+            "cc", "-c", &format!("native/{name}.c"), "-o", &object, "-target", &target, "-O3", "-std=c11",
+            "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-math-errno", "-fno-sanitize=undefined",
+            "-fno-stack-protector",
+        ]));
+        archive.push(object);
+    }
     if arch == "x86_64" {
         let object = out.join("crc.o").display().to_string();
         jobs.push(owned(&["cc", "-c", "native/crc.S", "-o", &object, "-target", &target]));

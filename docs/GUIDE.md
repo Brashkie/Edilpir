@@ -8,6 +8,8 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 - [Controls](#controls)
 - [Animation](#animation)
 - [Curves](#curves)
+- [Sound](#sound)
+- [Video editing](#video-editing)
 - [Clones](#clones)
 - [3D text](#3d-text)
 - [Physics](#physics)
@@ -206,9 +208,9 @@ The wheel zooms the timeline; with Shift, it scrolls it.
 
 **Exportar** (export) saves the animation at render quality. The button next to it chooses the format, and the next one the size:
 
-- **Imágenes** (images): one PNG per frame, in a new folder. Use it to edit the video in another program.
+- **Imágenes** (images): one PNG per frame, in a new folder, with a `.wav` next to them if there is sound. Use it to edit the video in another program.
 - **Vídeo AVI**: a single file that most video players and editors open.
-- **GIF**: plays on any web page. It has fewer colors, and at more than 50 frames per second it skips some.
+- **GIF**: plays on any web page. It has no sound and fewer colors, and at more than 50 frames per second it skips some.
 
 **Muestras** (samples) sets the quality of each frame. You can keep working in the meantime; Esc cancels it. A video that is canceled leaves no file.
 
@@ -217,6 +219,8 @@ The wheel zooms the timeline; with Shift, it scrolls it.
 A material can change over time: its color, metal, roughness, emission and glass. In the **Material** page, open **Animar el material** (animate the material) and press **Clave del material** (material key). From then on, every change you make in that page adds a key at the current frame.
 
 The sun, the sky, the focus and the finish of the image work the same way from the **Mundo y cámara** (world and camera) page: open **Animar luz y cámara** and press **Clave de luz y cámara**. With nothing selected, the timeline shows these keys in the **Mundo** row, where you can drag them.
+
+Their curves are edited with **Curvas**, like those of objects. If the object has both movement and material keys, the **Material** button switches between them; for the camera, the button is **Luz y lente** (light and lens).
 
 **Quitar todas** (remove all) stops the animation and keeps what you see.
 
@@ -245,6 +249,45 @@ The kind, the thickness, the smoothness and the exact place of each point are on
 
 **To move something along a curve**, select it, Shift + click the curve and press **Llevar lo elegido** (carry the selection) in the **Recorrerla** section. With **Llevar la cámara** (carry the camera), the camera travels along it. Both write normal keys, which you can adjust afterwards; if you change the curve, press it again.
 
+## Sound
+
+![Two sounds on the timeline](imagenes/sonido.png)
+
+Drag a `.wav` file onto the window, or use **Archivo > Añadir sonido** (add sound). It starts at the current frame and appears as a wave under the keys, in the **Sonidos** (sounds) row.
+
+- Drag it to change when it starts. Drag its left or right edge to trim it; nothing is lost, and dragging the edge back recovers it.
+- Click it to show its settings in place of the key buttons: **Volumen** (volume), from 0 to 4; **Sube en (s)** and **Baja en (s)**, the seconds it takes to fade in and out; **Partir aquí** (split here), which cuts it in two at the current frame; and **Quitar sonido** (remove sound). Click a key or an empty part of the row to go back.
+
+Press Space to hear it with the animation. Sounds are saved inside the project, and videos exported as AVI include them.
+
+## Video editing
+
+![A title, a logo and a second video over the scene, with their rows on the timeline](imagenes/montaje.png)
+
+Images, videos, titles and plain colors can go over the scene, in the view and in everything you export. They are in the **Montaje** (editing) rows of the timeline, and the view shows them while the timeline is open.
+
+**To add something** at the current frame:
+
+- **Archivo > Imagen o vídeo al montaje** (image or video): a `.png`, a `.jpg` or an `.avi`. You can also drag the file onto the window; for an image, open the timeline first and select nothing, or it becomes the texture of the selected object. The sound of a video goes to the **Sonidos** row.
+- **Archivo > Título al montaje** (title): type the text and press Enter.
+- **Archivo > Color al montaje** (color): covers the whole image. A black one with fades makes a fade from black or to black.
+
+**On the timeline**, drag a clip to move it, or its edges to trim it. The upper rows cover the lower ones. Click a clip to see its settings:
+
+| Setting | What it does |
+|---|---|
+| **Opacidad** (opacity) | From invisible to solid |
+| **Tamaño** (size), **X**, **Y** | How large it is and where its center goes, from 0 to 1. At size 1 an image fits the frame; for a title it is the height of the letters |
+| **Crece** (grows) | Zooms in slowly while it is seen, or out if it is negative |
+| **Quitar fondo** (remove background) | In images and videos, makes the color of the top left corner transparent, and similar ones as you raise it. Transparent `.png` files don't need it |
+| **Rojo**, **Verde**, **Azul** (red, green, blue) | The color of a title or a plain color |
+| **Aparece en (s)**, **Se va en (s)** | Seconds it takes to fade in and out |
+| **Normal** | Click it to change how it blends: **Sumar** (add) for light and fire, **Multiplicar** (multiply) for shadows and paper, **Trama** (screen) for a softer glow |
+
+**Escribir** (write) changes the text of a title. **Partir aquí** (split here) cuts the clip in two at the current frame, **Al frente** (to front) puts it above the others and **Quitar** (remove) takes it away.
+
+If a clip covers the whole image, the scene behind it isn't rendered, so those frames export almost instantly. Files are saved inside the project.
+
 ## Clones
 
 ![The editor: a cube repeated in a wave, and a 3D text](imagenes/video-editor.gif)
@@ -267,7 +310,7 @@ To line the copies up along a curve, for a fence, a chain or a train, click the 
 
 To place the copies over another object, or to use one as the field, click that object first, then Shift + click the repeated one, and press **Encima** (on top) or **Usar otro objeto** (use another object).
 
-**Convertir en objetos** (convert to objects) turns up to 2,000 copies into separate objects. **No repetir** (stop repeating) goes back to one.
+**Convertir en objetos** (convert to objects) turns up to 2,000 copies into separate objects, which keep their physics. **No repetir** (stop repeating) goes back to one.
 
 ## 3D text
 
@@ -282,6 +325,7 @@ The **Física** (physics) page of the panel sets what the selected object does i
 - **Tela** (cloth): hangs, folds, and collides with other objects and with itself. It needs plenty of vertices to fold well; a few thousand is a good amount.
 - **Rígido** (rigid): falls and collides without deforming.
 - **Aguanta** (holds): stays still until something hits it, then behaves as rigid.
+- **Líquido** (liquid): see [Liquids](#liquids).
 - **Fijo** (fixed): the others collide with it. It can be animated with keys, in which case it pushes them.
 
 Press Space to see it. It is computed in the background, always starting at frame 0, and playback waits when it has to. The document doesn't change: you only see where everything would be. If you change something that affects the simulation, it is computed again.
@@ -291,6 +335,31 @@ Pin a cloth with **Por arriba** (from the top) or, coming from edit mode, with t
 When you like the result, **Convertir en claves** (convert to keys) transfers the movement of a rigid object to the timeline, and **Dejar la malla como se ve** (keep the mesh as shown) turns the cloth, at that frame, into a normal mesh. Both can be undone.
 
 Gravity and wind are on the **Mundo y cámara** (world and camera) page. Exported animations include the simulation.
+
+### Clones
+
+![Cubes rain on three chrome rings](imagenes/video-clones.gif)
+
+If the object is repeated with [clones](#clones), each copy is a separate body, with the weight you set. **Rígido** and **Aguanta** copies fall and collide one by one, starting where they are at frame 0. **Fijo** copies are obstacles, and push the others as their effects or keys move them. Leave some space between copies: if they overlap at the start, they push each other away.
+
+### Liquids
+
+![Water falls into a glass tank and lifts three objects](imagenes/video-agua.gif)
+
+**Líquido** fills a closed object with drops, which fall, splash and join into a smooth surface. Set the ground and the container to **Fijo**, and whatever should float or sink to **Rígido**.
+
+- **Mana a (m/s)** (flows at): at 0, the whole object falls at once. Above 0, the object becomes a tap that keeps pouring at that speed. It pours towards the bottom of the object, and follows its keys.
+- **Tamaño de gota (m)** (drop size): smaller drops give more detail and take longer. At 0 it is chosen for you. All the liquids in a scene use the same size.
+- **Espesor** (thickness): from water to honey.
+- **Rozamiento** (friction): how much it sticks to what it touches.
+- **Peso (kg/litro)** (weight): water weighs 1. Lighter objects float.
+- **Material de agua** (water material): makes it clear, with the refraction of water.
+
+![A canvas sags under the water that falls on it](imagenes/video-lona.gif)
+
+Cloth holds liquids too: a pinned canvas sags with the weight and keeps the water in, and a loose sheet floats and moves with it. A closed cloth with **Aire dentro** floats like a balloon.
+
+A container needs walls thicker than a drop, or the liquid may leak through. Cloth doesn't have this limit. **Dejar la malla como se ve** turns the liquid, at that frame, into a normal mesh.
 
 ### Breaking an object into pieces
 
@@ -372,7 +441,7 @@ On the **Mundo** (world) page, **Atmósfera** (atmosphere) computes the color of
 
 ## Camera lens and finish
 
-Two sections of the **Mundo y cámara** (world and camera) page change how the render looks. They don't affect the working view.
+Two sections of the **Mundo y cámara** (world and camera) page change how the image looks. The finish is also seen in the working view, except while you edit or sculpt; the blur, only in the render.
 
 **Enfoque de la cámara** (camera focus) blurs what is out of focus, as a real lens does. Raise **Desenfoque** (blur) until you like it. The camera focuses on whatever is in the center; **A lo elegido** (on the selection) fixes the distance to the selected object.
 
@@ -478,21 +547,24 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 
 ## Current limitations
 
-- Linux support is an early preview: it has only been tested against a simulated display.
+- Linux support is an early preview: it is tested automatically on a virtual display, but not yet on a real desktop. Sound there uses the `aplay` program and has not been tested; without it, playback is silent.
 - Letters outside Western European languages appear as `?` in the interface.
 - Edit mode supports meshes of up to 1,000,000 faces. With a million selected, moving them runs at about 25 frames per second.
 - Sculpting is fluid with hundreds of thousands of triangles. With a million, it runs at about 60 frames per second, or 40 with dynamic detail.
-- Objects, the camera, bones, materials, light and the camera lens can be animated. Wind, gravity, images and the values of material nodes cannot. The keys of materials and light can be moved on the timeline, but their curves can't be edited.
-- The blur and the finish of the image are only seen in the render, and an orthographic view has no blur.
+- Objects, the camera, bones, materials, light and the camera lens can be animated. Wind, gravity, images and the values of material nodes cannot.
+- The blur is only seen in the render, and an orthographic view has no blur.
 - A curve has a single line of up to 2,000 points. What travels along it follows the shape it had when you pressed the button.
 - Breaking needs a closed object and makes up to 500 pieces. They are separate objects without a common parent, and the cut uses the same material as the outside.
 - With automatic weights, small dents may appear at armpits and groins; painting weights fixes them. Very large rotations make the joint narrower.
 - A skeleton can have up to 255 bones and belongs to a single object. If several objects share one in a glTF file, each gets its own copy.
 - Bones only rotate. If a glTF file also moves or resizes them, the rotation is imported and a warning is shown.
-- Video has no sound, and an `.avi` can take up to 4 GB. Its frames are compressed one by one, so it takes more space than modern formats.
-- Clones: up to 20,000 per object. Physics ignores them until you convert them to objects. While you edit or sculpt the original, only it is shown.
+- Up to 16 sounds per project, of up to ten minutes in stereo each, and only from uncompressed `.wav` files.
+- Up to 24 clips in the video editing rows. Videos must be `.avi` with Motion JPEG images, such as those Edilpir exports; `.mp4` files need converting first. Each file can take up to 512 MB. The position, size and opacity of a clip have no keys: they only change with its fades and its zoom.
+- An `.avi` can take up to 4 GB. Its frames are compressed one by one, so it takes more space than modern formats.
+- Clones: up to 20,000 per object. Physics accepts up to 4,000 copies per scene, or 4 million triangles; it ignores their appearance effect, so all of them are there from the start. The copies of a cloth or a liquid all move the same way. Rounded cubes repeated 576 times take about 41 ms per frame, and 1,056 about 91. While you edit or sculpt the original, only it is shown.
 - 3D text uses one font, the first suitable one found in the system, and a single line. A project keeps its letters on a computer without that font, but changing the text there uses another one.
 - Physics uses every thread. On an i5-10400, a cloth with 10,000 vertices takes 12 to 14 ms per frame, and 200 colliding boxes take 12 to 19 ms.
+- Liquids: up to 100,000 drops; 12,000 with three floating objects take about 39 ms per frame. Wind carries the splashes and pushes the surface a little. They don't wake objects set to **Aguanta**, and wet cloth doesn't change color. A canvas under 170 kg of water stretches by more than it would in reality, and a few drops may get through in a violent fall. Drops that fall 10 m below everything else disappear.
 - Cloth collides at its vertices: a spike finer than the mesh can poke through between them. Very fast collisions between cloths can pass through.
 - Orthographic is a property of the view: it isn't saved in the file or animated with the camera.
 - Joining and subtracting need closed objects. The commands that apply the result at once also need them without bones or animation. All of the result gets a single material.

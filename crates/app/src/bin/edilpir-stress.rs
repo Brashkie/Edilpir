@@ -8,7 +8,8 @@ use edilpir_math::{Vec3, vec3};
 use edilpir_kernels::{sky::Air, tasks::Pool};
 use edilpir_platform::{Button, Event, Key, Modifiers, memory_use};
 use edilpir_kernels::hair::{Comb, Dab};
-use edilpir_scene::{Curve, CurveKind, starting, Clones, Letters, Hair, Swarm, Physics, PhysicsKind, Bone, Curves, Side, Maps, Node, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
+use edilpir_kernels::sound::Clip;
+use edilpir_scene::{Clip as Piece, Sound, Curve, CurveKind, starting, Clones, Letters, Hair, Swarm, Physics, PhysicsKind, Bone, Curves, Side, Maps, Node, Pattern, Scene, Shared, Sky, Texture, WeightMode, WeightStroke, load, save, stored_png};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -432,9 +433,13 @@ impl Random {
 fn chaos_scene() -> Scene {
     let mut scene = demo_scene();
     let raw = [0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255];
-    let image = Texture::new("Imagen", stored_png(2, 2, &raw)).expect("imagen");
+    let png = stored_png(2, 2, &raw);
+    montage(&mut scene, &png);
+    let image = Texture::new("Imagen", png).expect("imagen");
     let block = Shared::make_mut(&mut scene.objects[3]);
     (block.material.pattern, block.texture) = (Pattern::Image, Some(Arc::new(image)));
+    scene.add_sound(beep(0)).expect("sonido");
+    scene.add_sound(beep(9)).expect("sonido");
     scene
 }
 
@@ -484,7 +489,7 @@ fn physics(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     let id = editor.document.scene.objects[r.next(count as u32) as usize].id;
     editor.document.select(Some(id));
     control(editor, size, "Física", 0, (0, 0));
-    control(editor, size, ["Tela", "Rígido", "Fijo"][r.next(3) as usize], 0, (0, 0));
+    control(editor, size, ["Tela", "Rígido", "Fijo", "Líquido"][r.next(4) as usize], 0, (0, 0));
     editor.event(Event::Key(Key::Space, Modifiers::default()));
     for _ in 0..r.next(12) {
         editor.draw(size.0 as usize, size.1 as usize, 1.0);
@@ -771,6 +776,23 @@ fn any_control(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     control(editor, size, "", r.next(70) as usize, by)
 }
 
+/// Una imagen, un título y un color, unos encima de otros.
+fn montage(scene: &mut Scene, png: &[u8]) {
+    let mut picture = Piece::picture("Foto", png, 2, 40).expect("imagen");
+    (picture.size, picture.at, picture.key) = (0.4, [0.3, 0.7], 0.2);
+    let mut card = Piece::card([0.2, 0.1, 0.4], 0, 20);
+    (card.rise, card.fall, card.blend) = (0.2, 0.3, 1);
+    for piece in [picture, Piece::title("Edilpir ñ", 5, 30), card] {
+        scene.add_clip(piece).expect("montaje");
+    }
+}
+
+/// Dos segundos de un tono.
+fn beep(start: u32) -> Sound {
+    let samples = (0..16_000).map(|i| ((i as f32 * 0.3).sin() * 9000.0) as i16).collect();
+    Sound::new("Tono", &Clip { samples, channels: 1, rate: 8000 }, start).expect("sonido")
+}
+
 /// Uso aleatorio sin pausa. La interfaz nunca debe fallar, la escena debe seguir
 /// siendo válida y deshacerlo todo debe devolver el estado inicial del historial.
 fn chaos(limit: Duration, seed: u64) {
@@ -998,6 +1020,12 @@ fn damaged_files(limit: Duration, seed: u64) {
     last.key_material(9);
     scene.key_world(4);
     scene.world.wind = 3.0;
+    let mut sound = beep(3);
+    (sound.skip, sound.keep, sound.rise, sound.fall) = (0.2, 1.0, 0.1, 0.3);
+    scene.add_sound(sound).expect("sonido");
+    montage(&mut scene, &stored_png(2, 2, &[0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255]));
+    let glass = scene.add("Agua", Arc::new(torus(0.5, 0.2, 5, 4)), true);
+    glass.physics = Physics::new(PhysicsKind::Liquid);
     save(&scene, &path).expect("guardar");
     let good = std::fs::read(&path).expect("leer");
     let (start, mut tried, mut accepted) = (Instant::now(), 0, 0);

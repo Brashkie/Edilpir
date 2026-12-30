@@ -26,3 +26,6 @@ Desktop.ini
 /tools/*
 !/tools/*.pas
 !/tools/*.f90
+
+# Programa listo para abrir
+/dist/

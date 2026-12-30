@@ -7,7 +7,7 @@
 use crate::store::Points;
 use crate::{Object, ObjectId, Scene, Shared, Transform};
 use edilpir_geometry::Mesh;
-use edilpir_kernels::physics::{Settings, World};
+use edilpir_kernels::physics::{Settings, World, skin};
 use edilpir_kernels::tasks::Pool;
 pub use edilpir_kernels::physics::{Body as Physics, Kind as PhysicsKind};
 use edilpir_math::{Affine, Vec3, nearest_turn, vec3};
@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const STEPS: u32 = 480;
 /// Lo que pueden ocupar los fotogramas calculados.
 const MEMORY: usize = 1 << 30;
+/// Copias que se simulan, y triángulos entre todas.
+const MOST_COPIES: usize = 4000;
+const MOST_TRIANGLES: usize = 4_000_000;
 
 impl Object {
     /// Puntos de la malla en reposo por los que está sujeta si es una tela.
@@ -46,6 +49,8 @@ impl Object {
                 && (self.transform == o.transform || !self.motion.is_empty())
                 && self.bones() == o.bones()
                 && self.painted.as_ref().map(Arc::as_ptr) == o.painted.as_ref().map(Arc::as_ptr)
+                && self.is_crowd() == o.is_crowd()
+                && (!self.is_crowd() || self.clones == o.clones)
     }
 }
 
@@ -71,7 +76,14 @@ impl Scene {
         let forces = |s: &Scene| (s.world.gravity, s.world.wind, s.world.wind_azimuth, s.timeline.fps, s.timeline.end);
         forces(self) == forces(o)
             && bodies(self).count() == bodies(o).count()
-            && bodies(self).zip(bodies(o)).all(|(a, b)| a.moves_like(b))
+            && bodies(self).zip(bodies(o)).all(|(a, b)| {
+                a.moves_like(b)
+                    && (!a.is_crowd()
+                        || self.around(a).into_iter().zip(o.around(b)).all(|(x, y)| match (x, y) {
+                            (Some(x), Some(y)) => x.moves_like(y) && x.curve() == y.curve(),
+                            (x, y) => x.is_none() && y.is_none(),
+                        }))
+            })
     }
 }
 
@@ -81,6 +93,10 @@ enum Outcome {
     Place(Transform),
     /// Puntos en el mundo de una tela.
     Shape(Vec<[f32; 3]>),
+    /// Dónde está cada copia.
+    Crowd(Vec<Transform>),
+    /// Gotas de un líquido en el mundo, y lo que miden.
+    Drops(Vec<[f32; 3]>, f32),
 }
 
 type Frame = Vec<(ObjectId, Outcome)>;
@@ -95,6 +111,17 @@ struct Part {
     turn: Vec3,
     /// Un obstáculo, o una tela sujeta, que tiene claves.
     led: bool,
+    /// Qué copia es, y de cuál de los que se repiten.
+    copy: Option<(usize, usize)>,
+}
+
+/// Un objeto que se repite.
+struct Crowd {
+    id: ObjectId,
+    places: Vec<Transform>,
+    mesh: Arc<Mesh>,
+    /// Obstáculos que se mueven.
+    led: bool,
 }
 
 /// Simulación que avanza de fotograma en fotograma, desde el 0.
@@ -103,7 +130,13 @@ pub struct Simulation {
     scene: Scene,
     world: World,
     parts: Vec<Part>,
+    crowds: Vec<Crowd>,
     frame: u32,
+}
+
+fn set(mesh: &Mesh, place: &Transform) -> Vec<[f32; 3]> {
+    let m = place.matrix();
+    mesh.positions().iter().map(|&p| m.point(p).to_array()).collect()
 }
 
 /// Los puntos que se simulan de un objeto, en el mundo.
@@ -128,20 +161,41 @@ impl Simulation {
         };
         let mut world = World::new(&settings)?;
         let mut parts = Vec::new();
-        for o in scene.objects.iter_mut().filter(|o| o.physics.kind != PhysicsKind::None) {
+        let mut crowds: Vec<Crowd> = Vec::new();
+        for o in scene.objects.iter().filter(|o| o.is_crowd()) {
+            let (kind, places) = (o.physics.kind, scene.crowd(o, 0.0));
+            let known: usize = crowds.iter().map(|c| c.places.len()).sum();
+            if known + places.len() > MOST_COPIES || places.len() * o.mesh.triangles().len() > MOST_TRIANGLES {
+                return Err(format!("«{}» tiene demasiadas copias para la física: caben {MOST_COPIES}, y 4 millones de triángulos", &*o.name));
+            }
+            let moves = o.is_animated()
+                || o.clones().is_some_and(|c| edilpir_kernels::clones::Clones { from: 0.0, to: 0.0, ..*c }.is_alive())
+                || scene.around(o).into_iter().flatten().any(|o| o.is_animated());
+            for (i, start) in places.iter().enumerate() {
+                let Some(index) = world.add(&o.physics, &set(&o.mesh, start), o.mesh.triangles(), &[])? else { continue };
+                parts.push(Part { id: o.id, index, kind, start: *start, turn: start.rotation, led: false, copy: Some((crowds.len(), i)) });
+            }
+            crowds.push(Crowd { id: o.id, places, mesh: o.mesh.clone(), led: kind == PhysicsKind::Wall && moves });
+        }
+        for o in scene.objects.iter_mut().filter(|o| o.physics.kind != PhysicsKind::None && !o.is_crowd()) {
             let o = Shared::make_mut(o);
             let pins = if o.physics.kind == PhysicsKind::Cloth { o.pinned() } else { Vec::new() };
             let (mesh, points) = outline(o);
             let Some(index) = world.add(&o.physics, &points, mesh.triangles(), &pins)? else { continue };
+            if o.physics.kind == PhysicsKind::Liquid {
+                // Hacia abajo del objeto: girándolo se apunta.
+                world.aim(index, o.transform.matrix().vector(vec3(0.0, -1.0, 0.0)).to_array());
+            }
             let led = match o.physics.kind {
                 PhysicsKind::Wall => o.is_animated(),
+                PhysicsKind::Liquid => o.is_animated() && o.physics.pressure > 0.0,
                 PhysicsKind::Cloth => o.is_animated() && !pins.is_empty(),
                 _ => false,
             };
             let (kind, start) = (o.physics.kind, o.transform);
-            parts.push(Part { id: o.id, index, kind, start, turn: start.rotation, led });
+            parts.push(Part { id: o.id, index, kind, start, turn: start.rotation, led, copy: None });
         }
-        Ok(Simulation { pool, scene, world, parts, frame: 0 })
+        Ok(Simulation { pool, scene, world, parts, crowds, frame: 0 })
     }
 
     pub fn frame(&self) -> u32 {
@@ -151,10 +205,29 @@ impl Simulation {
     /// Calcula el siguiente fotograma.
     pub fn advance(&mut self) -> Result<(), String> {
         self.frame += 1;
-        if self.parts.iter().any(|p| p.led) {
+        if self.parts.iter().any(|p| p.led) || self.crowds.iter().any(|c| c.led) {
             self.scene.pose(self.frame as f32);
+            for crowd in self.crowds.iter_mut().filter(|c| c.led) {
+                let Some(o) = self.scene.objects.iter().find(|o| o.id == crowd.id) else { continue };
+                crowd.places = self.scene.crowd(o, self.frame as f32);
+            }
+            for part in &self.parts {
+                let Some((crowd, i)) = part.copy.map(|(c, i)| (&self.crowds[c], i)).filter(|(c, _)| c.led) else { continue };
+                if let Some(place) = crowd.places.get(i) {
+                    self.world.move_to(part.index, &set(&crowd.mesh, place));
+                }
+            }
             for part in self.parts.iter().filter(|p| p.led) {
                 let Some(o) = self.scene.get_mut(part.id) else { continue };
+                if part.kind == PhysicsKind::Liquid {
+                    let now = o.transform.matrix();
+                    // Aplastado al empezar no tiene de dónde salir.
+                    let Some(back) = part.start.matrix().inverse() else { continue };
+                    let Affine { x, y, z, t } = now * back;
+                    self.world.carry(part.index, &[x, y, z, t].map(Vec3::to_array));
+                    self.world.aim(part.index, now.vector(vec3(0.0, -1.0, 0.0)).to_array());
+                    continue;
+                }
                 self.world.move_to(part.index, &outline(o).1);
             }
         }
@@ -162,9 +235,13 @@ impl Simulation {
     }
 
     fn results(&mut self) -> Frame {
-        let world = &self.world;
+        let (world, crowds) = (&self.world, &mut self.crowds);
         let result = |p: &mut Part| match p.kind {
             PhysicsKind::Cloth => Some((p.id, Outcome::Shape(world.shape(p.index)))),
+            PhysicsKind::Liquid if self.frame > 0 => {
+                let (drops, size) = world.drops(p.index);
+                Some((p.id, Outcome::Drops(drops, size)))
+            }
             PhysicsKind::Solid | PhysicsKind::Held => {
                 let [x, y, z, t] = world.place(p.index).map(Vec3::from_array);
                 let moved = Affine { x, y, z, t };
@@ -178,11 +255,19 @@ impl Simulation {
                 // Sin vueltas de más respecto al fotograma anterior.
                 p.turn = nearest_turn(turned.euler(), p.turn);
                 let place = Transform { position: moved.point(p.start.position), rotation: p.turn, ..p.start };
+                if let Some((crowd, i)) = p.copy {
+                    crowds[crowd].places[i] = place;
+                    return None;
+                }
                 Some((p.id, Outcome::Place(place)))
             }
             _ => None,
         };
-        self.parts.iter_mut().filter_map(result).collect()
+        let mut all: Frame = self.parts.iter_mut().filter_map(result).collect();
+        // Las que hacen de obstáculo están donde dicen sus ajustes: no hay nada que apuntar.
+        let falls = |id| self.parts.iter().any(|p| p.id == id && p.kind.is_rigid());
+        all.extend(self.crowds.iter().filter(|c| falls(c.id)).map(|c| (c.id, Outcome::Crowd(c.places.clone()))));
+        all
     }
 
     /// Pone lo simulado en una escena que ya está en el mismo fotograma.
@@ -193,20 +278,40 @@ impl Simulation {
 
 fn show(frame: &Frame, scene: &mut Scene) {
     for (id, result) in frame {
+        if let Outcome::Crowd(places) = result {
+            scene.put_placed(*id, places);
+            continue;
+        }
         let Some(o) = scene.get_mut(*id) else { continue };
         match result {
             Outcome::Place(t) => o.transform = *t,
+            Outcome::Crowd(_) => {}
             Outcome::Shape(points) => {
                 // Sin inversa está aplastado y no se ve.
                 let Some(shape) = o.shaped(points) else { continue };
                 let mesh = if o.modifiers.is_active() { shape.modified(&o.modifiers).ok().map(Arc::new) } else { Some(shape) };
                 o.mesh = mesh.unwrap_or_else(|| o.mesh.clone());
             }
+            Outcome::Drops(drops, size) => match o.wetted(drops, *size) {
+                Some(mesh) => (o.mesh, o.smooth) = (Arc::new(mesh), true),
+                // Se ha ido todo, o un grifo que aún no ha dado nada.
+                None => o.hidden = true,
+            },
         }
     }
 }
 
 impl Object {
+    /// La piel de unas gotas del mundo, en los ejes del objeto.
+    fn wetted(&self, drops: &[[f32; 3]], size: f32) -> Option<Mesh> {
+        let back = self.transform.matrix().inverse()?;
+        let (points, triangles) = skin(drops, size).ok()?;
+        if triangles.is_empty() {
+            return None;
+        }
+        Mesh::new(points.into_iter().map(|p| back.point(Vec3::from_array(p))).collect(), triangles).ok()
+    }
+
     /// La malla de partida con sus vértices en otros sitios del mundo.
     fn shaped(&self, points: &[[f32; 3]]) -> Option<Arc<Mesh>> {
         let back = self.transform.matrix().inverse()?;
@@ -271,7 +376,11 @@ impl Bake {
         loop {
             let frame = own.results();
             for (_, result) in &frame {
-                size += 64 + if let Outcome::Shape(points) = result { points.len() * 12 } else { 0 };
+                size += 64 + match result {
+                    Outcome::Shape(points) | Outcome::Drops(points, _) => points.len() * 12,
+                    Outcome::Crowd(places) => size_of_val(&places[..]),
+                    Outcome::Place(_) => 0,
+                };
             }
             lock(&progress.frames).push(Arc::new(frame));
             waker.inspect(|w| w());
@@ -343,18 +452,20 @@ impl Bake {
         true
     }
 
-    /// Deja una tela como se ve en un fotograma, y deja de simularla.
+    /// Deja una tela o un líquido como se ve en un fotograma, y deja de simularla.
     pub fn apply(&self, object: &mut Object, frame: u32) -> Result<(), String> {
         let frame = self.frame(frame).ok_or("todavía se está calculando")?;
         let shape = frame.iter().find_map(|(id, r)| match r {
-            Outcome::Shape(points) if *id == object.id => Some(points),
+            Outcome::Shape(points) if *id == object.id => Some(object.shaped(points)),
+            Outcome::Drops(drops, size) if *id == object.id => Some(object.wetted(drops, *size).map(Arc::new)),
             _ => None,
         });
-        let mesh = shape.and_then(|points| object.shaped(points)).ok_or("no es una tela simulada")?;
+        let mesh = shape.flatten().ok_or("no hay nada que dejar")?;
         if !object.bones().is_empty() {
             return Err("quítale antes el esqueleto, que la volvería a deformar".into());
         }
         object.set_base(mesh)?;
+        object.smooth |= object.physics.kind == PhysicsKind::Liquid;
         object.physics.kind = PhysicsKind::None;
         object.set_pins(&[]);
         Ok(())
@@ -394,6 +505,96 @@ mod tests {
         let pins: Vec<Vec3> = cloth.base().positions().iter().copied().filter(|p| p.x < edge).collect();
         cloth.set_pins(&pins);
         scene
+    }
+
+    #[test]
+    fn clones_fall_one_by_one_and_moving_ones_push() {
+        use crate::{Clones, Linked};
+        let mut scene = Scene::default();
+        scene.timeline.end = 40;
+        scene.add("Suelo", Arc::new(plane(30.0)), false).physics = Physics::new(PhysicsKind::Wall);
+        let o = scene.add("Dado", Arc::new(cube(0.4)), false);
+        o.transform.position = vec3(0.0, 2.0, 0.0);
+        o.physics = Physics::new(PhysicsKind::Solid);
+        // Con aparición, para comprobar que caen todas desde el principio.
+        o.set_clones(Some(Clones { counts: [3, 2, 3], gap: [0.6; 3], from: 10.0, to: 60.0, tint: 1, ..Clones::default() }));
+        let id = o.id;
+        // Dos muros que van y vienen con la onda.
+        let ram = scene.add("Ariete", Arc::new(cube(1.0)), false);
+        ram.transform.position = vec3(8.0, 0.5, 0.0);
+        ram.physics = Physics::new(PhysicsKind::Wall);
+        ram.set_clones(Some(Clones { counts: [2, 1, 1], gap: [3.0; 3], wave: 1.0, pace: 0.5, ..Clones::default() }));
+        let top = scene.add("Encima", Arc::new(cube(0.5)), false);
+        top.transform.position = vec3(6.5, 2.3, 0.0);
+        top.physics = Physics::new(PhysicsKind::Solid);
+        let top = top.id;
+        let bake = finished(&scene);
+        let mut linked = Linked::default();
+        let mut seen = |frame: u32| {
+            let mut shown = scene.clone();
+            shown.pose(frame as f32);
+            if frame > 0 {
+                assert!(bake.show(frame, &mut shown));
+            }
+            linked.go_to(frame as f32);
+            linked.resolve(&mut shown, None);
+            shown
+        };
+        let dice = |s: &Scene| s.objects.iter().filter(|o| o.id == id.copy()).map(|o| (o.transform, o.material.color)).collect::<Vec<_>>();
+        let (first, last) = (dice(&seen(0)), dice(&seen(40)));
+        assert_eq!((first.len(), last.len()), (18, 18));
+        assert!(seen(40).get(id).unwrap().hidden && seen(40).get(top).unwrap().transform.position.y > 0.9);
+        for ((a, tint), (b, same)) in first.iter().zip(&last) {
+            assert!(a.position.y > 1.9 && b.position.y > 0.19 && b.position.y < 0.9 && tint == same, "{a:?} {b:?}");
+        }
+        // Cambiar cómo se reparten obliga a calcular otra vez; el color, no.
+        let mut other = scene.clone();
+        other.get_mut(id).unwrap().material.color = [1.0; 3];
+        assert!(bake.is_for(&other));
+        other.get_mut(id).unwrap().set_clones(Some(Clones { counts: [2; 3], ..Clones::default() }));
+        assert!(!bake.is_for(&other));
+        // Como objetos sueltos siguen siendo cuerpos, y salen del mismo sitio.
+        let new = scene.clone().bake_clones(40.0, Some(id));
+        let mut freed = scene.clone();
+        assert_eq!(freed.bake_clones(40.0, Some(id)), new);
+        let own = |i: usize| freed.get(new[i]).unwrap();
+        assert!((0..18).all(|i| own(i).physics.kind == PhysicsKind::Solid && own(i).transform == first[i].0));
+        // Demasiadas se avisa.
+        scene.get_mut(id).unwrap().set_clones(Some(Clones { counts: [20, 20, 20], ..Clones::default() }));
+        assert!(Simulation::new(&scene, Arc::new(Pool::new(2))).is_err());
+    }
+
+    #[test]
+    fn a_block_of_water_spills_floats_a_box_and_can_be_kept() {
+        let mut scene = Scene::default();
+        scene.timeline.end = 30;
+        scene.add("Suelo", Arc::new(plane(10.0)), false).physics = Physics::new(PhysicsKind::Wall);
+        let water = scene.add("Agua", Arc::new(cube(1.0)), false);
+        water.transform = Transform { position: vec3(0.0, 0.6, 0.0), scale: Vec3::ONE * 0.5, ..Transform::default() };
+        water.physics = Physics { gap: 0.06, ..Physics::new(PhysicsKind::Liquid) };
+        let id = water.id;
+        let tap = scene.add("Grifo", Arc::new(cube(0.25)), false);
+        tap.transform.position = vec3(3.0, 1.0, 0.0);
+        tap.physics = Physics { pressure: 1.0, ..Physics::new(PhysicsKind::Liquid) };
+        assert!(scene.is_physical());
+        let bake = finished(&scene);
+        let mut shown = scene.clone();
+        assert!(bake.show(0, &mut shown) && Arc::ptr_eq(&shown.objects[1].mesh, &scene.objects[1].mesh));
+        assert!(bake.show(30, &mut shown));
+        let (water, tap) = (&shown.objects[1], &shown.objects[2]);
+        let m = water.transform.matrix();
+        let (mut low, mut high) = (Vec3::ONE * 9.0, Vec3::ONE * -9.0);
+        for &p in water.mesh.positions() {
+            let p = m.point(p);
+            (low, high) = (low.min(p), high.max(p));
+        }
+        // Se ha extendido por el suelo, sin hundirse en él.
+        assert!(low.y > -0.04 && high.y < 0.35 && high.x - low.x > 1.2, "{low:?} {high:?}");
+        assert!(water.smooth && tap.mesh.triangles().len() > 100 && !tap.hidden);
+        let mut after = scene.clone();
+        let kept = after.get_mut(id).unwrap();
+        bake.apply(kept, 30).unwrap();
+        assert_eq!((kept.physics.kind, kept.base().positions().len()), (PhysicsKind::None, water.mesh.positions().len()));
     }
 
     fn finished(scene: &Scene) -> Bake {

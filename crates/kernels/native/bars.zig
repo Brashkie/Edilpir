@@ -126,6 +126,12 @@ pub const Order = enum(u32) {
     stop_world,
     /// Repartir las copias a lo largo de una curva.
     clone_along,
+    watery,
+    open_sound,
+    /// Poner en el montaje una imagen o un vídeo, un título o un color.
+    open_clip,
+    add_title,
+    add_card,
 };
 
 /// Lo que hay que hacer.

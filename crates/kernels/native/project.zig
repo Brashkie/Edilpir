@@ -171,6 +171,34 @@ const Object = extern struct {
 
 const calm = [3]f32{ 9.81, 0, 0 };
 
+const Sound = extern struct {
+    name: List(u8) = .{},
+    samples: List(i16) = .{},
+    channels: u32 = 1,
+    rate: u32 = 0,
+    start: u32 = 0,
+    volume: f32 = 1,
+    /// Lo que se salta, lo que suena, lo que tarda en subir y en apagarse, en segundos.
+    cut: [4]f32 = @splat(0),
+};
+
+const Clip = extern struct {
+    name: List(u8) = .{},
+    data: List(u8) = .{},
+    kind: u32 = 0,
+    start: u32 = 0,
+    length: u32 = 0,
+    blend: u32 = 0,
+    /// En el orden de `Clip` en `scene.zig`.
+    values: [13]f32 = @splat(0),
+};
+
+/// Entre qué valores va cada uno.
+const clip_limits = [13][2]f32{
+    .{ 0, 36_000 }, .{ 0, 60 },   .{ 0, 60 }, .{ 0, 36_000 }, .{ 0, 1 }, .{ -2, 3 }, .{ -2, 3 },
+    .{ 0.01, 10 },  .{ -0.9, 4 }, .{ 0, 1 },  .{ 0, 1 },      .{ 0, 1 }, .{ 0, 1 },
+};
+
 const Project = extern struct {
     meshes: List(Mesh) = .{},
     /// En orden de primer uso: las de color y después las demás.
@@ -189,6 +217,8 @@ const Project = extern struct {
     /// Gravedad, fuerza del viento y hacia dónde sopla.
     forces: [3]f32 = calm,
     lens: Lens = .{},
+    sounds: List(Sound) = .{},
+    clips: List(Clip) = .{},
 };
 
 // ---------------------------------------------------------------- escritura
@@ -409,6 +439,37 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
     if (!std.meta.eql(p.lens, .{})) {
         try w.begin("LENT");
         try w.put(p.lens);
+        try w.close();
+    }
+    if (p.sounds.count > 0) {
+        try w.begin("SONI");
+        try w.put(@as(u32, @intCast(p.sounds.count)));
+        for (p.sounds.slice()) |s| {
+            try w.text(s.name);
+            try w.put([3]u32{ s.channels, s.rate, s.start });
+            try w.put(s.volume);
+            try w.put(@as(u32, @intCast(s.samples.count)));
+            try w.many(s.samples.slice());
+        }
+        try w.close();
+        const cut = for (p.sounds.slice()) |s| {
+            if (!std.mem.eql(f32, &s.cut, &.{ 0, 0, 0, 0 })) break true;
+        } else false;
+        if (cut) {
+            try w.begin("SONC");
+            for (p.sounds.slice()) |s| try w.put(s.cut);
+            try w.close();
+        }
+    }
+    if (p.clips.count > 0) {
+        try w.begin("CLIP");
+        try w.put(@as(u32, @intCast(p.clips.count)));
+        for (p.clips.slice()) |c| {
+            try w.text(c.name);
+            try w.put([4]u32{ c.kind, c.start, c.length, c.blend });
+            try w.put(c.values);
+            try w.text(c.data);
+        }
         try w.close();
     }
     if (physics) {
@@ -714,11 +775,50 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 p.haze = try r.f();
             },
             name("LENT") => p.lens = @as(Lens, @bitCast(try r.floats(8))).clean(),
+            name("SONI") => {
+                const n = try r.u();
+                if (n > 16) return report.say("demasiados sonidos");
+                const all = try r.a.alloc(Sound, n);
+                for (all) |*s| {
+                    s.* = .{};
+                    s.name = try r.text();
+                    s.channels = try r.u();
+                    s.rate = try r.u();
+                    s.start = @min(try r.u(), 100_000);
+                    s.volume = std.math.clamp(try r.f(), 0, 4);
+                    if (s.channels == 0 or s.channels > 2 or s.rate == 0 or s.rate > 768_000) return report.say("sonido no válido");
+                    s.samples = try r.copy(i16, try r.u());
+                    if (s.samples.count == 0 or s.samples.count % s.channels != 0) return report.say("sonido no válido");
+                }
+                p.sounds = List(Sound).from(all);
+            },
+            name("SONC") => for (@constCast(p.sounds.slice())) |*s| {
+                for (&s.cut) |*x| x.* = std.math.clamp(try r.f(), 0, 36_000);
+            },
+            name("CLIP") => {
+                const n = try r.u();
+                if (n > 24) return report.say("demasiadas cosas en el montaje");
+                const all = try r.a.alloc(Clip, n);
+                for (all) |*c| {
+                    c.* = .{ .name = try r.text() };
+                    c.kind = try r.u();
+                    c.start = @min(try r.u(), 100_000);
+                    c.length = std.math.clamp(try r.u(), 1, 100_000);
+                    c.blend = try r.u();
+                    if (c.kind == 0 or c.kind > 4 or c.blend > 3) return report.say("montaje desconocido");
+                    c.values = try r.floats(13);
+                    for (&c.values, clip_limits) |*x, s| x.* = std.math.clamp(x.*, s[0], s[1]);
+                    c.data = try r.text();
+                    // Una imagen o un vídeo sin archivo no se pueden enseñar.
+                    if ((c.data.count > 0) != (c.kind <= 2)) return report.say("montaje no válido");
+                }
+                p.clips = List(Clip).from(all);
+            },
             name("FISI") => {
                 p.forces = try r.floats(3);
                 for (objects.items) |*o| {
                     o.physics = .{ .kind = try r.u(), .values = try r.floats(8) };
-                    if (o.physics.kind > 4) return report.say("física desconocida");
+                    if (o.physics.kind > 5) return report.say("física desconocida");
                     o.pins = try r.copy([3]f32, try r.u());
                     try r.finite(@as([*]const f32, @ptrCast(o.pins.items))[0 .. o.pins.count * 3]);
                 }
@@ -931,7 +1031,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENT";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENTSONISONCCLIP";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

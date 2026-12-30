@@ -198,6 +198,8 @@ pub(crate) type Copies = Plain<edilpir_kernels::clones::Clones>;
 /// Una descripción, o ninguna.
 pub(crate) type Lines = Plain<edilpir_kernels::curve::Curve>;
 pub(crate) type Knots = Plain<edilpir_kernels::curve::Knot>;
+pub(crate) type Samples = Plain<i16>;
+pub(crate) type Bytes = Plain<u8>;
 /// Una descripción, o ninguna.
 pub(crate) type Types = Plain<edilpir_kernels::files::Letters>;
 
@@ -256,8 +258,14 @@ impl<T: Copy + fmt::Debug> fmt::Debug for Plain<T> {
 unsafe impl<T: Copy + Send + Sync> Send for Plain<T> {}
 unsafe impl<T: Copy + Send + Sync> Sync for Plain<T> {}
 
+impl<T: Copy + PartialEq> PartialEq for Plain<T> {
+    fn eq(&self, o: &Plain<T>) -> bool {
+        std::ptr::eq(self.0.items, o.0.items) && self.0.len == o.0.len || self[..] == o[..]
+    }
+}
+
 /// Nombre.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 #[repr(transparent)]
 pub struct Text(Plain<u8>);
 

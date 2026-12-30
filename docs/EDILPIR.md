@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 30, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 32, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -41,7 +41,23 @@ Edilpir es un **núcleo** de cálculo rodeado de piezas pequeñas. El núcleo co
 
 En la revisión 28 llegó la ventana para Linux, también sin bibliotecas. Edilpir habla directamente el protocolo X11 (con Wayland, a través de XWayland), dibuja la letra a partir de los archivos TrueType del sistema y tiene sus propios diálogos.
 
-En la revisión 30 llegan:
+En la revisión 32 llegan:
+
+- **Montaje de vídeo**: imágenes, vídeos, títulos y colores encima de la escena, que se mueven, recortan, parten y funden en la línea de tiempo.
+- **El agua y las telas se empujan**: una lona sujeta se comba y recoge el agua, y una tela suelta flota.
+- **Choques entre cuerpos entre dos y casi tres veces más rápidos** con cientos de copias.
+- **GIF sin sombras**: lo que se desvanecía dejaba un rastro muy tenue que ya no queda.
+
+En la revisión 31 llegaron:
+
+- **Clones que caen y chocan** uno a uno, y los fijos hacen de obstáculo aunque se muevan.
+- **Líquidos**: agua, miel o un grifo que mana, que puede moverse. El viento se lleva lo que salpica. Llenan lo que los contiene y hacen flotar lo que pesa menos.
+- **Sonido**: las grabaciones se ven en la línea de tiempo, se recortan, se parten y se funden, se oyen al reproducir y van en el vídeo.
+- **Curvas para las claves de materiales, luz y lente.**
+- **El acabado de la imagen se ve también al trabajar**, sin esperar al render.
+- **Memoria del render en vivo**: con mallas que cambian en cada fotograma, como una tela o el agua, se guardaban las antiguas y podía pasar de 3 GB. Ya se sueltan.
+
+En la revisión 30 llegaron:
 
 - **Curvas**: tubos, cintas, piezas de torno y perfiles con grosor que se cambian moviendo sus puntos. Los objetos, la cámara y los clones pueden recorrerlas.
 - **Romper objetos** en trozos, astillas o ladrillos, que aguantan en su sitio hasta que algo les da.
@@ -175,7 +191,8 @@ Cualquier objeto puede repetirse: en reja, en corona, en espiral o repartido sob
 - Sobre otro objeto, a cada copia le toca un trozo igual de superficie, así que no se amontonan en las zonas de triángulos pequeños.
 - **Convertir en objetos** las deja sueltas, para retocar una.
 - En el archivo es un bloque `CLON` que las versiones anteriores se saltan.
-- **A cambio**, la física no las ve, y todas se mueven a la vez con las claves del original.
+- **A cambio**, sin física todas se mueven a la vez con las claves del original.
+- **Con física**, cada copia es un cuerpo más de la simulación, y solo se guarda dónde está en cada fotograma. Las copias se hacen después, con la malla y los colores de siempre.
 
 ### Curvas
 
@@ -205,6 +222,19 @@ Cualquier objeto puede repetirse: en reja, en corona, en espiral o repartido sob
 - **AVI**: cada fotograma es un JPEG. Se puede cortar por cualquier fotograma. Ocupa más que los formatos modernos, que comparan unos fotogramas con otros.
 - Se escribe en un archivo aparte que toma su nombre al terminar: si se cancela, no se pierde el que hubiera.
 
+### Sonido
+
+- Cada sonido se guarda tal como venía, en 16 bits, dentro del proyecto (bloque `SONI`). Recortarlo no lo cambia: se guarda qué parte suena y cómo se funde (bloque `SONC`). Se mezclan todos al empezar a reproducir o a exportar, a 44 100 muestras por segundo.
+- En el AVI, detrás de cada fotograma va su trozo de sonido, así no se desacompasan. Con imágenes sueltas se guarda un WAV en la misma carpeta.
+
+### Montaje
+
+- Todo se pone encima de la imagen ya acabada, en orden, y va en un bloque `CLIP` con sus archivos. Recortar no los cambia: se guarda qué parte se ve.
+- En la vista se pone sobre una copia, así que mover un título no obliga a calcular la escena de nuevo. Al exportar, si algo la tapa entera, ni se calcula.
+- Al partir algo que crece o se funde, las dos mitades se ven igual que antes: cada una se queda con su trozo del cambio.
+- De los vídeos se lee solo Motion JPEG. Cada fotograma vale por sí mismo, y se puede saltar a cualquiera sin pasar por los demás.
+- Se abre solo el fotograma que hace falta, y se conserva mientras se vea.
+
 ### Cámara y acabado
 
 - El desenfoque sale de trazar los rayos desde distintos puntos de la lente, no de emborronar la imagen, así que también es correcto en los reflejos.
@@ -219,6 +249,12 @@ Sigue la dinámica basada en posiciones (XPBD) con 480 pasos por segundo. En cad
 - El mismo comienzo da siempre el mismo resultado, bit a bit, con uno o con muchos hilos. Lo que se corrige se reparte en grupos en los que nada mueve lo mismo que otra cosa, y esos grupos salen de los datos, no de los hilos que haya.
 - Los choques entre cuerpos se reparten por niveles que respetan el orden, y dan lo mismo que haciéndolos de uno en uno. Con los grupos que usan las telas, más cortos, una torre de cajas se caía: el peso tardaba demasiado en llegar abajo.
 - El rozamiento que sobra en un apoyo se gasta en frenar lo que resbala a menos de 15 cm/s. Sin eso, en una pila de muchos cuerpos quedaba un deslizamiento lento que acababa por tirarla. Aplicarlo también a lo rápido estropeaba las rampas y los rebotes.
+- **Líquidos**: gotas que se apartan o se juntan hasta tener la densidad que toca (*position based fluids*), dentro de los mismos pasos que lo demás. Lo que flota nota el empuje del líquido que aparta. La superficie se saca de las gotas en cada fotograma, solo donde las hay.
+- Al caer de golpe, las gotas ganaban energía de la nada y salían despedidas a 5 m. Ahora ninguna puede ir mucho más deprisa que la más rápida de sus vecinas.
+- **Líquidos y telas**: para las gotas, una tela es una pared que se mueve, con el grosor de una gota. Cada gota recuerda en qué lado estaba, y si la tela se mueve de otra forma que la esperada vuelve a él. Lo que empuja cada gota se reparte entre los triángulos que ocupa: sin eso, una tela que caía al agua salía disparada a 14 m/s.
+- La tela mojada carga con el peso del agua que la toca hasta el paso siguiente. Antes saltaba como un muelle y lanzaba fuera una de cada cinco gotas. El peso que se le suma tiene un tope de cien veces el suyo: con más se estiraba como una goma.
+- **Qué puede chocar con qué** se decide ordenando los cuerpos a lo largo de un eje, y los puntos de cada pareja se miran de ocho en ocho.
+- Los choques se resuelven en varios hilos sin esperar a que acabe cada grupo: uno empieza en cuanto terminan aquellos de los que depende. El resultado es el mismo que de uno en uno.
 - Mientras calcula, lo que mide menos de 1e-38 cuenta como cero. El procesador tarda cien veces más con esos números, y se iba en ellos casi un tercio del tiempo de una tela.
 - El documento no guarda lo simulado. Solo guarda los ajustes, en un bloque `FISI` que las versiones anteriores se saltan.
 
@@ -286,6 +322,9 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | 200 pinceladas de pesos en 1 M de triángulos, en el historial | Sin fijar | 516 MB, y perdía los pasos más antiguos | 170 MB con todos |
 | Simular una tela de 10 000 vértices, por fotograma | Sin fijar | 72 a 83 ms | 12 a 14 ms; 49 ms con un hilo |
 | Simular 200 cajas que caen y se amontonan, por fotograma | Sin fijar | 59 a 81 ms | 12 a 19 ms; 44 a 66 ms con un hilo |
+| 576 cubos redondeados que caen como clones, por fotograma | Sin fijar | 98 ms | 41 ms |
+| Lo mismo con 1056 | Sin fijar | 235 ms | 91 ms |
+| Lo mismo con 1056 sin redondear, un hilo | Sin fijar | 585 ms | 225 ms |
 | Hacer crecer 8000 pelos, 264 000 triángulos | Sin fijar | No existía | 4 ms |
 | Hacer crecer 100 000 pelos, 3,3 M de triángulos | Sin fijar | No existía | 39 ms |
 | Un toque del peine y rehacer 8000 pelos | < 33 ms | No existía | 5 ms; 48 ms con 100 000 |
@@ -300,10 +339,11 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | RAM con 4 M de triángulos | Sin fijar | Sin medir | 200 MB; 519 MB con el render en vivo |
 | Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 70 a 95 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 3,4 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 3,7 MB |
 
 Cómo leer estos datos:
 
+- Las 200 cajas no se han vuelto a medir desde que los choques van más rápido (revisión 32): la cifra de la tabla es la anterior.
 - En la revisión 30 se han vuelto a medir el dibujo, el path tracing, las 200 cajas y el tamaño. Los tres primeros siguen igual o algo mejor, así que se deja la cifra anterior.
 - Las filas de escultura, esqueletos, path tracing, cielo, edición, sólidos, archivos y tamaño se han medido en la fecha indicada con la revisión 20. Las demás vienen de la revisión anterior.
 - Las filas de mover e insertar caras y las de los 20 huesos se han vuelto a medir en la revisión 27; su «antes» es la 26.
@@ -325,6 +365,8 @@ Límites conocidos:
 - El pelo pide mucho al render: una escena con 42 000 pelos (3,4 M de triángulos) baja a 12 M de muestras/s y tarda 0,4 s en prepararse.
 - Pintar pesos con un millón de triángulos se queda en el límite de la meta de 33 ms por fotograma.
 - La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
+- Con 3900 cubos, cerca del tope de 4000 copias, cada fotograma de física tarda unos 0,3 s.
+- Una lona de 1600 cuadros con unas 12 000 gotas encima tarda unos 58 ms por fotograma.
 - La reducción de ruido solo va entre 4 y 5 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
 
 ## 8. Calidad
@@ -423,18 +465,23 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Curvas, y objetos, cámara y clones que las recorren
 - [x] Romper objetos en pedazos
 - [x] Desenfoque y acabado de la imagen
-- [ ] Editar las curvas de las claves de materiales y luz
-- [ ] Clones que caen y chocan
+- [x] Editar las curvas de las claves de materiales y luz
+- [x] Líquidos
+- [x] Sonido, también en el vídeo
+- [x] Clones que caen y chocan
+- [x] Montaje de vídeo: imágenes, vídeos, títulos, fundidos y mezclas
+- [x] Agua que empuja a las telas
+- [ ] Composición por nodos
 
 ### Después
 
-El orden se decidirá según el uso real: macOS y ARM64 optimizado, extensiones, composición y montaje de vídeo.
+El orden se decidirá según el uso real: macOS y ARM64 optimizado, extensiones y composición por nodos.
 
 El **CAD** se tratará casi como otro producto. Necesita un núcleo de sólidos exactos (B-rep) y un solucionador de restricciones, muy distintos de las mallas.
 
 ## 10. Fuera de alcance por ahora
 
-CAD, montaje de vídeo, composición, fluidos y aceleración por GPU. Son parte de la visión, pero no se empieza ninguno hasta que modelar y renderizar funcione bien.
+CAD, composición por nodos y aceleración por GPU. Son parte de la visión, pero no se empieza ninguno hasta que modelar y renderizar funcione bien.
 
 ## 11. Riesgos
 

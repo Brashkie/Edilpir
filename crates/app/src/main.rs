@@ -1,7 +1,7 @@
 //! Editor: `edilpir [proyecto.edil | modelo.glb | modelo.gltf | modelo.obj]`
 #![windows_subsystem = "windows"]
 
-use edilpir::{Editor, Request, demo_scene, is_project, load_scene, new_scene, save_png};
+use edilpir::{Editor, Request, demo_scene, is_film, is_project, is_sound, load_scene, new_scene, save_png};
 use edilpir_platform::{Answer, Event, FileKind, Window, run};
 #[cfg(not(windows))]
 use edilpir::dialogs::{Chooser, Dialog, Host, Question};
@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 const PROJECT: FileKind = FileKind { name: "Proyecto de Edilpir", extensions: &["edil"] };
 const OPENABLE: FileKind =
-    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj"] };
+    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj", "wav", "avi"] };
+const SOUND: FileKind = FileKind { name: "Sonido WAV", extensions: &["wav"] };
+const CLIP: FileKind = FileKind { name: "Imagen o vídeo AVI", extensions: &["png", "jpg", "jpeg", "avi"] };
 const MODEL: FileKind = FileKind { name: "Modelo glTF (.glb) u OBJ", extensions: &["glb", "obj"] };
 const PNG: FileKind = FileKind { name: "Imagen PNG", extensions: &["png"] };
 const FILMS: [FileKind; 3] = [
@@ -97,6 +99,16 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
                 editor.set_texture(&path, slot);
             }
         }
+        Request::OpenSound => {
+            if let Some(path) = choose(editor, window, SOUND, false) {
+                editor.add_sound(&path);
+            }
+        }
+        Request::OpenClip => {
+            if let Some(path) = choose(editor, window, CLIP, false) {
+                editor.add_clip(&path);
+            }
+        }
         Request::Close => {
             if may_discard(editor, window) {
                 window.close();
@@ -109,6 +121,12 @@ fn fulfil(editor: &mut Editor, window: &Window, request: Request) -> bool {
 }
 
 fn open(editor: &mut Editor, window: &Window, path: PathBuf) {
+    if is_sound(&path) {
+        return editor.add_sound(&path);
+    }
+    if is_film(&path) {
+        return editor.add_clip(&path);
+    }
     if !is_project(&path) {
         return editor.import(&path);
     }

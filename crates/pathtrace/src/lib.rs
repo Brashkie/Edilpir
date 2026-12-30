@@ -99,6 +99,10 @@ impl PathTracer {
         }
     }
 
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     pub fn level(&self) -> &'static str {
         self.kernels.name
     }
@@ -143,8 +147,14 @@ impl PathTracer {
                 Err(TryRecvError::Disconnected) => self.building = None,
             }
         }
-        let missing: Vec<Arc<Mesh>> = self
-            .distinct(scene)
+        let wanted = self.distinct(scene);
+        // Las que se prepararon y ya no hacen falta: si las mallas cambian a cada momento,
+        // puede que ninguna escena llegue a cargarse. Las de la cargada las usa el núcleo.
+        if self.meshes.keys().any(|at| !wanted.contains_key(at)) {
+            let loaded = self.distinct(&self.scene);
+            self.meshes.retain(|at, _| wanted.contains_key(at) || loaded.contains_key(at));
+        }
+        let missing: Vec<Arc<Mesh>> = wanted
             .into_iter()
             .filter(|(at, _)| !self.meshes.contains_key(at))
             .map(|(_, mesh)| mesh.clone())
@@ -745,6 +755,21 @@ mod tests {
         t.set_view(camera(4.0, 0.5), 48, 48);
         t.advance(Duration::MAX);
         assert_eq!(t.render.pixels(), direct.render.pixels());
+    }
+
+    #[test]
+    fn meshes_that_change_all_the_time_do_not_pile_up() {
+        let mut t = PathTracer::new(Arc::new(Pool::new(4)));
+        let (sender, woken) = mpsc::channel();
+        t.set_waker(Arc::new(move || sender.send(()).unwrap()));
+        // Cuando una está lista, la que se quiere ver ya es otra.
+        for _ in 0..6 {
+            let mut scene = Scene::default();
+            scene.add("Agua", Arc::new(torus(1.0, 0.4, 200, 100)), true);
+            assert!(!t.prepare(&scene));
+            woken.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        assert!(t.meshes.len() <= 1, "{}", t.meshes.len());
     }
 
     #[test]

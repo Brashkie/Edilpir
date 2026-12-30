@@ -139,11 +139,19 @@ unsafe extern "C" {
     fn edilpir_render_scene(
         render: *mut Shown, instances: *mut Instance, shapes: *const Shape, count: usize, world: *const World,
     );
+    fn edilpir_finish_view(pool: *mut Raw, lens: *const Lens, width: usize, height: usize, image: *mut u32);
     fn edilpir_render_finish(render: *mut Shown, lens: *const Lens);
     fn edilpir_render_view(render: *mut Shown, camera: *const Camera, width: u32, height: u32);
     fn edilpir_render_advance(render: *mut Shown, budget: u64) -> bool;
     fn edilpir_render_resolve(render: *mut Shown, denoise: bool, exposure: f32, out: *mut u32);
     fn edilpir_render_enlarge(small: *const u32, out: *mut u32, width: usize, height: usize);
+}
+
+/// Pone el acabado, sin el desenfoque, a una imagen que ya está hecha.
+pub fn finish_view(pool: &Pool, lens: &Lens, width: usize, height: usize, image: &mut [u32]) {
+    assert_eq!(image.len(), width * height);
+    // SAFETY: la imagen mide lo que se dice.
+    unsafe { edilpir_finish_view(pool.raw(), lens, width, height, image.as_mut_ptr()) };
 }
 
 pub struct Render {

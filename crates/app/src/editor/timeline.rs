@@ -8,7 +8,7 @@
 
 use super::{Editor, Request};
 use edilpir_platform::Font;
-use edilpir_scene::{Curves, Ease, Object, ObjectId, Shared, Side, Track};
+use edilpir_scene::{Clip, ClipKind, Curves, Ease, Object, ObjectId, Shared, Side, Sound, Timeline, Track};
 use edilpir_ui::{Rect, Ui};
 use std::collections::{BTreeSet, HashSet};
 use std::f32::consts::TAU;
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 /// Tamaños de las imágenes que se exportan, en el orden en que los nombra el núcleo.
 const SIZES: [(usize, usize); 3] = [(1280, 720), (1920, 1080), (640, 360)];
+
+/// En lugar de un objeto, se escribe el texto del título elegido.
+pub(super) const TITLE: ObjectId = ObjectId(u32::MAX - 1);
 
 /// Lo que se arrastra.
 #[derive(Default)]
@@ -29,6 +32,7 @@ struct Grab {
     start: [i32; 2],
     offset: f32,
     side: u32,
+    held: [f32; 2],
 }
 
 /// La gráfica de las curvas.
@@ -37,6 +41,8 @@ struct Grab {
 pub(super) struct Graph {
     pub open: bool,
     group: u32,
+    /// Se ve el material o la luz, y no el movimiento.
+    look: bool,
     /// Clave elegida: si hay, qué valor y en qué fotograma.
     chosen: bool,
     value: u32,
@@ -60,6 +66,10 @@ pub(super) struct Panel {
     pub samples: u32,
     pub format: u32,
     pub graph: Graph,
+    /// Sonido elegido, contando desde 1.
+    sound: u32,
+    /// Lo elegido en el montaje, igual.
+    pub clip: u32,
 }
 
 /// Lo que enseña.
@@ -80,8 +90,32 @@ struct Given {
     key_count: usize,
     camera: *const c_void,
     curve: *const c_void,
-    /// Cámara, hueso u objeto.
+    /// Cámara, hueso, objeto, material o mundo.
     kind: u32,
+    both: bool,
+    sounds: *const Sound,
+    clips: *const Clip,
+    writing: bool,
+    words: *const u8,
+    word_len: usize,
+}
+
+/// Lo que se puede cambiar de algo del montaje.
+#[derive(Default)]
+#[repr(C)]
+struct Looks {
+    start: u32,
+    length: u32,
+    blend: u32,
+    skip: f32,
+    rise: f32,
+    fall: f32,
+    opacity: f32,
+    at: [f32; 2],
+    size: f32,
+    zoom: f32,
+    key: f32,
+    color: [f32; 3],
 }
 
 /// Lo que se ha hecho. Cada cosa vale si está su marca.
@@ -112,10 +146,27 @@ struct Act {
     which: u32,
     value: f32,
     slope: f32,
+    sound: bool,
+    mute: bool,
+    split: bool,
+    which_sound: u32,
+    start: u32,
+    volume: f32,
+    skip: f32,
+    keep: f32,
+    rise: f32,
+    fall: f32,
+    look: bool,
+    cut: bool,
+    raise: bool,
+    drop: bool,
+    write: bool,
+    which_clip: u32,
+    looks: Looks,
 }
 
 unsafe extern "C" {
-    fn edilpir_timeline_height(text: i32, gap: i32, curves: bool) -> i32;
+    fn edilpir_timeline_height(text: i32, gap: i32, curves: bool, sounds: *const Sound, clips: *const Clip, chosen: bool, fps: u32) -> i32;
     fn edilpir_timeline(ui: *mut c_void, panel: *mut Panel, given: *const Given, act: *mut Act);
     fn edilpir_playback(seconds: f64, from: u32, end: u32, fps: u32, wait: *mut f64) -> u32;
 }
@@ -157,9 +208,11 @@ impl Strip {
     }
 }
 
-pub(super) fn height(font: &Font, gap: i32, curves: bool) -> i32 {
-    // SAFETY: solo hace cuentas.
-    unsafe { edilpir_timeline_height(font.height as i32, gap, curves) }
+/// `chosen`: hay algo elegido en el montaje.
+pub(super) fn height(font: &Font, gap: i32, curves: bool, chosen: bool, timeline: &Timeline) -> i32 {
+    let (sounds, clips) = (timeline.sounds.as_ptr(), timeline.clips.as_ptr());
+    // SAFETY: solo hace cuentas, y las dos listas son tan largas como espera.
+    unsafe { edilpir_timeline_height(font.height as i32, gap, curves, sounds, clips, chosen, timeline.fps) }
 }
 
 fn chosen<'a>(
@@ -187,7 +240,8 @@ impl Editor {
         if self.strip.playing.take().is_some() {
             return;
         }
-        if self.document.scene.is_animated() || self.document.scene.is_physical() {
+        let scene = &self.document.scene;
+        if scene.is_animated() || scene.is_physical() || scene.timeline.has_sound() || scene.timeline.has_clips() {
             self.strip.playing = Some((Instant::now(), self.now()));
             self.message.clear();
         } else {
@@ -195,9 +249,134 @@ impl Editor {
         }
     }
 
+    /// Añade un WAV que empieza en el fotograma actual.
+    pub fn add_sound(&mut self, path: &std::path::Path) {
+        let start = self.now();
+        let name = path.file_stem().map_or("Sonido".into(), |n| n.to_string_lossy().into_owned());
+        let read = || {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            Sound::new(&name, &edilpir_kernels::sound::read_wav(&data)?, start)
+        };
+        self.document.checkpoint();
+        match read().and_then(|sound| self.document.scene.add_sound(sound)) {
+            Ok(at) => {
+                (self.strip.open, self.graph.open) = (true, false);
+                (self.strip.panel.sound, self.strip.panel.clip) = (at as u32 + 1, 0);
+                self.message = format!("«{name}» empieza en el fotograma {start}. Arrástralo en la línea de tiempo");
+            }
+            Err(error) => {
+                self.document.rollback();
+                self.message = format!("{}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Lo que se ve y se puede cambiar del montaje: solo con la animación a la vista, para
+    /// que un vídeo no tape la escena mientras se trabaja en ella.
+    pub(super) fn shows_montage(&self) -> bool {
+        self.strip.open && self.document.scene.timeline.has_clips() && self.edit.is_none() && !self.is_shaping()
+    }
+
+    /// Si hay algo elegido en el montaje.
+    pub(super) fn chosen_clip(&self) -> Option<usize> {
+        let i = (self.strip.panel.clip as usize).checked_sub(1)?;
+        self.document.scene.timeline.clips.get(i).filter(|c| !c.is_empty()).map(|_| i)
+    }
+
+    /// Pone en el montaje una imagen o un vídeo, que empieza en el fotograma actual.
+    pub fn add_clip(&mut self, path: &std::path::Path) {
+        let name = crate::file_name(path);
+        let (start, t) = (self.now(), &self.document.scene.timeline);
+        let (fps, length) = (t.fps, t.end.saturating_sub(start).saturating_add(1).min(t.fps * 4));
+        let film = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
+        let read = || {
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            if film {
+                let (clip, reel) = Clip::film(&name, &data, start, fps)?;
+                // Un sonido que no se entiende no impide ver el vídeo.
+                let sound = reel.sound.and_then(|wav| Sound::new(&name, &edilpir_kernels::sound::read_wav(&wav).ok()?, start).ok());
+                Ok((clip, sound))
+            } else {
+                Clip::picture(&name, &data, start, length).map(|clip| (clip, None))
+            }
+        };
+        match read() {
+            Ok((clip, sound)) => {
+                let end = clip.start + clip.length;
+                self.place_clip(clip);
+                if let Some(sound) = sound {
+                    // Si no cabe, el vídeo se queda mudo.
+                    let _ = self.document.scene.add_sound(sound);
+                }
+                if end > self.document.scene.timeline.end + 1 && film {
+                    self.message = format!("«{name}» dura hasta el fotograma {end}: cambia «Final» si lo quieres entero");
+                }
+            }
+            Err(error) => self.message = format!("{}: {error}", path.display()),
+        }
+    }
+
+    /// Lo pone encima de lo demás y lo deja elegido.
+    fn place_clip(&mut self, clip: Clip) -> bool {
+        self.document.checkpoint();
+        let name = clip.name().to_owned();
+        match self.document.scene.add_clip(clip) {
+            Ok(at) => {
+                (self.strip.open, self.graph.open) = (true, false);
+                (self.strip.panel.clip, self.strip.panel.sound) = (at as u32 + 1, 0);
+                self.message = format!("«{name}» está en el montaje. Muévelo o recórtalo en la línea de tiempo");
+                true
+            }
+            Err(error) => {
+                self.document.rollback();
+                self.message = error;
+                false
+            }
+        }
+    }
+
+    /// Un título que se escribe a continuación, o un color que tapa todo.
+    pub(super) fn add_plain_clip(&mut self, title: bool) {
+        let (start, t) = (self.now(), &self.document.scene.timeline);
+        let length = t.fps * if title { 3 } else { 1 };
+        if !title {
+            self.place_clip(Clip::card([0.0; 3], start, length));
+        } else if self.place_clip(Clip::title("Título", start, length)) {
+            self.write_title("");
+        }
+    }
+
+    fn write_title(&mut self, text: &str) {
+        self.shell.name(Some((TITLE, text)));
+        self.message = "Escribe el título y pulsa Intro".into();
+    }
+
+    /// Pone el texto escrito en el título elegido.
+    pub(super) fn finish_title(&mut self, text: &str) {
+        let Some(i) = self.chosen_clip() else { return };
+        let clip = &self.document.scene.timeline.clips[i];
+        if !text.is_empty() && clip.kind() == ClipKind::Title && clip.name() != text {
+            self.document.checkpoint();
+            self.document.scene.timeline.clips[i].rename(text);
+        }
+        self.message.clear();
+    }
+
+    /// Lo que suena desde un fotograma. Solo con ventana: las pruebas no hacen ruido.
+    fn play_sound(&mut self, frame: u32) {
+        self.player = None;
+        self.heard = self.document.scene.timeline.sounds.clone();
+        if self.physics.has_window() && self.document.scene.timeline.has_sound() {
+            self.player = edilpir_platform::Player::start(self.document.scene.timeline.mixed(frame), edilpir_kernels::sound::RATE);
+        }
+    }
+
     /// Devuelve si se está reproduciendo.
     pub(super) fn advance_playback(&mut self) -> bool {
-        let Some((since, from)) = self.strip.playing else { return false };
+        let Some((since, from)) = self.strip.playing else {
+            self.player = None;
+            return false;
+        };
         let t = &self.document.scene.timeline;
         let (end, fps, now) = (t.end, t.fps, self.now());
         let at = || {
@@ -215,8 +394,15 @@ impl Editor {
             if !self.is_simulated(frame) {
                 // Se espera a que se calcule, y el tiempo no corre mientras tanto.
                 self.strip.playing = Some((Instant::now(), self.now()));
+                self.player = None;
                 std::thread::sleep(Duration::from_millis(5));
                 return true;
+            }
+            // Al empezar, al dar la vuelta y después de una espera.
+            // Y si se cambia un sonido, al soltar el ratón.
+            let changed = self.heard != self.document.scene.timeline.sounds && !self.editing;
+            if self.player.is_none() || frame < self.now() || changed {
+                self.play_sound(frame);
             }
             self.go_to(frame);
         }
@@ -279,9 +465,12 @@ impl Editor {
         self.document.checkpoint();
         let scene = &mut self.document.scene;
         if ids.is_empty() {
-            let camera = &mut scene.timeline.camera;
+            let Timeline { camera, weather, .. } = &mut scene.timeline;
             if let Some((key, _)) = camera.ease_at(frame) {
                 camera.set_ease(key, ease);
+            }
+            if let Some((key, _)) = weather.ease_at(frame) {
+                weather.set_ease(key, ease);
             }
         } else {
             chosen(&mut scene.objects, &ids).for_each(|o| o.set_ease(frame, ease));
@@ -320,10 +509,33 @@ impl Editor {
         true
     }
 
-    /// Lo que se anima ahora: el hueso o el objeto elegido o, sin ninguno, la cámara.
-    fn curve(&self) -> (Option<&dyn Curves>, *const c_void, u32) {
+    /// Si lo que manda tiene claves de movimiento, y si las tiene de material o de luz.
+    fn curve_kinds(&self) -> (bool, bool) {
+        let scene = &self.document.scene;
+        match self.document.selection().map(|id| scene.get(id)) {
+            None => (!scene.timeline.camera.is_empty(), !scene.timeline.weather.is_empty()),
+            Some(Some(o)) if self.posed_bone().is_none() => (!o.motion.is_empty(), !o.tints.is_empty()),
+            _ => (true, false),
+        }
+    }
+
+    /// Si la gráfica enseña el material o la luz: porque se ha pedido o porque no hay más.
+    fn sees_look(&self) -> bool {
+        let (moves, look) = self.curve_kinds();
+        look && (self.strip.panel.graph.look || !moves)
+    }
+
+    /// Lo que se ve en la gráfica: el hueso o el objeto elegido o, sin ninguno, la cámara; o
+    /// el material de uno y la luz de la otra.
+    pub(super) fn curve(&self) -> (Option<&dyn Curves>, *const c_void, u32) {
         let scene = &self.document.scene;
         let object = self.document.selection().map(|id| scene.get(id));
+        if self.sees_look() {
+            return match object.flatten() {
+                Some(o) => (Some(&o.tints), raw(&o.tints), 3),
+                None => (Some(&scene.timeline.weather), raw(&scene.timeline.weather), 4),
+            };
+        }
         match (object, self.posed_bone()) {
             (None, _) => (Some(&scene.timeline.camera), raw(&scene.timeline.camera), 0),
             (Some(Some(o)), Some(bone)) if let Some(b) = o.bones().get(bone) => (Some(&b.track), raw(&b.track), 1),
@@ -334,9 +546,15 @@ impl Editor {
 
     fn change_curve(&mut self, change: impl FnOnce(&mut dyn Curves)) {
         self.begin_change();
-        let (id, bone) = (self.document.selection(), self.posed_bone());
+        let (id, bone, look) = (self.document.selection(), self.posed_bone(), self.sees_look());
         let scene = &mut self.document.scene;
         match (id, bone) {
+            (None, _) if look => change(&mut scene.timeline.weather),
+            (Some(id), _) if look => {
+                if let Some(object) = scene.get_mut(id) {
+                    change(&mut object.tints);
+                }
+            }
             (None, _) => change(&mut scene.timeline.camera),
             (Some(id), Some(bone)) => {
                 if let Some(track) = scene.get_mut(id).and_then(|o| o.bone_track(bone)) {
@@ -367,7 +585,9 @@ impl Editor {
             (1, Some(id)) => scene.get(id).map_or(String::new(), |o| o.name.to_string()),
             (n, _) => format!("{n} objetos"),
         };
+        let words = self.shell.words.to_string();
         let (_, curve, kind) = self.curve();
+        let (moves, look) = self.curve_kinds();
         let given = Given {
             r,
             gap,
@@ -385,6 +605,12 @@ impl Editor {
             camera: raw(&scene.timeline.camera),
             curve,
             kind,
+            both: moves && look,
+            sounds: scene.timeline.sounds.as_ptr(),
+            clips: scene.timeline.clips.as_ptr(),
+            writing: self.shell.naming() == Some(TITLE),
+            words: words.as_ptr(),
+            word_len: words.len(),
         };
         let mut act = Act::default();
         let panel = &mut self.strip.panel;
@@ -412,6 +638,53 @@ impl Editor {
         }
         if act.go {
             self.go_to(act.to);
+        }
+        let which = act.which_clip as usize;
+        if act.drop {
+            self.document.checkpoint();
+            self.document.scene.remove_clip(which);
+            self.strip.panel.clip = 0;
+            self.message = "Quitado del montaje".into();
+        } else if act.raise {
+            self.document.checkpoint();
+            self.strip.panel.clip = self.document.scene.raise_clip(which) as u32 + 1;
+        } else if act.cut {
+            self.document.checkpoint();
+            match self.document.scene.split_clip(which, self.now()) {
+                Ok(at) => self.strip.panel.clip = at as u32 + 1,
+                Err(error) => {
+                    self.document.rollback();
+                    self.message = format!("No se ha partido: {error}");
+                }
+            }
+        } else if act.write {
+            let text = self.document.scene.timeline.clips[which].name().to_owned();
+            self.write_title(&text);
+        } else if act.look {
+            self.begin_change();
+            let (clip, l) = (&mut self.document.scene.timeline.clips[which], &act.looks);
+            (clip.start, clip.length, clip.blend) = (l.start, l.length, l.blend);
+            (clip.skip, clip.rise, clip.fall, clip.opacity) = (l.skip, l.rise, l.fall, l.opacity);
+            (clip.at, clip.size, clip.zoom, clip.key, clip.color) = (l.at, l.size, l.zoom, l.key, l.color);
+        }
+        if act.mute {
+            self.document.checkpoint();
+            self.document.scene.timeline.sounds[act.which_sound as usize] = Sound::default();
+            self.message = "Sonido quitado".into();
+        } else if act.sound {
+            self.begin_change();
+            let sound = &mut self.document.scene.timeline.sounds[act.which_sound as usize];
+            (sound.start, sound.volume) = (act.start, act.volume);
+            (sound.skip, sound.keep, sound.rise, sound.fall) = (act.skip, act.keep, act.rise, act.fall);
+        } else if act.split {
+            self.document.checkpoint();
+            match self.document.scene.split_sound(act.which_sound as usize, self.now()) {
+                Ok(at) => self.strip.panel.sound = at as u32 + 1,
+                Err(error) => {
+                    self.document.rollback();
+                    self.message = format!("No se ha partido: {error}");
+                }
+            }
         }
         if act.insert {
             self.insert_key();

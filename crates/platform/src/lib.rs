@@ -15,6 +15,9 @@ mod x11;
 #[cfg(not(windows))]
 pub use x11::{Window, font_file, memory_use, rasterize_font, run};
 
+mod audio;
+pub use audio::Player;
+
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

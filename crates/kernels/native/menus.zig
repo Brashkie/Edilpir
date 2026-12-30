@@ -78,6 +78,10 @@ const line: Command = .{};
 pub const file = [_]Command{
     .{ .name = "Nuevo", .icon = .file, .order = .new, .keys = "Ctrl N" },
     .{ .name = "Abrir o importar...", .icon = .folder, .order = .open, .keys = "Ctrl O" },
+    .{ .name = "Añadir sonido...", .icon = .film, .order = .open_sound },
+    .{ .name = "Imagen o vídeo al montaje...", .icon = .image, .order = .open_clip },
+    .{ .name = "Título al montaje", .icon = .letter, .order = .add_title },
+    .{ .name = "Color al montaje", .icon = .image, .order = .add_card },
     line,
     .{ .name = "Guardar", .icon = .save, .order = .save, .keys = "Ctrl S" },
     .{ .name = "Guardar como...", .order = .save_as, .keys = "Ctrl Mayús S" },

@@ -17,6 +17,7 @@ const collide = @import("collide.zig");
 const memory = @import("memory.zig");
 const tasks = @import("tasks.zig");
 const Shape = collide.Shape;
+const Liquid = @import("liquid.zig").Liquid;
 const V = m.V;
 const P = m.P;
 const dot = m.dot;
@@ -25,7 +26,7 @@ const splat = m.splat;
 const Allocator = std.mem.Allocator;
 const List = std.ArrayListUnmanaged;
 
-const Kind = enum(u32) {
+pub const Kind = enum(u32) {
     none,
     cloth,
     solid,
@@ -33,6 +34,8 @@ const Kind = enum(u32) {
     /// Un cuerpo rígido que no se mueve hasta que algo le da o se queda sin apoyo. Por
     /// dentro es `solid`, dormido y con `held`.
     held,
+    /// Llena su malla de gotas. Véase `liquid.zig`.
+    liquid,
 };
 
 pub const Body = extern struct {
@@ -80,13 +83,16 @@ const creep = 0.15;
 /// Cada cuántos pasos se vuelven a buscar los choques.
 const every = 5;
 const Q = @Vector(4, f32);
+/// Puntos que se miran a la vez.
+const lanes = collide.lanes;
+const F = @Vector(lanes, f32);
 
-fn turned(q: Q, v: V) V {
+pub fn turned(q: Q, v: V) V {
     const u: V = .{ q[0], q[1], q[2] };
     return v + splat(2) * cross(u, cross(u, v) + splat(q[3]) * v);
 }
 
-fn undone(q: Q, v: V) V {
+pub fn undone(q: Q, v: V) V {
     return turned(.{ -q[0], -q[1], -q[2], q[3] }, v);
 }
 
@@ -120,7 +126,7 @@ fn inverted(t: Tensor) ?Tensor {
 const Sample = struct { triangle: u32, parts: V };
 
 /// Cuerpo rígido u obstáculo.
-const Collider = struct {
+pub const Collider = struct {
     body: Body,
     /// De un cuerpo rígido, alrededor de su centro y sin girar; de un obstáculo, en
     /// el mundo.
@@ -128,6 +134,8 @@ const Collider = struct {
     samples: []Sample,
     /// Sitio de cada muestra respecto a los ejes de `shape`.
     spots: []V,
+    /// Lo mismo, de ocho en ocho. Lo que sobra al final está en el infinito.
+    broad: [][3]F = &.{},
     radius: f32,
 
     // Solo de los rígidos.
@@ -160,10 +168,25 @@ const Collider = struct {
     low: V = m.zero,
     high: V = m.zero,
 
-    fn solid(c: *const Collider) bool {
+    /// Guarda dónde están las muestras.
+    fn spread(c: *Collider) void {
+        for (c.samples, c.spots) |s, *spot| spot.* = c.shape.blend(s.triangle, s.parts);
+        c.widen();
+    }
+    fn widen(c: *Collider) void {
+        for (c.broad, 0..) |*b, i| {
+            var axes: [3][lanes]f32 = @splat(@splat(std.math.inf(f32)));
+            for (c.spots[i * lanes ..][0..@min(lanes, c.spots.len - i * lanes)], 0..) |p, k| for (0..3) |axis| {
+                axes[axis][k] = p[axis];
+            };
+            b.* = .{ axes[0], axes[1], axes[2] };
+        }
+    }
+
+    pub fn solid(c: *const Collider) bool {
         return c.body.kind == .solid;
     }
-    fn free(c: *const Collider) bool {
+    pub fn free(c: *const Collider) bool {
         return c.solid() and !c.asleep;
     }
     /// Si va contra `c` lo bastante deprisa para soltarlo.
@@ -184,7 +207,7 @@ const Collider = struct {
         const r = undone(c.turn, cross(arm, n));
         return c.inverse_mass + dot(r, applied(c.inverse_inertia, r));
     }
-    fn wake(c: *Collider) void {
+    pub fn wake(c: *Collider) void {
         c.asleep = false;
         c.held = false;
         c.calm = 0;
@@ -197,7 +220,11 @@ const Collider = struct {
     fn kick(c: *Collider, arm: V, p: V) void {
         if (!c.free()) return;
         c.speed += p * splat(c.inverse_mass);
-        c.spin += turned(c.turn, applied(c.inverse_inertia, undone(c.turn, cross(arm, p))));
+        c.spin += c.twist(cross(arm, p));
+    }
+    /// El giro que da un empujón.
+    pub fn twist(c: *const Collider, p: V) V {
+        return turned(c.turn, applied(c.inverse_inertia, undone(c.turn, p)));
     }
 };
 
@@ -246,10 +273,51 @@ const Contact = struct {
     rubbed: f32 = 0,
 };
 
+/// Lo que no cambia de un choque entre cuerpos mientras se reparten las velocidades, que
+/// son muchas vueltas: sale una vez por paso.
+const Row = struct {
+    normal: V,
+    /// Brazos desde cada centro, su giro sobre la normal y lo que gira cada uno al
+    /// empujarlo.
+    arm: [2]V,
+    lever: [2]V,
+    twist: [2]V,
+    /// Velocidad de los obstáculos, que no cambia.
+    drift: V,
+    /// Inverso de lo que se dejan mover.
+    stiff: f32,
+    goal: f32,
+    given: f32,
+    rubbed: f32,
+    friction: f32,
+};
+
+/// Lo que cambia de un cuerpo mientras tanto, y lo que se deja mover.
+const Motion = struct {
+    speed: V,
+    spin: V,
+    /// Columnas de la inversa de la inercia, ya girada. Todo cero si no se mueve.
+    ease: [3]V,
+    light: f32,
+
+    fn twist(o: *const Motion, v: V) V {
+        return o.ease[0] * splat(v[0]) + o.ease[1] * splat(v[1]) + o.ease[2] * splat(v[2]);
+    }
+};
+
 const Pair = struct { a: u32, b: u32, gap: f32 };
 
 /// Los choques seguidos de una lista que son entre los mismos dos.
-const Patch = struct { a: u32, b: u32, first: u32, count: u32 };
+const Patch = struct {
+    a: u32,
+    b: u32,
+    first: u32,
+    count: u32,
+    /// Qué puesto tiene entre los choques de cada uno de los dos.
+    turns: [2]u32 = undefined,
+    /// Cuántos se tocan de verdad en este paso.
+    rows: u32 = 0,
+};
 
 /// Lado que no se mueve por mucho que lo empujen.
 const nobody = std.math.maxInt(u32);
@@ -353,7 +421,7 @@ const Lane = struct {
     }
 };
 
-const Entry = union(enum) { cloth: u32, collider: u32 };
+const Entry = union(enum) { cloth: u32, collider: u32, liquid: u32 };
 
 pub const World = struct {
     arena: std.heap.ArenaAllocator,
@@ -390,13 +458,23 @@ pub const World = struct {
     lanes: [tasks.most_parts]Lane = @splat(.{}),
     /// Parejas de cuerpos que pueden tocarse.
     close: List(Close) = .{},
+    queue: List(Reach) = .{},
+    near: List(u64) = .{},
     used: List(u64) = .{},
     heads: List(u32) = .{},
     next: List(u32) = .{},
     /// Hacia dónde crece el volumen con cada partícula.
     gradient: List(V) = .{},
+    liquid: ?Liquid = null,
+    rows: List(Row) = .{},
+    motions: List(Motion) = .{},
+    /// Cuántas parejas tiene cada cuerpo, y cuántas de ellas ya se han hecho.
+    shares: List(u32) = .{},
+    done: List(std.atomic.Value(u32)) = .{},
 
     const Close = struct { a: u32, b: u32, reach: f32 };
+    /// Hasta dónde puede llegar un cuerpo antes de volver a mirar.
+    const Reach = struct { low: V, high: V, index: u32, solid: bool };
 
     fn step(w: *const World) f32 {
         return w.settings.frame / @as(f32, @floatFromInt(w.settings.steps));
@@ -410,12 +488,20 @@ pub const World = struct {
         var body = wanted;
         if (body.kind == .held) body.kind = .solid;
         if (body.kind == .cloth) return w.addCloth(body, positions, triangles, pins);
+        if (body.kind == .liquid) {
+            if (w.liquid == null) w.liquid = .{ .a = a };
+            const l = &w.liquid.?;
+            if (!try l.add(positions, triangles, body)) return false;
+            try w.entries.append(a, .{ .liquid = @intCast(l.sources.items.len - 1) });
+            return true;
+        }
         const shape = try Shape.init(a, positions, triangles);
         if (shape.triangles.len == 0) return false;
         var c: Collider = .{ .body = body, .shape = shape, .samples = &.{}, .spots = &.{}, .radius = 0 };
         c.samples = try sampled(a, &shape);
         c.spots = try a.alloc(V, c.samples.len);
-        for (c.samples, c.spots) |s, *spot| spot.* = shape.blend(s.triangle, s.parts);
+        c.broad = try a.alloc([3]F, (c.samples.len + lanes - 1) / lanes);
+        c.spread();
         if (body.kind == .solid) {
             if (!balance(&c)) return false;
             c.held = wanted.kind == .held;
@@ -540,7 +626,7 @@ pub const World = struct {
                 if (c.moving) {
                     for (c.shape.points, c.from, c.to) |*p, x, y| p.* = x + (y - x) * splat(share);
                     c.shape.refit();
-                    for (c.samples, c.spots) |s, *spot| spot.* = c.shape.blend(s.triangle, s.parts);
+                    c.spread();
                 }
                 c.low = c.shape.low;
                 c.high = c.shape.high;
@@ -555,8 +641,11 @@ pub const World = struct {
             w.unproven = false;
         }
         var woken = false;
-        for (all, 0..) |*x, i| for (all[i + 1 ..], i + 1..) |*y, j| {
-            if (!x.solid() and !y.solid()) continue;
+        for (try w.candidates(span, fall)) |both| {
+            const i: u32 = @intCast(both >> 32);
+            const j: u32 = @truncate(both);
+            const x = &all[i];
+            const y = &all[j];
             if (!x.free() and !y.free() and !x.moving and !y.moving) continue;
             const reach = x.body.gap + y.body.gap + (x.rush + y.rush + 2 * fall) * span * 1.5 + 0.02 * @min(x.radius, y.radius);
             if (!meet(x.low, x.high, y.low, y.high, reach)) continue;
@@ -571,8 +660,8 @@ pub const World = struct {
                 y.wake();
             }
             if (!x.free() and !y.free()) continue;
-            try w.close.append(a, .{ .a = @intCast(i), .b = @intCast(j), .reach = reach });
-        };
+            try w.close.append(a, .{ .a = i, .b = j, .reach = reach });
+        }
         // Al caer uno pueden quedarse sin apoyo los de encima, y así hasta arriba.
         while (woken) {
             woken = false;
@@ -599,9 +688,63 @@ pub const World = struct {
             try w.gather(&w.drapes);
         }
         try w.used.resize(a, w.at.items.len + all.len);
+        // Ahora ya se sabe quién ha despertado.
+        for (w.solids.items.items) |*p| {
+            const c = &w.contacts.items[p.first];
+            p.a = w.node(c.a);
+            p.b = w.node(c.b);
+        }
         try w.solids.arrange(a, w.used.items, .same);
+        try w.shares.resize(a, all.len);
+        try w.done.resize(a, all.len);
+        try w.motions.resize(a, all.len);
+        try w.rows.resize(a, w.contacts.items.len);
+        @memset(w.shares.items, 0);
+        const first = w.at.items.len;
+        for (w.solids.items.items) |*p| for ([2]u32{ p.a, p.b }, &p.turns) |v, *turn| if (v != nobody) {
+            turn.* = w.shares.items[v - first];
+            w.shares.items[v - first] += 1;
+        };
         try w.drapes.arrange(a, w.used.items, .same);
         try w.neighbors(span, fall);
+    }
+
+    /// Parejas de cuerpos con las cajas cerca, en orden. Se recorren por el eje en el que
+    /// están más repartidos, y cada uno solo se compara con los que empiezan antes de que
+    /// él acabe: con miles, todos contra todos es lo que más tarda.
+    fn candidates(w: *World, span: f32, fall: f32) Allocator.Error![]const u64 {
+        const a = w.arena.allocator();
+        const all = w.colliders.items;
+        w.queue.clearRetainingCapacity();
+        w.near.clearRetainingCapacity();
+        var low = splat(std.math.inf(f32));
+        var high = splat(-std.math.inf(f32));
+        for (all) |*c| if (c.solid()) {
+            low = @min(low, c.at);
+            high = @max(high, c.at);
+        };
+        const wide = high - low;
+        const axis: usize = if (wide[0] >= wide[1] and wide[0] >= wide[2]) 0 else if (wide[2] >= wide[1]) 2 else 1;
+        for (all, 0..) |*c, i| {
+            // La suma de los dos es al menos lo que puede acercarse la pareja.
+            const reach = splat((c.body.gap + (c.rush + fall) * span * 1.5 + 0.01 * c.radius) * 1.001 + 1e-6);
+            const own: Reach = .{ .low = c.low - reach, .high = c.high + reach, .index = @intCast(i), .solid = c.solid() };
+            try w.queue.append(a, own);
+        }
+        const queue = w.queue.items;
+        const by: struct { axis: usize } = .{ .axis = axis };
+        std.sort.pdq(Reach, queue, by, struct {
+            fn less(o: @TypeOf(by), x: Reach, y: Reach) bool {
+                return x.low[o.axis] < y.low[o.axis] or (x.low[o.axis] == y.low[o.axis] and x.index < y.index);
+            }
+        }.less);
+        for (queue, 0..) |*x, i| for (queue[i + 1 ..]) |*y| {
+            if (y.low[axis] > x.high[axis]) break;
+            if (!(x.solid or y.solid) or !@reduce(.And, x.low <= y.high) or !@reduce(.And, y.low <= x.high)) continue;
+            try w.near.append(a, @as(u64, @min(x.index, y.index)) << 32 | @max(x.index, y.index));
+        };
+        std.sort.pdq(u64, w.near.items, {}, std.sort.asc(u64));
+        return w.near.items;
     }
 
     /// Si debajo de un cuerpo hay algo quieto que lo aguanta.
@@ -711,7 +854,7 @@ pub const World = struct {
         return most;
     }
 
-    fn wallSpeed(w: *const World, c: *const Collider, i: u32, parts: V) V {
+    pub fn wallSpeed(w: *const World, c: *const Collider, i: u32, parts: V) V {
         if (!c.moving) return m.zero;
         var sum = m.zero;
         for (c.shape.triangles[i], 0..) |v, k| sum += (c.to[v] - c.from[v]) * splat(parts[k]);
@@ -740,16 +883,62 @@ pub const World = struct {
         const x = &w.colliders.items[a];
         const y = &w.colliders.items[b];
         const from = if (x.solid()) x.at else (x.low + x.high) * splat(0.5);
-        for (x.samples, x.spots) |s, spot| {
-            const p = if (x.solid()) x.at + turned(x.turn, spot) else spot;
-            if (!meet(p, p, y.low, y.high, reach)) continue;
-            var contact = w.meeting(p, from, b, reach) orelse continue;
-            contact.a = .{ .index = a, .spot = spot, .speed = w.wallSpeed(x, s.triangle, s.parts) };
-            contact.gap = x.body.gap + y.body.gap;
-            contact.friction = @sqrt(x.body.friction * y.body.friction);
-            contact.bounce = @max(x.body.bounce, y.body.bounce);
-            try lane.scratch.append(memory.a, contact);
+        // Primero, de ocho en ocho, cuáles caen en la caja de `b` puesta en sus ejes: son
+        // muy pocos, y mirar la superficie cuesta mucho más.
+        var axes: [3]V = undefined;
+        for (&axes, 0..) |*axis, k| {
+            var unit = m.zero;
+            unit[k] = 1;
+            axis.* = undone(y.turn, turned(x.turn, unit));
         }
+        const offset = undone(y.turn, x.at - y.at);
+        const back = undone(y.turn, from - y.at);
+        const slack = splat(reach * 1.001 + 1e-5 * (x.radius + y.radius + @reduce(.Max, @abs(offset))));
+        const low = y.shape.low - slack;
+        const high = y.shape.high + slack;
+        var caught: Caught = .{};
+        for (x.broad, 0..) |*spots, i| {
+            var inside: @Vector(lanes, bool) = @splat(true);
+            var place: [3][lanes]f32 = undefined;
+            inline for (0..3) |k| {
+                const at = spots[0] * @as(F, @splat(axes[0][k])) + spots[1] * @as(F, @splat(axes[1][k])) + spots[2] * @as(F, @splat(axes[2][k])) + @as(F, @splat(offset[k]));
+                inside = @select(bool, at >= @as(F, @splat(low[k])), inside, @as(@Vector(lanes, bool), @splat(false)));
+                inside = @select(bool, at <= @as(F, @splat(high[k])), inside, @as(@Vector(lanes, bool), @splat(false)));
+                place[k] = at;
+            }
+            var left: u8 = @bitCast(inside);
+            while (left != 0) : (left &= left - 1) {
+                const k = @ctz(left);
+                for (&caught.at, place) |*to, axis| to[caught.count] = axis[k];
+                caught.spots[caught.count] = @intCast(i * lanes + k);
+                caught.count += 1;
+                if (caught.count == lanes) try w.press(lane, &caught, a, b, back, reach);
+            }
+        }
+        if (caught.count > 0) try w.press(lane, &caught, a, b, back, reach);
+    }
+    /// Muestras que hay que mirar contra una superficie, en los ejes de esta.
+    const Caught = struct { at: [3][lanes]f32 = @splat(@splat(0)), spots: [lanes]u32 = undefined, count: usize = 0 };
+
+    fn press(w: *const World, lane: *Lane, caught: *Caught, a: u32, b: u32, from: V, reach: f32) Allocator.Error!void {
+        const x = &w.colliders.items[a];
+        const y = &w.colliders.items[b];
+        var wanted: @Vector(lanes, bool) = undefined;
+        for (0..lanes) |k| wanted[k] = k < caught.count;
+        var found: [lanes]?collide.Touch = undefined;
+        y.shape.touches(&caught.at, wanted, from, reach, &found);
+        for (found[0..caught.count], caught.spots[0..caught.count]) |maybe, i| if (maybe) |t| {
+            const s = x.samples[i];
+            try lane.scratch.append(memory.a, .{
+                .a = .{ .index = a, .spot = x.spots[i], .speed = w.wallSpeed(x, s.triangle, s.parts) },
+                .b = .{ .index = b, .spot = t.at, .speed = if (y.solid()) m.zero else w.wallSpeed(y, t.triangle, t.parts) },
+                .normal = t.normal,
+                .gap = x.body.gap + y.body.gap,
+                .friction = @sqrt(x.body.friction * y.body.friction),
+                .bounce = @max(x.body.bounce, y.body.bounce),
+            });
+        };
+        caught.count = 0;
     }
 
     /// Entre dos cuerpos bastan unos pocos choques: por cada dirección en la que se
@@ -776,29 +965,33 @@ pub const World = struct {
             const n = w.normalOf(&all[first]);
             const u = m.normalize(cross(n, if (@abs(n[0]) < 0.7) V{ 1, 0, 0 } else V{ 0, 1, 0 }));
             const v = cross(n, u);
-            var taken: [8]usize = undefined;
-            var count: usize = 0;
-            for (0..8) |k| {
-                const angle = @as(f32, @floatFromInt(k)) * std.math.pi / 4.0 + 0.1;
-                const way = u * splat(@cos(angle)) + v * splat(@sin(angle));
-                var best: ?usize = null;
-                var most = -std.math.inf(f32);
-                for (seen, 0..) |s, i| {
-                    if (s.group != group or s.distance > @max(least, 0) + 0.05 * size) continue;
-                    const far = dot(s.at, way);
-                    if (far > most) {
-                        most = far;
-                        best = i;
-                    }
-                }
-                const i = best orelse continue;
-                if (i == first or std.mem.indexOfScalar(usize, taken[0..count], i) != null) continue;
-                taken[count] = i;
-                count += 1;
+            // El que queda más lejos en cada una de ocho direcciones, de una pasada.
+            var most: F = @splat(-std.math.inf(f32));
+            var best: @Vector(lanes, u32) = @splat(nobody);
+            for (seen, 0..) |s, i| {
+                if (s.group != group or s.distance > @max(least, 0) + 0.05 * size) continue;
+                const far = @as(F, @splat(dot(s.at, u))) * around[0] + @as(F, @splat(dot(s.at, v))) * around[1];
+                best = @select(u32, far > most, @as(@Vector(lanes, u32), @splat(@intCast(i))), best);
+                most = @max(most, far);
+            }
+            const picked: [lanes]u32 = best;
+            for (picked, 0..) |i, k| {
+                if (i == nobody or i == first or std.mem.indexOfScalar(u32, picked[0..k], i) != null) continue;
                 try lane.contacts.append(a, all[i]);
             }
         }
     }
+
+    /// Coseno y seno de ocho direcciones repartidas por igual.
+    const around: [2]F = ways: {
+        var out: [2][lanes]f32 = undefined;
+        for (0..lanes) |k| {
+            const angle = @as(f32, @floatFromInt(k)) * std.math.pi / 4.0 + 0.1;
+            out[0][k] = @cos(angle);
+            out[1][k] = @sin(angle);
+        }
+        break :ways .{ out[0], out[1] };
+    };
 
     fn facing(n: V) usize {
         const s = @abs(n);
@@ -1025,10 +1218,11 @@ pub const World = struct {
         if (before < -calm) c.goal = -c.bounce * before;
     }
 
-    /// Rebotan lo que toca, y corregir lo que se habían solapado no les da velocidad.
-    /// En total se empujan, nunca tiran uno del otro.
-    fn settle(w: *World, c: *Contact, since: f32) void {
+    /// Lo mismo que `settle`, entre una partícula y un cuerpo. Rebotan lo que toca, y
+    /// corregir lo que se habían solapado no les da velocidad.
+    fn settleDrape(w: *World, c: *Contact, since: f32) void {
         if (!c.touching) return;
+        w.aim(c, since);
         const now = w.apart(c, since);
         const n = now.normal;
         const speed = dot(w.speedOf(c.a, now.a, false) - w.speedOf(c.b, now.b, false), n);
@@ -1039,34 +1233,6 @@ pub const World = struct {
         c.given = total;
         w.kick(c.a, now.a, by);
         w.kick(c.b, now.b, -by);
-    }
-
-    /// Si al corregir las posiciones ha sobrado rozamiento entre dos cuerpos, frena lo que
-    /// aún resbalan: en una pila, el peso de arriba no llega abajo en una sola pasada. Lo
-    /// que sobra se cuenta entre todos sus puntos, que se reparten el peso como pueden.
-    fn brake(w: *World, patch: []Contact, since: f32) void {
-        var spare: f32 = 0;
-        for (patch) |*c| if (c.touching) {
-            spare += c.friction * c.given - c.rubbed;
-        };
-        for (patch) |*c| {
-            if (spare <= 0) return;
-            if (!c.touching) continue;
-            const now = w.apart(c, since);
-            const v = w.speedOf(c.a, now.a, false) - w.speedOf(c.b, now.b, false);
-            const side = v - now.normal * splat(dot(v, now.normal));
-            const fast = m.length(side);
-            // Lo que resbala de verdad ya lo frena `solve`, con la fuerza justa.
-            if (fast < 1e-6 or fast > creep) continue;
-            const way = side / splat(fast);
-            const loose = w.weightless(c.a, now.a, way) + w.weightless(c.b, now.b, way);
-            if (!(loose > 0)) continue;
-            const hold = @min(fast / loose, spare, c.friction * c.given);
-            spare -= hold;
-            c.rubbed += hold;
-            w.kick(c.a, now.a, way * splat(-hold));
-            w.kick(c.b, now.b, way * splat(hold));
-        }
     }
 
     fn pullLink(w: *World, l: Link, inverse_square: f32) void {
@@ -1191,12 +1357,42 @@ pub const World = struct {
             }
         }
 
-        fn feel(n: Now, _: usize, from: usize, to: usize) void {
-            for (n.w.contacts.items[from..to]) |*c| c.touching = n.w.apart(c, n.since).distance < 0;
+        /// Los cuerpos caen y giran como iban.
+        fn drop(n: Now, _: usize, from: usize, to: usize) void {
+            for (n.w.colliders.items[from..to]) |*c| if (c.free()) {
+                c.last_at = c.at;
+                c.last_turn = c.turn;
+                c.old_speed = c.speed;
+                c.old_spin = c.spin;
+                c.speed = (c.speed + n.gravity * splat(n.h)) * splat(1 - 0.05 * n.h);
+                c.spin *= splat(1 - 0.2 * n.h);
+                const fast = m.length(c.speed);
+                if (fast > 200) c.speed *= splat(200 / fast);
+                // Más de media vuelta por paso no se podría distinguir de girar al revés.
+                const quick = m.length(c.spin) * n.h;
+                if (quick > 1) c.spin /= splat(quick);
+                c.at += c.speed * splat(n.h);
+                c.turn = nudged(c.turn, c.spin * splat(n.h));
+            };
         }
 
-        fn target(n: Now, _: usize, from: usize, to: usize) void {
-            for (n.w.contacts.items[from..to]) |*c| n.w.aim(c, n.since);
+        /// Con qué velocidad se han movido al final.
+        fn gauge(n: Now, _: usize, from: usize, to: usize) void {
+            for (n.w.colliders.items[from..to]) |*c| if (c.free()) {
+                c.speed = (c.at - c.last_at) / splat(n.h);
+                // El giro que lleva de la orientación anterior a la nueva.
+                const q = c.turn;
+                const o = c.last_turn;
+                const u: V = .{ q[0], q[1], q[2] };
+                const t: V = .{ -o[0], -o[1], -o[2] };
+                const d = splat(q[3]) * t + splat(o[3]) * u + cross(u, t);
+                const real = q[3] * o[3] - dot(u, t);
+                c.spin = d * splat(if (real < 0) -2 / n.h else 2 / n.h);
+            };
+        }
+
+        fn feel(n: Now, _: usize, from: usize, to: usize) void {
+            for (n.w.contacts.items[from..to]) |*c| c.touching = n.w.apart(c, n.since).distance < 0;
         }
 
         fn measure(n: Now, _: usize, from: usize, to: usize) void {
@@ -1212,18 +1408,213 @@ pub const World = struct {
                         const patch = patches[if (backwards) patches.len - 1 - i else i];
                         const all = n.w.contacts.items[patch.first..][0..patch.count];
                         for (0..all.len) |k| one(n.w, &all[if (backwards) all.len - 1 - k else k], n.since);
-                        if (one == settle and all.len > 0 and all[0].a.who == .collider) n.w.brake(all, n.since);
                     }
                 }
             }.each;
         }
     };
 
-    /// Una pasada por todos los choques.
-    fn clash(w: *World, now: Now, backwards: bool, comptime one: fn (*World, *Contact, f32) void) void {
-        if (!backwards) w.solids.sweep(w.pool, 4, false, now, Now.each(one));
-        w.drapes.sweep(w.pool, 64, backwards, now, Now.each(one));
-        if (backwards) w.solids.sweep(w.pool, 4, true, now, Now.each(one));
+    /// Lo que hace un hilo en `chase`.
+    const Chase = struct {
+        w: *World,
+        now: Now,
+        backwards: bool,
+        rounds: usize,
+        next: *std.atomic.Value(usize),
+
+        /// Espera a que un cuerpo haya pasado por todos los choques de antes.
+        inline fn await_(c: Chase, v: u32, turn: u32, round: usize, back: bool) void {
+            if (v == nobody) return;
+            const i = v - c.w.at.items.len;
+            const whole = c.w.shares.items[i];
+            const wanted = @as(u32, @intCast(round)) * whole + if (back) whole - 1 - turn else turn;
+            var tries: usize = 0;
+            while (c.w.done.items[i].load(.acquire) != wanted) {
+                tries += 1;
+                // Puede que a quien le toca le hayan quitado el procesador.
+                if (tries > 1 << 12) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
+        }
+
+        fn part(comptime body: fn (Now, *Patch, bool) void) fn (Chase, usize, usize, usize) void {
+            return struct {
+                fn part(c: Chase, _: usize, _: usize, _: usize) void {
+                    const all = c.w.solids.items.items;
+                    const grain = 4;
+                    while (true) {
+                        const from = c.next.fetchAdd(grain, .monotonic);
+                        if (from >= all.len * c.rounds) return;
+                        for (from..@min(from + grain, all.len * c.rounds)) |k| {
+                            const round = k / all.len;
+                            const back = c.backwards != (round % 2 == 1);
+                            const i = k % all.len;
+                            const p = &all[if (back) all.len - 1 - i else i];
+                            c.await_(p.a, p.turns[0], round, back);
+                            c.await_(p.b, p.turns[1], round, back);
+                            body(c.now, p, back);
+                            for ([2]u32{ p.a, p.b }) |v| if (v != nobody) {
+                                const d = &c.w.done.items[v - c.w.at.items.len];
+                                d.store(d.load(.monotonic) + 1, .release);
+                            };
+                        }
+                    }
+                }
+            }.part;
+        }
+    };
+
+    /// Pasa `rounds` veces por todas las parejas de cuerpos, una vez en cada sentido, y
+    /// da lo mismo que de una en una. Los hilos las van cogiendo en orden, y cada uno
+    /// espera solo por los dos cuerpos de la suya, no por todos los demás: en un montón
+    /// hay decenas de turnos de pocas parejas, y juntarse en cada uno costaba más que
+    /// las cuentas.
+    fn chase(w: *World, now: Now, rounds: usize, backwards: bool, comptime body: fn (Now, *Patch, bool) void) void {
+        const all = w.solids.items.items;
+        if (all.len == 0) return;
+        const threads = std.math.clamp(all.len / (w.solids.ends.items.len * 3), 1, 12);
+        if (w.pool == null or threads == 1 or all.len < 16) {
+            for (0..rounds) |round| {
+                const back = backwards != (round % 2 == 1);
+                for (0..all.len) |i| body(now, &all[if (back) all.len - 1 - i else i], back);
+            }
+            return;
+        }
+        for (w.done.items) |*d| d.store(0, .monotonic);
+        var next: std.atomic.Value(usize) = .init(0);
+        const job: Chase = .{ .w = w, .now = now, .backwards = backwards, .rounds = rounds, .next = &next };
+        tasks.split(w.pool, threads, 1, job, Chase.part(body));
+    }
+
+    fn correct(n: Now, p: *Patch, back: bool) void {
+        const all = n.w.contacts.items[p.first..][0..p.count];
+        for (0..all.len) |k| n.w.solve(&all[if (back) all.len - 1 - k else k], n.since);
+    }
+
+    /// Prepara las filas de unas parejas.
+    fn prepare(n: Now, _: usize, from: usize, to: usize) void {
+        const w = n.w;
+        for (w.solids.items.items[from..to]) |*p| {
+            p.rows = 0;
+            for (w.contacts.items[p.first..][0..p.count]) |*c| {
+                if (!c.touching) continue;
+                w.aim(c, n.since);
+                const now = w.apart(c, n.since);
+                // Unos salen de mirar las muestras de uno y otros las del otro: aquí
+                // todos van en el mismo sentido.
+                const same = c.a.index == w.contacts.items[p.first].a.index;
+                const one = if (same) c.a else c.b;
+                const two = if (same) c.b else c.a;
+                const normal = if (same) now.normal else -now.normal;
+                const x = &w.motions.items[one.index];
+                const y = &w.motions.items[two.index];
+                const arm = [2]V{
+                    (if (same) now.a else now.b) - w.colliders.items[one.index].at,
+                    (if (same) now.b else now.a) - w.colliders.items[two.index].at,
+                };
+                const lever = [2]V{ cross(arm[0], normal), cross(arm[1], normal) };
+                const twist = [2]V{ x.twist(lever[0]), y.twist(lever[1]) };
+                const free = x.light + y.light + dot(lever[0], twist[0]) + dot(lever[1], twist[1]);
+                if (!(free > 0)) continue;
+                w.rows.items[p.first + p.rows] = .{
+                    .normal = normal,
+                    .arm = arm,
+                    .lever = lever,
+                    .twist = twist,
+                    .drift = one.speed - two.speed,
+                    .stiff = 1 / free,
+                    .goal = c.goal,
+                    .given = c.given,
+                    .rubbed = c.rubbed,
+                    .friction = c.friction,
+                };
+                p.rows += 1;
+            }
+        }
+    }
+
+    /// Reparte las velocidades de una pareja. En total se empujan, nunca tiran uno del
+    /// otro.
+    fn settle(n: Now, p: *Patch, back: bool) void {
+        if (p.rows == 0) return;
+        const w = n.w;
+        const rows = w.rows.items[p.first..][0..p.rows];
+        const c = &w.contacts.items[p.first];
+        const x = &w.motions.items[c.a.index];
+        const y = &w.motions.items[c.b.index];
+        // Copias: un obstáculo lo comparten muchos y nadie debe escribir en él.
+        var va = x.speed;
+        var wa = x.spin;
+        var vb = y.speed;
+        var wb = y.spin;
+        const la = splat(x.light);
+        const lb = splat(y.light);
+        var spare: f32 = 0;
+        for (0..rows.len) |k| {
+            const r = &rows[if (back) rows.len - 1 - k else k];
+            const speed = dot(r.normal, va - vb + r.drift) + dot(r.lever[0], wa) - dot(r.lever[1], wb);
+            const total = @max(r.given + (r.goal - speed) * r.stiff, 0);
+            const by = splat(total - r.given);
+            r.given = total;
+            spare += r.friction * total - r.rubbed;
+            va += r.normal * by * la;
+            wa += r.twist[0] * by;
+            vb -= r.normal * by * lb;
+            wb -= r.twist[1] * by;
+        }
+        // Si al corregir las posiciones ha sobrado rozamiento entre dos cuerpos, frena lo
+        // que aún resbalan: en una pila, el peso de arriba no llega abajo en una sola
+        // pasada. Lo que sobra se cuenta entre todos sus puntos, que se reparten el peso
+        // como pueden.
+        for (rows) |*r| {
+            if (spare <= 0) break;
+            const v = va - vb + r.drift + cross(wa, r.arm[0]) - cross(wb, r.arm[1]);
+            const side = v - r.normal * splat(dot(v, r.normal));
+            const square = dot(side, side);
+            // Lo que resbala de verdad ya lo frena `solve`, con la fuerza justa.
+            if (square < 1e-12 or square > creep * creep) continue;
+            const fast = @sqrt(square);
+            const way = side / splat(fast);
+            const lever = [2]V{ cross(r.arm[0], way), cross(r.arm[1], way) };
+            const twist = [2]V{ x.twist(lever[0]), y.twist(lever[1]) };
+            const loose = x.light + y.light + dot(lever[0], twist[0]) + dot(lever[1], twist[1]);
+            if (!(loose > 0)) continue;
+            const hold = @min(fast / loose, spare, r.friction * r.given);
+            spare -= hold;
+            r.rubbed += hold;
+            const by = splat(hold);
+            va -= way * by * la;
+            wa -= twist[0] * by;
+            vb += way * by * lb;
+            wb += twist[1] * by;
+        }
+        if (p.a != nobody) {
+            x.speed = va;
+            x.spin = wa;
+        }
+        if (p.b != nobody) {
+            y.speed = vb;
+            y.spin = wb;
+        }
+    }
+
+    /// Pasa las velocidades a donde se reparten.
+    fn lend(n: Now, _: usize, from: usize, to: usize) void {
+        for (n.w.colliders.items[from..to], n.w.motions.items[from..to]) |*c, *o| {
+            o.* = .{ .speed = c.speed, .spin = c.spin, .ease = @splat(m.zero), .light = 0 };
+            if (!c.free()) continue;
+            o.light = c.inverse_mass;
+            for (&o.ease, 0..) |*column, k| {
+                var unit = m.zero;
+                unit[k] = 1;
+                column.* = c.twist(unit);
+            }
+        }
+    }
+    fn giveBack(n: Now, _: usize, from: usize, to: usize) void {
+        for (n.w.colliders.items[from..to], n.w.motions.items[from..to]) |*c, *o| if (c.free()) {
+            c.speed = o.speed;
+            c.spin = o.spin;
+        };
     }
 
     fn advance(w: *World, share: f32, since: f32, backwards: bool) void {
@@ -1235,21 +1626,7 @@ pub const World = struct {
             c.triangles.sweep(w.pool, 128, false, Now.Air{ .now = now, .body = &c.body }, Now.blow);
         };
         tasks.split(w.pool, count, 1024, now, Now.fall);
-        for (w.colliders.items) |*c| if (c.free()) {
-            c.last_at = c.at;
-            c.last_turn = c.turn;
-            c.old_speed = c.speed;
-            c.old_spin = c.spin;
-            c.speed = (c.speed + gravity * splat(h)) * splat(1 - 0.05 * h);
-            c.spin *= splat(1 - 0.2 * h);
-            const fast = m.length(c.speed);
-            if (fast > 200) c.speed *= splat(200 / fast);
-            // Más de media vuelta por paso no se podría distinguir de girar al revés.
-            const quick = m.length(c.spin) * h;
-            if (quick > 1) c.spin /= splat(quick);
-            c.at += c.speed * splat(h);
-            c.turn = nudged(c.turn, c.spin * splat(h));
-        };
+        tasks.split(w.pool, w.colliders.items.len, 128, now, Now.drop);
 
         // Siempre de ida y vuelta: en un solo sentido la corrección no es simétrica y,
         // paso a paso, la tela gana energía de la nada hasta sacudirse sola.
@@ -1258,25 +1635,19 @@ pub const World = struct {
         w.pairs.sweep(w.pool, 256, backwards, now, Now.rub);
         const contacts = w.contacts.items.len;
         tasks.split(w.pool, contacts, 256, now, Now.feel);
-        w.clash(now, backwards, solve);
+        if (!backwards) w.chase(now, 1, false, correct);
+        w.drapes.sweep(w.pool, 64, backwards, now, Now.each(solve));
+        if (backwards) w.chase(now, 1, true, correct);
 
         tasks.split(w.pool, count, 2048, now, Now.measure);
-        for (w.colliders.items) |*c| if (c.free()) {
-            c.speed = (c.at - c.last_at) / splat(h);
-            // El giro que lleva de la orientación anterior a la nueva.
-            const q = c.turn;
-            const o = c.last_turn;
-            const u: V = .{ q[0], q[1], q[2] };
-            const t: V = .{ -o[0], -o[1], -o[2] };
-            const d = splat(q[3]) * t + splat(o[3]) * u + cross(u, t);
-            const real = q[3] * o[3] - dot(u, t);
-            c.spin = d * splat(if (real < 0) -2 / h else 2 / h);
-        };
-        tasks.split(w.pool, contacts, 256, now, Now.target);
+        tasks.split(w.pool, w.colliders.items.len, 128, now, Now.gauge);
+        tasks.split(w.pool, w.colliders.items.len, 128, now, lend);
+        tasks.split(w.pool, w.solids.items.items.len, 32, now, prepare);
         // Entre cuerpos se reparte en varias vueltas: una caja que cae plana apoya en
         // muchos puntos a la vez y no debe girar.
-        w.clash(now, backwards, settle);
-        for (1..8) |k| w.solids.sweep(w.pool, 4, backwards != (k % 2 == 1), now, Now.each(settle));
+        w.chase(now, 8, backwards, settle);
+        tasks.split(w.pool, w.colliders.items.len, 512, now, giveBack);
+        w.drapes.sweep(w.pool, 64, backwards, now, Now.each(settleDrape));
         w.time += h;
     }
 
@@ -1298,10 +1669,12 @@ pub const World = struct {
             if (i % every == 0) {
                 try w.detect(done);
                 since = 0;
+                if (w.liquid) |*l| try l.advance(pool, w, w.settings.gravity, h * every);
             }
             since += h;
             w.advance(@as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(steps)), since, i % 2 == 1);
         }
+        if (w.liquid) |*l| l.part(w);
         const slow = 5 * m.length(@as(V, w.settings.gravity)) * w.step();
         for (w.colliders.items) |*c| {
             if (c.solid()) {
@@ -1324,7 +1697,7 @@ pub const World = struct {
                 @memcpy(c.from, c.to);
                 @memcpy(c.shape.points, c.to);
                 c.shape.refit();
-                for (c.samples, c.spots) |s, *spot| spot.* = c.shape.blend(s.triangle, s.parts);
+                c.spread();
                 c.moving = false;
             }
         }
@@ -1339,11 +1712,12 @@ pub const World = struct {
     }
 };
 
-fn meet(low: V, high: V, other_low: V, other_high: V, reach: f32) bool {
+pub fn meet(low: V, high: V, other_low: V, other_high: V, reach: f32) bool {
     return @reduce(.And, low - splat(reach) <= other_high) and @reduce(.And, high + splat(reach) >= other_low);
 }
 
-/// Vértices, y puntos de las aristas y caras grandes, a distancias parecidas.
+/// Vértices, y puntos de las aristas y caras grandes, a distancias parecidas. Con solo
+/// los de las aristas también se tocarían, pero un montón de cajas no se queda quieto.
 fn sampled(a: Allocator, s: *const Shape) Allocator.Error![]Sample {
     const size = m.length(s.high - s.low);
     const gap = @max(size / 10, 1e-12);
@@ -1420,6 +1794,7 @@ fn balance(c: *Collider) bool {
         p.* -= center;
         c.radius = @max(c.radius, m.length(p.*));
     }
+    c.widen();
     return c.radius > 0;
 }
 
@@ -1463,6 +1838,7 @@ export fn edilpir_world_move(w: *World, index: usize, positions: [*]const P) voi
             for (c.to, positions) |*to, p| to.* = p;
             c.moving = true;
         },
+        .liquid => {},
     }
 }
 
@@ -1476,6 +1852,25 @@ export fn edilpir_world_run(w: *World, pool: ?*tasks.Pool) bool {
 export fn edilpir_world_shape(w: *const World, index: usize, out: [*]P) void {
     const c = &w.cloths.items[w.entries.items[index].cloth];
     for (w.at.items[c.first..][0..c.count], out) |p, *o| o.* = p;
+}
+
+/// Hacia dónde sale un líquido que mana.
+export fn edilpir_world_aim(w: *World, index: usize, way: *const P) void {
+    w.liquid.?.aim(w.entries.items[index].liquid, way.*);
+}
+
+/// Lo que se habrá movido la boca de un líquido desde el comienzo al acabar el próximo
+/// fotograma: tres ejes y un sitio.
+export fn edilpir_world_carry(w: *World, index: usize, place: *const [4]P) void {
+    w.liquid.?.carry(w.entries.items[index].liquid, place);
+}
+
+/// Las gotas de un líquido y lo que mide cada una. Devuelve cuántas hay, y copia las que
+/// caben.
+export fn edilpir_world_drops(w: *const World, index: usize, out: [*]P, room: usize, size: *f32) usize {
+    const l = &w.liquid.?;
+    size.* = l.size;
+    return l.take(w.entries.items[index].liquid, out[0..room]);
 }
 
 /// Lo que se ha movido un cuerpo rígido desde el comienzo.
@@ -1781,4 +2176,211 @@ test "una tela hecha un ovillo no llena la memoria" {
     try testing.expect(edilpir_world_run(w, null));
     try testing.expect(w.pairs.items.items.len > 1000 and w.pairs.items.items.len <= g.points.len * 32);
     for (w.at.items) |p| try testing.expect(m.finite(p) and m.length(p) < 100);
+}
+
+const tank_points = [_]P{ .{ -1, 0, -0.5 }, .{ 1, 0, -0.5 }, .{ 1, 0, 0.5 }, .{ -1, 0, 0.5 }, .{ -1, 3, -0.5 }, .{ 1, 3, -0.5 }, .{ 1, 3, 0.5 }, .{ -1, 3, 0.5 } };
+/// Una caja sin tapa, de una sola hoja.
+const tank_triangles = [_][3]u32{
+    .{ 0, 2, 1 }, .{ 0, 3, 2 }, .{ 0, 1, 5 }, .{ 0, 5, 4 }, .{ 1, 2, 6 }, .{ 1, 6, 5 }, .{ 2, 3, 7 }, .{ 2, 7, 6 }, .{ 3, 0, 4 }, .{ 3, 4, 7 },
+};
+
+fn liquidBody(size: f32, flow: f32) Body {
+    var body = plain;
+    body.kind = .liquid;
+    body.friction = 0.1;
+    body.bend = 0;
+    body.gap = size;
+    body.pressure = flow;
+    return body;
+}
+
+/// Una pila de 2 x 1 m con medio metro de agua, echada desde un lado.
+fn filled(pool: ?*tasks.Pool, frames: usize) !*World {
+    const w = open(.{ 0, 0, 0 });
+    var wall = plain;
+    wall.kind = .wall;
+    wall.friction = 0.1;
+    try addMoved(w, wall, &tank_points, &tank_triangles, 1, .{ 0, 0, 0 }, .{ 0, 0, 0 }, &.{});
+    // Un cubo de un metro cúbico a medio metro del fondo.
+    try addMoved(w, liquidBody(0.08, 0), &collide.cube_points, &collide.cube_triangles, 0.49, .{ -0.5, 0.6, 0 }, .{ 0, 0, 0 }, &.{});
+    for (0..frames) |_| try testing.expect(edilpir_world_run(w, pool));
+    return w;
+}
+
+test "el agua se reparte por la pila, no se sale y conserva su volumen" {
+    const pool = tasks.Pool.open(6);
+    defer pool.close();
+    const w = try filled(pool, 96);
+    defer edilpir_world_close(w);
+    const l = &w.liquid.?;
+    const n: f32 = @floatFromInt(l.drops.items.len);
+    try testing.expectEqual(12 * 12 * 12, l.drops.items.len);
+    var middle = m.zero;
+    var high: f32 = 0;
+    var fast: f32 = 0;
+    for (l.drops.items) |d| {
+        try testing.expect(@abs(d.at[0]) < 1 and @abs(d.at[2]) < 0.5 and d.at[1] > 0);
+        middle += d.at / splat(n);
+        high += d.at[1] / n;
+        fast = @max(fast, m.length(d.speed));
+    }
+    const depth = n * l.size * l.size * l.size / 2;
+    // La altura media es la mitad de la que tendría sin comprimirse.
+    try testing.expectApproxEqAbs(depth / 2, high, depth * 0.08);
+    // Va y viene un rato.
+    try testing.expect(@abs(middle[0]) < 0.15 and fast < 1.5);
+}
+
+test "en el agua lo ligero flota a su altura y lo pesado se hunde" {
+    const pool = tasks.Pool.open(6);
+    defer pool.close();
+    for ([_]f32{ 27, 13, 200 }) |weight| {
+        const w = try filled(pool, 48);
+        defer edilpir_world_close(w);
+        // Un cubo de 27 litros por cada 0,3 m de lado.
+        var body = plain;
+        body.weight = weight / 2;
+        body.gap = 0;
+        try addMoved(w, body, &collide.cube_points, &collide.cube_triangles, 0.15, .{ 0.2, 0.9, 0.1 }, .{ 0.2, 0.3, 0 }, &.{});
+        for (0..120) |_| try testing.expect(edilpir_world_run(w, pool));
+        const at = placeOfBody(w, 2);
+        // El agua llega a 0,46 m.
+        const wanted: f32 = if (weight > 100) 0.155 else 0.46 + 0.15 - 0.3 * weight / 2 / 27;
+        try testing.expectApproxEqAbs(wanted, at[1], 0.05);
+    }
+}
+
+test "una tela sujeta recoge el agua, se hunde con ella y no la deja pasar" {
+    var last: [2][]V = undefined;
+    for (&last, [_]usize{ 0, 5 }) |*list, threads| {
+        const pool = if (threads > 0) tasks.Pool.open(threads) else null;
+        defer if (pool) |p| p.close();
+        const w = open(.{ 0, 0, 0 });
+        defer edilpir_world_close(w);
+        var cloth = plain;
+        cloth.kind = .cloth;
+        cloth.weight = 0.3;
+        var g = Grid.init();
+        // Un cuenco de un palmo largo, sujeto por el borde.
+        for (&g.points) |*p| p[1] = 0.7 * (@max(@abs(p[0]), @abs(p[2])) - 1);
+        var pins: [80]u32 = undefined;
+        var n: usize = 0;
+        for (0..441) |i| if (i / 21 == 0 or i / 21 == 20 or i % 21 == 0 or i % 21 == 20) {
+            pins[n] = @intCast(i);
+            n += 1;
+        };
+        try addMoved(w, cloth, &g.points, &g.triangles, 1, .{ 0, 1, 0 }, .{ 0, 0, 0 }, pins[0..n]);
+        try addMoved(w, liquidBody(0.07, 0), &collide.cube_points, &collide.cube_triangles, 0.3, .{ 0, 1.2, 0 }, .{ 0, 0, 0 }, &.{});
+        try testing.expect(edilpir_world_run(w, pool));
+        const l = &w.liquid.?;
+        const all = l.drops.items.len;
+        var through: usize = 0;
+        for (0..80) |_| {
+            try testing.expect(edilpir_world_run(w, pool));
+            through = all - l.drops.items.len;
+            for (l.drops.items) |d| {
+                const s = &l.drapes.items[0].wall.shape;
+                const t = s.touch(d.at, d.at + V{ 0, 9, 0 }, 9) orelse {
+                    through += 1;
+                    continue;
+                };
+                if (dot(d.at - t.at, V{ 0, 1, 0 }) < 0) through += 1;
+            }
+        }
+        try testing.expect(all > 500 and through * 100 < all);
+        // Empieza a 0,3 m, y con 175 kilos encima baja un poco.
+        try testing.expect(w.at.items[220][1] < 0.28 and w.at.items[220][1] > 0.1);
+        list.* = try testing.allocator.dupe(V, w.at.items);
+    }
+    defer for (last) |x| testing.allocator.free(x);
+    try testing.expectEqualSlices(V, last[0], last[1]);
+}
+
+test "una tela que cae al agua se queda encima" {
+    const pool = tasks.Pool.open(6);
+    defer pool.close();
+    const w = try filled(pool, 72);
+    defer edilpir_world_close(w);
+    var cloth = plain;
+    cloth.kind = .cloth;
+    cloth.weight = 0.3;
+    const g = Grid.init();
+    try addMoved(w, cloth, &g.points, &g.triangles, 0.35, .{ 0, 0.8, 0 }, .{ 0, 0, 0 }, &.{});
+    for (0..72) |_| try testing.expect(edilpir_world_run(w, pool));
+    // El agua llega a 0,46 m, y la tela se queda a 0,85 gotas.
+    var middle: f32 = 0;
+    for (w.at.items) |p| middle += p[1] / 441;
+    try testing.expectApproxEqAbs(0.46 + 0.85 * 0.08, middle, 0.05);
+    var fast: f32 = 0;
+    for (w.speed.items) |v| fast = @max(fast, m.length(v));
+    try testing.expect(fast < 2);
+
+    // Y un globo lleno de aire, casi todo fuera.
+    const s = try filled(pool, 72);
+    defer edilpir_world_close(s);
+    var ball = cloth;
+    ball.weight = 0.5;
+    ball.pressure = 1;
+    try addMoved(s, ball, &collide.cube_points, &collide.cube_triangles, 0.2, .{ 0, 0.9, 0 }, .{ 0, 0, 0 }, &.{});
+    for (0..72) |_| try testing.expect(edilpir_world_run(s, pool));
+    try testing.expectApproxEqAbs(0.064, s.volumeOf(&s.cloths.items[0]), 0.006);
+    middle = 0;
+    for (s.at.items) |p| middle += p[1] / 8;
+    try testing.expect(middle > 0.55 and middle < 0.75);
+}
+
+test "un grifo que se mueve va dejando el agua por el camino, y el viento se la lleva" {
+    var middle: [2]f32 = undefined;
+    for (&middle, [_]f32{ 0, 12 }) |*to, wind| {
+        const w = open(.{ 0, 0, wind });
+        defer edilpir_world_close(w);
+        try addMoved(w, liquidBody(0.05, 1), &collide.cube_points, &collide.cube_triangles, 0.1, .{ 0, 5, 0 }, .{ 0, 0, 0 }, &.{});
+        for (0..24) |i| {
+            const x = @as(f32, @floatFromInt(i + 1)) / 24;
+            edilpir_world_carry(w, 0, &.{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ x * 3, 0, 0 } });
+            try testing.expect(edilpir_world_run(w, null));
+        }
+        var size: f32 = 0;
+        const n = edilpir_world_drops(w, 0, undefined, 0, &size);
+        try testing.expect(n > 200);
+        const list = try testing.allocator.alloc(P, n);
+        defer testing.allocator.free(list);
+        _ = edilpir_world_drops(w, 0, list.ptr, n, &size);
+        // Va a 3 m/s y el agua sale con su velocidad: toda sigue debajo de él.
+        var low: f32 = 9;
+        var sum: f32 = 0;
+        for (list) |q| {
+            if (wind == 0) try testing.expect(@abs(q[0] - 3) < 0.4 and @abs(q[2]) < 0.4);
+            low = @min(low, q[1]);
+            sum += q[2];
+        }
+        try testing.expect(low < 2);
+        to.* = sum / @as(f32, @floatFromInt(n));
+    }
+    try testing.expect(@abs(middle[0]) < 0.02 and middle[1] > 0.2);
+}
+
+test "un grifo no para, llena el cubo y da lo mismo con cualquier número de hilos" {
+    var last: [2][]P = undefined;
+    for (&last, [_]usize{ 0, 5 }) |*list, threads| {
+        const pool = if (threads > 0) tasks.Pool.open(threads) else null;
+        defer if (pool) |p| p.close();
+        const w = open(.{ 0, 0, 0 });
+        defer edilpir_world_close(w);
+        var wall = plain;
+        wall.kind = .wall;
+        try addMoved(w, wall, &tank_points, &tank_triangles, 0.5, .{ 0, 0, 0 }, .{ 0, 0, 0 }, &.{});
+        try addMoved(w, liquidBody(0.04, 1.5), &collide.cube_points, &collide.cube_triangles, 0.1, .{ 0, 1.2, 0 }, .{ 0, 0, 0 }, &.{});
+        edilpir_world_aim(w, 1, &.{ 0.3, -1, 0 });
+        for (0..36) |_| try testing.expect(edilpir_world_run(w, pool));
+        var size: f32 = 0;
+        const n = edilpir_world_drops(w, 1, undefined, 0, &size);
+        list.* = try testing.allocator.alloc(P, n);
+        _ = edilpir_world_drops(w, 1, list.ptr, n, &size);
+        // 1,5 s a 1,5 m/s por una boca de unos 5 x 5.
+        try testing.expect(n > 1000 and n < 2200);
+        for (list.*) |p| try testing.expect(p[1] > -0.01 and @abs(p[0]) < 0.51);
+    }
+    defer for (last) |x| testing.allocator.free(x);
+    try testing.expectEqualSlices(P, last[0], last[1]);
 }

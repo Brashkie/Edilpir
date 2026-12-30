@@ -1041,15 +1041,17 @@ const Panel = struct {
     const solid = 2;
     const wall = 3;
     const held = 4;
+    const liquid = 5;
 
     /// Valores normales para lo que es: peso, rozamiento, rebote, estirarse, doblarse,
     /// aire, separación y presión.
     fn body(kind: u32) document.Physics {
+        if (kind == liquid) return .{ .kind = kind, .values = .{ 1, 0.1, 0, 0, 0, 1, 0, 0 } };
         return .{ .kind = kind, .values = .{ if (kind == cloth) 0.3 else 1, 0.5, 0, 0, 0.2, 1, 0.005, 0 } };
     }
 
-    fn physics(p: *Panel) bool {
-        const changed = p.behavior();
+    fn physics(p: *Panel, o: *const Object) bool {
+        const changed = p.behavior(o);
         if (p.section(.shatter)) {
             const s = &p.state.breaking;
             inline for (.{ .{ "Trozos", "Golpe" }, .{ "Astillas", "Ladrillos" } }, 0..) |names, row| {
@@ -1065,12 +1067,12 @@ const Panel = struct {
         return changed;
     }
 
-    fn behavior(p: *Panel) bool {
+    fn behavior(p: *Panel, o: *const Object) bool {
         const b = &p.edit.physics;
         const act = &p.edit.act;
         var changed = false;
         const main = p.section(.kind);
-        if (main) inline for (.{ .{ "Nada", "Tela", "Fijo" }, .{ "Rígido", "Aguanta" } }, .{ [3]u32{ nothing, cloth, wall }, [2]u32{ solid, held } }) |names, kinds| {
+        if (main) inline for (.{ .{ "Nada", "Tela", "Fijo" }, .{ "Rígido", "Aguanta", "Líquido" } }, .{ [3]u32{ nothing, cloth, wall }, [3]u32{ solid, held, liquid } }) |names, kinds| {
             const now: u32 = @intCast(std.mem.indexOfScalar(u32, &kinds, b.kind) orelse 9);
             if (p.choice(names.len, names, now)) |i| if (kinds[i] != b.kind) {
                 b.* = body(kinds[i]);
@@ -1080,13 +1082,24 @@ const Panel = struct {
         if (main) p.title(switch (b.kind) {
             nothing => "No participa en la simulación",
             cloth => "Cuelga, se dobla y choca",
-            solid => "Cae y choca sin deformarse",
+            solid => if (o.clones.len > 0) "Cada copia cae y choca por su cuenta" else "Cae y choca sin deformarse",
             held => "Quieto hasta que algo le da",
+            liquid => if (b.values[7] > 0) "Mana hacia abajo del objeto: gíralo" else "Se derrama, choca y hace flotar",
             else => "Los demás chocan con él",
         });
         if (b.kind == nothing) return changed;
         const weight, const friction, const bounce, const stretch, const bend, const air, const apart, const pressure = .{ &b.values[0], &b.values[1], &b.values[2], &b.values[3], &b.values[4], &b.values[5], &b.values[6], &b.values[7] };
-        if (p.section(.body)) {
+        if (b.kind == liquid) {
+            if (p.section(.body)) {
+                changed = p.u.number(p.rows.next(), "Mana a (m/s)", pressure, 0.02, .{ 0, 10 }, false) or changed;
+                changed = p.u.number(p.rows.next(), "Tamaño de gota (m)", apart, 0.0005, .{ 0, 1 }, false) or changed;
+                if (apart.* == 0) p.title("0: lo calcula según el objeto");
+                changed = p.slide("Espesor", bend, 0, 1) or changed;
+                changed = p.slide("Rozamiento", friction, 0, 1) or changed;
+                changed = p.u.number(p.rows.next(), "Peso (kg/litro)", weight, 0.01, .{ 0.01, 100 }, false) or changed;
+                p.ask("Material de agua", .watery, 0);
+            }
+        } else if (p.section(.body)) {
             if (b.kind == cloth) changed = p.u.number(p.rows.next(), "Peso (kg/m²)", weight, 0.01, .{ 0.01, 50 }, false) or changed;
             if (b.kind == solid or b.kind == held) changed = p.u.number(p.rows.next(), "Peso (kg)", weight, 0.02, .{ 0.001, 100_000 }, false) or changed;
             changed = p.slide("Rozamiento", friction, 0, 1) or changed;
@@ -1118,7 +1131,7 @@ const Panel = struct {
             .busy => print(&room, "Calculando: {d} de {d}", .{ p.known.ready, p.g.document.scene.timeline.end + 1 }),
             .failed => p.known.wrong.slice(),
         });
-        p.ask(if (b.kind != cloth) "Convertir en claves" else "Dejar la malla como se ve", .keep_physics, 0);
+        p.ask(if (b.kind != cloth and b.kind != liquid) "Convertir en claves" else "Dejar la malla como se ve", .keep_physics, 0);
         return false;
     }
 
@@ -1375,7 +1388,7 @@ const Panel = struct {
             .modifiers => p.modifiers(o),
             .hair => p.strands(o),
             .particles => p.particles(o),
-            .physics => e.object = p.physics(),
+            .physics => e.object = p.physics(o),
             .world => unreachable,
         }
     }

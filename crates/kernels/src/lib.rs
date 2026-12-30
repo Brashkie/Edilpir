@@ -12,6 +12,7 @@ pub mod clones;
 pub mod curve;
 pub mod shatter;
 pub mod obj;
+pub mod montage;
 pub mod physics;
 pub mod raster;
 pub mod render;
@@ -20,6 +21,7 @@ pub mod select;
 pub mod shader;
 pub mod skeleton;
 pub mod sky;
+pub mod sound;
 pub mod tasks;
 pub mod view;
 
@@ -267,7 +269,9 @@ mod tests {
             let child = std::process::Command::new(&zig)
                 .args(["test", file, "-lc"])
                 .args((matches!(file, "files.zig" | "curve.zig") && cfg!(target_arch = "x86_64")).then_some("crc.S"))
-                .args((matches!(file, "sparks.zig" | "drift.zig") && cfg!(target_arch = "x86_64")).then_some("drift.S"))
+                .args((matches!(file, "sparks.zig" | "distance.zig" | "drift.zig" | "physics.zig" | "collide.zig" | "montage.zig") && cfg!(target_arch = "x86_64")).then_some("drift.S"))
+                .args(matches!(file, "sparks.zig" | "distance.zig" | "physics.zig" | "collide.zig").then_some("closest.c"))
+                .args((file == "montage.zig").then_some("layers.c"))
                 .arg("--cache-dir")
                 .arg(&cache)
                 .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
@@ -276,7 +280,7 @@ mod tests {
                 .spawn();
             (file, child.expect("Zig"))
         };
-        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig"].map(start) {
+        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success(), "{file}: {}", String::from_utf8_lossy(&output.stderr));
         }
