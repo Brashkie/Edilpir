@@ -9,17 +9,68 @@ const F2 = [2]f32;
 const icons = @import("icons.zig");
 pub const Icon = icons.Icon;
 
-pub const text_color = 0xDCDEE3;
-pub const dim = 0x969BA6;
-pub const accent = 0x3D7BD9;
-pub const panel = 0x282A2F;
-/// Detrás de los paneles y dentro de las listas.
-pub const back = 0x1D1F23;
-pub const popup = 0x202227;
-pub const outline = 0x0F1012;
-pub const header = 0x32353C;
-pub const control = 0x3B3E47;
-pub const hovered = 0x4C515C;
+/// Los colores de la interfaz. Los cambia `edilpir_ui_theme`.
+pub var text_color: u32 = themes[0].text;
+pub var dim: u32 = themes[0].dim;
+pub var accent: u32 = accents[0];
+/// El mismo, apagado: lo que llena un deslizador, o lo elegido que no es lo último.
+pub var tinted: u32 = themes[0].tinted(accents[0]);
+/// Entre los paneles.
+pub var window: u32 = themes[0].window;
+pub var panel: u32 = themes[0].panel;
+/// Detrás de lo que hay en las listas.
+pub var back: u32 = themes[0].back;
+/// Las filas alternas de una lista.
+pub var stripe: u32 = themes[0].stripe;
+pub var popup: u32 = themes[0].popup;
+pub var outline: u32 = themes[0].outline;
+pub var header: u32 = themes[0].header;
+pub var control: u32 = themes[0].control;
+pub var hovered: u32 = themes[0].hovered;
+/// El borde de los controles y de los paneles.
+pub var rim: u32 = themes[0].rim;
+/// Encima del color que destaca.
+pub const on_accent: u32 = 0xFFFFFF;
+
+const Theme = struct {
+    text: u32,
+    dim: u32,
+    window: u32,
+    panel: u32,
+    back: u32,
+    stripe: u32,
+    popup: u32,
+    outline: u32,
+    header: u32,
+    control: u32,
+    hovered: u32,
+    rim: u32,
+
+    fn tinted(t: Theme, color: u32) u32 {
+        return blend(t.control, color, 150);
+    }
+};
+
+/// Noche, grafito, medianoche y claro.
+pub const themes = [_]Theme{
+    .{ .text = 0xE2E4E9, .dim = 0x979DAA, .window = 0x131418, .panel = 0x24262C, .back = 0x1A1C20, .stripe = 0x1F2126, .popup = 0x202329, .outline = 0x0A0B0D, .header = 0x2E3139, .control = 0x363A44, .hovered = 0x474C59, .rim = 0x40444F },
+    .{ .text = 0xE6E6E6, .dim = 0xA2A2A2, .window = 0x171717, .panel = 0x2D2D2D, .back = 0x212121, .stripe = 0x272727, .popup = 0x262626, .outline = 0x0D0D0D, .header = 0x393939, .control = 0x454545, .hovered = 0x575757, .rim = 0x505050 },
+    .{ .text = 0xDFE7F3, .dim = 0x8896B0, .window = 0x090C13, .panel = 0x151B27, .back = 0x0E131C, .stripe = 0x121824, .popup = 0x131925, .outline = 0x04060A, .header = 0x1F2738, .control = 0x273145, .hovered = 0x37445D, .rim = 0x313D54 },
+    .{ .text = 0x23262C, .dim = 0x606672, .window = 0xBCC0C7, .panel = 0xE8EAED, .back = 0xF7F8FA, .stripe = 0xEFF1F4, .popup = 0xF4F5F7, .outline = 0x9DA2AB, .header = 0xD9DCE1, .control = 0xD0D4DB, .hovered = 0xBEC4CE, .rim = 0xB2B7C1 },
+};
+pub const theme_names = [themes.len][]const u8{ "Noche", "Grafito", "Medianoche", "Claro" };
+/// Los que se pueden elegir para destacar.
+pub const accents = [_]u32{ 0x3D7BD9, 0x7C5CE6, 0x16938A, 0xD9782A, 0xD14A7C, 0x4F9A3C, 0x6B7686 };
+
+/// Cambia los colores. Se llama desde el hilo que dibuja.
+pub export fn edilpir_ui_theme(which: u32, tint: u32) void {
+    const t = themes[@min(which, themes.len - 1)];
+    accent = accents[@min(tint, accents.len - 1)];
+    tinted = t.tinted(accent);
+    text_color = t.text;
+    inline for (.{ "dim", "window", "panel", "back", "stripe", "popup", "outline", "header", "control", "hovered", "rim" }) |name| @field(@This(), name) = @field(t, name);
+}
+
 /// De X, Y y Z.
 pub const axis_colors = [3]u32{ 0xEB4655, 0x7CC850, 0x5C90F5 };
 
@@ -89,6 +140,66 @@ pub const Canvas = extern struct {
                 const alpha = cover(size - away + 0.5);
                 if (alpha == 0) continue;
                 for ([2]i32{ r.x + dx, r.x + r.w - 1 - dx }) |x| for ([2]i32{ r.y + dy, r.y + r.h - 1 - dy }) |y| c.mix(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// Lo mismo, con un borde de un píxel.
+    pub fn card(c: Canvas, r: Rect, radius: i32, color: u32, border: u32) void {
+        c.round(r, radius, border);
+        c.round(r.inset(1), radius - 1, color);
+    }
+
+    /// Como `round`, dejando ver lo de debajo.
+    pub fn veil(c: Canvas, r: Rect, radius: i32, color: u32, alpha: u32) void {
+        const in = r.cut(c.clip);
+        const k: f32 = @floatFromInt(@min(radius, @divTrunc(@min(r.w, r.h), 2)));
+        var y = in.y;
+        while (y < in.y + in.h) : (y += 1) {
+            const dy = k - @as(f32, @floatFromInt(@min(y - r.y, r.y + r.h - 1 - y))) - 0.5;
+            var x = in.x;
+            while (x < in.x + in.w) : (x += 1) {
+                const dx = k - @as(f32, @floatFromInt(@min(x - r.x, r.x + r.w - 1 - x))) - 0.5;
+                const part = if (dx > 0 and dy > 0) cover(k - std.math.hypot(dx, dy) + 0.5) else 255;
+                c.mix(x, y, color, part * alpha / 255);
+            }
+        }
+    }
+
+    /// Pinta lo que queda fuera de las esquinas redondeadas de un rectángulo.
+    pub fn mask(c: Canvas, r: Rect, radius: i32, color: u32) void {
+        const k = @min(radius, @divTrunc(@min(r.w, r.h), 2));
+        if (k <= 0) return;
+        const size: f32 = @floatFromInt(k);
+        var dy: i32 = 0;
+        while (dy < k) : (dy += 1) {
+            var dx: i32 = 0;
+            while (dx < k) : (dx += 1) {
+                const away = std.math.hypot(size - @as(f32, @floatFromInt(dx)) - 0.5, size - @as(f32, @floatFromInt(dy)) - 0.5);
+                const alpha = 255 - cover(size - away + 0.5);
+                if (alpha == 0) continue;
+                for ([2]i32{ r.x + dx, r.x + r.w - 1 - dx }) |x| for ([2]i32{ r.y + dy, r.y + r.h - 1 - dy }) |y| c.mix(x, y, color, alpha);
+            }
+        }
+    }
+
+    /// Una sombra que se va perdiendo alrededor de lo que se dibujará encima.
+    pub fn shadow(c: Canvas, r: Rect, size: i32) void {
+        const wide: f32 = @floatFromInt(size);
+        const all = (Rect{ .x = r.x, .y = r.y + @divTrunc(size, 3), .w = r.w, .h = r.h }).inset(-size).cut(c.clip);
+        var y = all.y;
+        while (y < all.y + all.h) : (y += 1) {
+            const dy: f32 = @floatFromInt(@max(@max(r.y + @divTrunc(size, 3) - y, y - (r.y + r.h + @divTrunc(size, 3) - 1)), 0));
+            var x = all.x;
+            while (x < all.x + all.w) : (x += 1) {
+                // Lo que se va a tapar no hace falta.
+                if (y >= r.y + 2 and y < r.y + r.h - 2 and x == r.x + 2 and r.w > 4) {
+                    x = r.x + r.w - 3;
+                    continue;
+                }
+                const dx: f32 = @floatFromInt(@max(@max(r.x - x, x - (r.x + r.w - 1)), 0));
+                const near = 1 - std.math.hypot(dx, dy) / wide;
+                if (near > 0) c.mix(x, y, 0, @intFromFloat(near * near * 110));
             }
         }
     }
@@ -246,6 +357,19 @@ const Letters = struct {
         return std.unicode.replacement_character;
     }
 };
+
+export fn edilpir_ui_window() u32 {
+    return window;
+}
+
+export fn edilpir_ui_accent() u32 {
+    return accent;
+}
+
+/// Redondea las esquinas de un panel ya dibujado.
+export fn edilpir_ui_mask(c: *const Canvas, r: *const Rect, radius: i32) void {
+    c.mask(r.*, radius, window);
+}
 
 export fn edilpir_ui_fill(c: *const Canvas, r: *const Rect, color: u32) void {
     c.fill(r.*, color);
@@ -500,7 +624,7 @@ pub const Ui = extern struct {
 
     /// Radio de las esquinas.
     pub fn corner(u: *const Ui) i32 {
-        return @max(@divTrunc(@as(i32, @intCast(u.font.height)), 5), 2);
+        return @max(@divTrunc(@as(i32, @intCast(u.font.height)), 4), 2);
     }
 
     /// Botón que solo es un dibujo. El nombre es para quien lo busque.
@@ -509,7 +633,7 @@ pub const Ui = extern struct {
         const hover = u.hot(r);
         if (on or hover) u.canvas.round(r, u.corner(), if (on) accent else hovered);
         const size = @min(@as(i32, @intCast(u.font.height)) + 2, @min(r.w, r.h));
-        u.canvas.icon(which, .{ .x = r.x + @divTrunc(r.w - size, 2), .y = r.y + @divTrunc(r.h - size, 2), .w = size, .h = size }, if (on) 0xFFFFFF else text_color);
+        u.canvas.icon(which, .{ .x = r.x + @divTrunc(r.w - size, 2), .y = r.y + @divTrunc(r.h - size, 2), .w = size, .h = size }, if (on) on_accent else text_color);
         return hover and u.input.pressed;
     }
 
@@ -559,14 +683,14 @@ pub const Ui = extern struct {
         }
         if (active and i.released and !i.moved) i.typing = .{ .id = own, .on = true, .alive = true };
         const lit = active or (hover and !i.busy);
-        u.canvas.round(r, u.corner(), if (lit) hovered else control);
+        u.canvas.card(r, u.corner(), if (lit) hovered else control, rim);
         if (slider) {
             const s = range.?;
             const part = std.math.clamp((value.* - s[0]) / (s[1] - s[0]), 0, 1);
             const w: i32 = if (part > 0) @intFromFloat(@as(f32, @floatFromInt(r.w)) * part) else 0;
             var part_of = u.canvas;
             part_of.clip = part_of.clip.cut(.{ .x = r.x, .y = r.y, .w = w, .h = r.h });
-            part_of.round(r, u.corner(), accent);
+            part_of.round(r, u.corner(), if (lit) accent else tinted);
         }
         var room: [64]u8 = undefined;
         const written = if (entire)
@@ -581,9 +705,9 @@ pub const Ui = extern struct {
     pub fn button(u: *Ui, r: Rect, name: []const u8, on: bool) bool {
         u.note(name, r);
         const hover = u.hot(r);
-        u.canvas.round(r, u.corner(), if (on) accent else if (hover) hovered else control);
+        if (on) u.canvas.round(r, u.corner(), accent) else u.canvas.card(r, u.corner(), if (hover) hovered else control, rim);
         const inset = @max(@divTrunc(r.w - u.font.width(name), 2), 4);
-        u.label(.{ .x = r.x + inset, .y = r.y, .w = r.w - inset, .h = r.h }, name, text_color);
+        u.label(.{ .x = r.x + inset, .y = r.y, .w = r.w - inset, .h = r.h }, name, if (on) on_accent else text_color);
         return hover and u.input.pressed;
     }
 

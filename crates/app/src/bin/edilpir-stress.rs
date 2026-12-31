@@ -557,6 +557,30 @@ fn comb(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     }
 }
 
+/// Juega un rato con lo que haya, o con el juego de muestra, tocándolo todo.
+fn play(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    if r.next(3) == 0 {
+        editor.begin(6);
+    }
+    editor.event(Event::Key(Key::F5, Modifiers::default()));
+    let keys = [Key::Char('W'), Key::Char('A'), Key::Char('S'), Key::Char('D'), Key::Space, Key::Shift, Key::Up, Key::Left, Key::Char('R')];
+    for _ in 0..r.next(60) {
+        let which = keys[r.next(keys.len() as u32) as usize];
+        editor.event(match r.next(12) {
+            0..=4 => Event::Key(which, Modifiers::default()),
+            5..=6 => Event::KeyUp(which),
+            7..=9 => Event::Turn { dx: r.next(400) as i32 - 200, dy: r.next(200) as i32 - 100 },
+            10 => Event::Wheel(r.next(9) as f32 - 4.0, Modifiers::default()),
+            _ if r.next(2) == 0 => Event::Blur,
+            _ => Event::MouseDown { button: Button::Left, x: 300, y: 200, modifiers: Modifiers::default() },
+        });
+        editor.draw(size.0 as usize, size.1 as usize, 1.0);
+    }
+    editor.event(Event::Key(Key::Escape, Modifiers::default()));
+}
+
 /// Hace que un objeto al azar eche partículas y le cambia unos cuantos ajustes.
 fn swarm(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     let count = editor.document.scene.objects.len() as u32;
@@ -622,6 +646,48 @@ fn clones(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
         let by = (r.next(120) as i32 - 60, 0);
         control(editor, size, NAMES[r.next(32) as usize], 0, by);
     }
+}
+
+/// Pone un script de ejemplo en un objeto y lo edita sin ton ni son. Al acabar lo quita: lo
+/// que sale no se compila.
+fn code(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    let count = editor.document.scene.objects.len() as u32;
+    if count == 0 {
+        return false;
+    }
+    let id = editor.document.scene.objects[r.next(count) as usize].id;
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    editor.document.select_all([id]);
+    editor.write_script(r.next(5) * 4 + r.next(3));
+    let keys = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Enter, Key::Tab, Key::Backspace, Key::Delete];
+    for _ in 0..20 + r.next(200) {
+        let modifiers = Modifiers { ctrl: r.next(5) == 0, shift: r.next(3) == 0 };
+        let event = match r.next(8) {
+            0..=2 => Event::Key(keys[r.next(keys.len() as u32) as usize], modifiers),
+            3..=4 => Event::Text(char::from_u32(r.next(300)).unwrap_or('{')),
+            5 => Event::Key(Key::Char(b"ACVXZY"[r.next(6) as usize] as char), Modifiers { ctrl: true, shift: false }),
+            6 => Event::MouseMove { x: r.next(size.0) as i32, y: r.next(size.1) as i32, modifiers },
+            _ => {
+                let (x, y) = (r.next(size.0) as i32, size.1 as i32 * 2 / 3);
+                editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers: Modifiers::default() });
+                Event::MouseUp { button: Button::Left, x, y }
+            }
+        };
+        editor.event(event);
+        if r.next(4) == 0 {
+            editor.draw(size.0 as usize, size.1 as usize, 1.0);
+        }
+    }
+    editor.commit_code();
+    let had = editor.document.scene.get(id).is_some_and(|o| o.script().is_some());
+    for o in &mut editor.document.scene.objects {
+        if o.script().is_some() {
+            Shared::make_mut(o).set_script(None);
+        }
+    }
+    had
 }
 
 /// Hace que un objeto al azar corte a otro sin aplicarlo, y a veces lo mueve encima de él.
@@ -833,7 +899,7 @@ fn chaos(limit: Duration, seed: u64) {
     let (start, mut events, mut frames, mut peak) = (Instant::now(), 0u64, 0u64, 0);
     // Triángulos a la vista en el pico, con el pelo y las copias.
     let mut most = 0;
-    let (mut size, mut boned, mut moved, mut used, mut cuts, mut shaded, mut haired, mut flying, mut combed, mut copied, mut written, mut curved, mut broken) = ((900, 600), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut size, mut boned, mut moved, mut used, mut cuts, mut shaded, mut haired, mut flying, mut combed, mut copied, mut written, mut curved, mut broken, mut played, mut coded) = ((900, 600), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     while start.elapsed() < limit {
         for _ in 0..1 + r.next(6) {
             let (x, y) = (r.next(size.0 + 40) as i32 - 20, r.next(size.1 + 40) as i32 - 20);
@@ -882,7 +948,14 @@ fn chaos(limit: Duration, seed: u64) {
                 physics(&mut editor, &mut r, size);
             }
             if r.next(120) == 0 {
+                play(&mut editor, &mut r, size);
+                played += 1;
+            }
+            if r.next(120) == 0 {
                 cut(&mut editor, &mut r);
+            }
+            if r.next(150) == 0 {
+                coded += code(&mut editor, &mut r, size) as u64;
             }
             if r.next(150) == 0 {
                 hair(&mut editor, &mut r, size);
@@ -974,7 +1047,7 @@ fn chaos(limit: Duration, seed: u64) {
         assert!(editor.document.redo());
     }
     assert!(editor.document.scene == end, "rehacer no devuelve la misma escena");
-    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física, {cuts} con cortes, {haired} con pelo, {combed} peinado, {flying} con partículas, {copied} con clones, {written} con texto), {used} controles y {shaded} materiales usados, {curved} curvas, {broken} roturas, pico {} MB con {most} triángulos", mb(peak));
+    println!("caos (semilla {seed}): {events} eventos, {frames} fotogramas ({boned} con huesos, {moved} con física, {cuts} con cortes, {haired} con pelo, {combed} peinado, {flying} con partículas, {copied} con clones, {written} con texto), {used} controles y {shaded} materiales usados, {curved} curvas, {broken} roturas, {coded} scripts, {played} partidas, pico {} MB con {most} triángulos", mb(peak));
 }
 
 impl Random {

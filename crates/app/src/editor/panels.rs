@@ -5,14 +5,17 @@
 //! aplica al documento.
 
 use super::skeleton::{Joint, Task};
+use super::settings::Taste;
+use super::start::Page;
 use super::{Axis, Editor, MAX_PASSES, Modal, Request, Slot, skeleton, uv};
 use crate::orbit::native;
 use edilpir_geometry::{Mesh, Modifiers, Solid, Unwrap, cone, cube, cylinder, plane, sphere, torus};
 use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{MotionKind, Tool};
 use edilpir_math::Vec3;
+use edilpir_raster::Style;
 use edilpir_scene::{Breaking, Clones, Curve, Hair, Knot, Letters, Swarm, SwarmShape,
-    Document, Material, Object, ObjectId, Pattern, Physics, PhysicsKind, Scene, Shared, Transform, WeightMode, World,
+    Document, Material, Object, ObjectId, Pattern, Physics, PhysicsKind, Role, Scene, Shared, Transform, WeightMode, World,
 };
 use edilpir_platform::{Key, Pointer};
 use edilpir_ui::{Rect, Ui, Words};
@@ -27,7 +30,7 @@ pub(super) const NONE: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(u32)]
 #[allow(dead_code)] // casi todos los crea el núcleo
-enum Order {
+pub(super) enum Order {
     #[default]
     None,
     New,
@@ -125,6 +128,29 @@ enum Order {
     OpenClip,
     AddTitle,
     AddCard,
+    Style,
+    Shelf,
+    Settings,
+    Magnet,
+    Group,
+    Adopt,
+    Release,
+    Children,
+    Welcome,
+    Begin,
+    Recent,
+    Rescue,
+    Copy,
+    Cut,
+    Paste,
+    KeepMaterial,
+    DropMaterial,
+    Ring,
+    Walk,
+    ExportGame,
+    Code,
+    WriteScript,
+    DropScript,
 }
 
 fn water() -> Material {
@@ -133,7 +159,7 @@ fn water() -> Material {
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct Act {
+pub(super) struct Act {
     order: Order,
     value: u32,
 }
@@ -147,6 +173,24 @@ pub(super) struct Text {
 
 impl Text {
     pub const NONE: Text = Text { bytes: null(), len: 0 };
+
+    /// Lo que dice.
+    ///
+    /// # Safety
+    /// Tiene que ser UTF-8 escrito en el propio programa, que nunca se libera.
+    pub unsafe fn stay(self) -> &'static str {
+        if self.len == 0 {
+            return "";
+        }
+        // SAFETY: lo asegura quien llama.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.len)) }
+    }
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Text::NONE
+    }
 }
 
 impl From<&str> for Text {
@@ -175,6 +219,11 @@ struct Given {
     flat: bool,
     split: bool,
     side: bool,
+    shelf: bool,
+    style: u32,
+    magnet: bool,
+    /// El código, a la vista.
+    code: bool,
 }
 
 /// Página del panel derecho.
@@ -190,6 +239,7 @@ pub(super) enum Tab {
     Hair,
     Particles,
     Physics,
+    Play,
     World,
 }
 
@@ -219,6 +269,10 @@ pub(super) enum Menu {
     View,
     Context,
     Search,
+    Settings,
+    Welcome,
+    Ring,
+    Play,
 }
 
 /// Lo que se agarra en la vista para transformar lo elegido.
@@ -251,6 +305,9 @@ pub(super) struct Shell {
     tip_keys: Text,
     tip_at: Rect,
     tip_below: bool,
+    /// Lo que se busca en la lista de objetos, y si se está escribiendo.
+    pub filter: Words,
+    pub filtering: bool,
 }
 
 impl Default for Shell {
@@ -270,6 +327,8 @@ impl Default for Shell {
             tip_keys: Text::NONE,
             tip_at: Rect::default(),
             tip_below: false,
+            filter: Words::default(),
+            filtering: false,
         }
     }
 }
@@ -288,6 +347,12 @@ impl Shell {
     pub fn key(&mut self, key: Key) {
         // SAFETY: como en `open`.
         unsafe { edilpir_menu_key(self, edilpir_ui::code(key)) };
+    }
+
+    /// Tecla para lo que se busca en la lista.
+    pub fn filter_key(&mut self, key: Key) {
+        // SAFETY: como en `open`.
+        unsafe { edilpir_filter_key(self, edilpir_ui::code(key)) };
     }
 
     pub fn naming(&self) -> Option<ObjectId> {
@@ -320,6 +385,8 @@ pub(super) struct Look {
     mouse: [i32; 2],
     /// Si tiene la bola de ejes.
     turns: bool,
+    /// Cómo se ve, por su sitio en los botones.
+    style: u32,
 }
 
 /// Lo que recuerda el panel. Lo cambia el núcleo.
@@ -345,6 +412,11 @@ pub(super) struct Side {
     pub held: bool,
     /// Punto elegido de una curva, o `NONE`.
     pub knot: u32,
+    /// Los que tienen plegados a sus hijos, con uno de más; cero es un sitio libre.
+    folded: [u32; 32],
+    /// El que se arrastra por la lista, con uno de más, y dónde se agarró.
+    grabbed: u32,
+    grabbed_at: [i32; 2],
 }
 
 impl Default for Side {
@@ -365,6 +437,9 @@ impl Default for Side {
             breaking: Breaking::default(),
             held: true,
             knot: NONE,
+            folded: [0; 32],
+            grabbed: 0,
+            grabbed_at: [0; 2],
         }
     }
 }
@@ -401,6 +476,8 @@ struct Known {
     line_count: usize,
     levels: *const Level,
     level_count: usize,
+    ball: *const u32,
+    ball_side: i32,
 }
 
 /// Valores cambiados. Cada uno vale si está su marca.
@@ -418,6 +495,7 @@ struct Edit {
     transform: Transform,
     material: Material,
     physics: Physics,
+    role: Role,
 
     modify: bool,
     modifiers: Modifiers,
@@ -474,11 +552,13 @@ struct Status {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     fn edilpir_menu_open(shell: *mut Shell, menu: Menu, at: *const [i32; 2]);
+    fn edilpir_filter_key(shell: *mut Shell, code: u32);
     fn edilpir_menu_key(shell: *mut Shell, code: u32);
-    fn edilpir_popups(ui: *mut c_void, given: *const Given, shell: *mut Shell, act: *mut Act);
+    fn edilpir_popups(ui: *mut c_void, given: *const Given, shell: *mut Shell, taste: *mut Taste, page: *mut Page, act: *mut Act);
+    fn edilpir_style_hit(look: *const Look) -> u32;
     fn edilpir_gizmo_hit(look: *const Look) -> u32;
     fn edilpir_ball_hit(look: *const Look) -> u32;
-    fn edilpir_view_overlay(ui: *mut c_void, look: *const Look, name: *const Text, what: *const Text);
+    fn edilpir_view_overlay(ui: *mut c_void, look: *const Look, shell: *mut Shell, name: *const Text, figures: *const Text, what: *const Text);
     fn edilpir_top_bar(
         ui: *mut c_void,
         r: *const Rect,
@@ -542,6 +622,10 @@ impl Editor {
             flat: self.main_orbit().is_flat(),
             split: self.panes.is_split(),
             side: self.panes.is_side(),
+            shelf: self.shelf.open,
+            style: self.style as u32,
+            magnet: self.magnet,
+            code: self.code.open,
         }
     }
 
@@ -557,12 +641,15 @@ impl Editor {
     }
 
     /// El menú abierto o la explicación de un botón, encima de todo lo demás.
-    pub(super) fn popups(&mut self, ui: &mut Ui, gap: i32) -> Option<Request> {
+    /// Devuelve también si queda algo por dibujar.
+    pub(super) fn popups(&mut self, ui: &mut Ui, gap: i32) -> (bool, Option<Request>) {
+        let (mut page, again) = self.page(ui.font.height, (ui.canvas.width(), ui.canvas.height()));
         let (given, mut act) = (self.given(gap), Act::default());
-        let shell = &mut self.shell;
+        let (shell, taste) = (&mut self.shell, &mut self.taste);
         // SAFETY: véase la nota de este bloque.
-        ui.native(|ui| unsafe { edilpir_popups(ui, &given, shell, &mut act) });
-        self.obey(act)
+        ui.native(|ui| unsafe { edilpir_popups(ui, &given, shell, taste, &mut page, &mut act) });
+        self.start.always = page.always;
+        (again, self.obey(act))
     }
 
     fn look(&self) -> Look {
@@ -577,6 +664,7 @@ impl Editor {
             text: self.font.height as f32,
             mouse: self.input.mouse,
             turns: !self.panes.is_side(),
+            style: if self.is_live { 3 } else { [1, 2, 0][self.style as usize] },
         }
     }
 
@@ -598,6 +686,22 @@ impl Editor {
         }
     }
 
+    /// Si el ratón está en los botones de cómo se ve la escena, pulsa el que haya debajo.
+    pub(super) fn choose_style(&mut self) -> bool {
+        // SAFETY: solo lee lo que se le da.
+        match unsafe { edilpir_style_hit(&self.look()) } {
+            0 => return false,
+            4 => self.is_live = true,
+            i => self.set_style([Style::Wire, Style::Solid, Style::Material][i as usize - 1]),
+        }
+        true
+    }
+
+    /// Deja el render, si se estaba viendo.
+    pub(super) fn set_style(&mut self, style: Style) {
+        (self.style, self.is_live) = (style, false);
+    }
+
     /// Qué hay bajo el ratón en la bola de ejes: nada, ella misma o la vista de una punta.
     pub(super) fn ball(&self) -> Option<Option<Standpoint>> {
         // SAFETY: solo lee lo que se le da.
@@ -610,6 +714,33 @@ impl Editor {
     }
 
     /// Lo que se dibuja sobre la escena: qué se ve y con qué se puede transformar.
+    /// Lo que tiene la escena: objetos, vértices, caras y triángulos de lo que se ve.
+    fn figures(&self) -> String {
+        let scene = &self.document.scene;
+        let (mut vertices, mut faces, mut triangles) = (0, 0, 0);
+        for object in scene.objects.iter().filter(|o| !o.hidden) {
+            let mesh = &object.mesh;
+            vertices += mesh.positions().len();
+            faces += mesh.face_count();
+            triangles += mesh.triangles().len();
+        }
+        let chosen = self.document.selected().len();
+        let split = |n: usize| {
+            // De tres en tres, para que se lean.
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(' ');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let edit = self.edit.as_ref().map_or(String::new(), |e| format!("{} elegidos de ", split(e.vertices().len())));
+        format!("Objetos {chosen}/{} · Vértices {edit}{} · Caras {} · Triángulos {}", scene.objects.len(), split(vertices), split(faces), split(triangles))
+    }
+
     pub(super) fn view_overlay(&mut self, ui: &mut Ui, active: bool) {
         let mut look = self.look();
         // La letra está prestada a la interfaz mientras se dibuja.
@@ -624,9 +755,11 @@ impl Editor {
             name = format!("({}) {name}", self.now());
         }
         let what = self.modal.as_ref().filter(|_| active).and_then(|m| self.said(m)).unwrap_or_default();
-        let (name, what) = (Text::from(name.as_str()), Text::from(what.as_str()));
+        let figures = if self.taste.figures && !self.panes.is_side() { self.figures() } else { String::new() };
+        let (name, what, figures) = (Text::from(name.as_str()), Text::from(what.as_str()), Text::from(figures.as_str()));
         // SAFETY: véase la nota de este bloque; los textos viven hasta el final.
-        ui.native(|ui| unsafe { edilpir_view_overlay(ui, &look, &name, &what) });
+        let shell = &mut self.shell;
+        ui.native(|ui| unsafe { edilpir_view_overlay(ui, &look, shell, &name, &figures, &what) });
     }
 
     /// Cuánto se lleva transformado.
@@ -675,10 +808,13 @@ impl Editor {
             line_count: 0,
             levels: null(),
             level_count: 0,
+            ball: null(),
+            ball_side: 0,
         };
         // Lo que sigue tiene que vivir hasta después de la llamada. La página puede
         // cambiar en ella, y entonces lo suyo se ve en el fotograma siguiente.
         let (mut wrong, mut levels, mut lines) = (None, Vec::new(), Vec::new());
+        let mut ball = Vec::new();
         if let Some(o) = &object {
             let base = o.base();
             (known.vertices, known.triangles) = (base.positions().len(), base.triangles().len());
@@ -686,6 +822,10 @@ impl Editor {
             known.span = span(o);
             known.cutters = self.document.scene.cutters(o.id).len();
             known.maps = o.maps.all().map(|m| m.as_ref().map_or(Text::NONE, |t| t.name.as_str().into()));
+            if self.side.tab == Tab::Material {
+                (ball, known.ball_side) = self.ball_of(o, ui.font.height);
+                known.ball = ball.as_ptr();
+            }
             if self.side.tab == Tab::Physics {
                 known.pinned = o.pinned().len();
                 (known.simulation, known.ready, wrong) = self.simulation();
@@ -716,7 +856,7 @@ impl Editor {
             // SAFETY: véase la nota de este bloque; `edit` solo se escribe.
             unsafe { edilpir_side_panel(ui, &r, &given, &known, shell, side, brush, joints, edit.as_mut_ptr()) }
         });
-        drop(wrong);
+        drop((wrong, ball));
         // SAFETY: `None` es el nulo de todos los tipos que contiene, y el núcleo ha
         // escrito lo demás: sin objeto, los valores de ninguno, que no se leen.
         let edit = unsafe { edit.assume_init() };
@@ -821,6 +961,9 @@ impl Editor {
                     to.paint(material, self.now());
                 }
                 edilpir_spread_physics(&old.physics, &edit.physics, &mut to.physics);
+                if edit.role != old.role {
+                    to.role = edit.role;
+                }
             }
             if edit.modify {
                 let mut new = *to.modifiers();
@@ -887,7 +1030,7 @@ impl Editor {
             if object.material != edit.material {
                 object.paint(edit.material, self.now());
             }
-            (object.physics, object.smooth) = (edit.physics, edit.smooth);
+            (object.physics, object.role, object.smooth) = (edit.physics, edit.role, edit.smooth);
             unmap(object, edit.remove);
         }
         if edit.modify {
@@ -1180,6 +1323,7 @@ impl Editor {
 
     fn show_strip(&mut self) {
         (self.strip.open, self.graph.open) = (true, false);
+        self.close_code();
     }
 
     /// Pasa a objetos, edición, escultura, esqueleto o peinado.
@@ -1196,7 +1340,7 @@ impl Editor {
     }
 
     /// Hace lo que se ha pedido con un botón.
-    fn obey(&mut self, act: Act) -> Option<Request> {
+    pub(super) fn obey(&mut self, act: Act) -> Option<Request> {
         match act.order {
             Order::New => return Some(Request::New),
             Order::Open => return Some(Request::Open),
@@ -1214,6 +1358,31 @@ impl Editor {
             Order::Undo => self.step_history(true),
             Order::Redo => self.step_history(false),
             Order::Live => self.is_live = !self.is_live,
+            Order::Style => self.set_style([Style::Solid, Style::Material, Style::Wire][act.value as usize]),
+            Order::Shelf => self.shelf.open = !self.shelf.open,
+            Order::Magnet => self.magnet = !self.magnet,
+            Order::Group => self.group(),
+            Order::Adopt => self.adopt((act.value != NONE).then_some(ObjectId(act.value))),
+            Order::Release => self.release(),
+            Order::Children => self.select_children(),
+            Order::Settings => self.shell.open(Menu::Settings, (0, 0)),
+            Order::Copy => {
+                self.copy();
+            }
+            Order::Cut => self.cut_out(),
+            Order::Paste => self.paste(),
+            Order::Ring => self.shell.open(Menu::Ring, self.input.mouse()),
+            Order::Walk => return self.start_game(),
+            Order::Code => self.toggle_code(),
+            Order::WriteScript => self.write_script(act.value),
+            Order::DropScript => self.drop_script(),
+            Order::KeepMaterial => self.keep_material(),
+            Order::DropMaterial => self.drop_material(act.value),
+            Order::Welcome => self.welcome(),
+            Order::Begin => return Some(Request::Begin(act.value)),
+            Order::Recent => return self.recent(act.value).map(Request::OpenPath),
+            Order::Rescue if act.value == 0 => self.discard_rescue(),
+            Order::Rescue => return Some(Request::Rescue),
             Order::Denoise => {
                 self.live.denoise = !self.live.denoise;
                 self.live.stale = true;
@@ -1222,6 +1391,7 @@ impl Editor {
                 self.strip.open = !self.strip.open;
                 self.strip.stop();
                 self.graph.open = false;
+                self.close_code();
             }
             Order::Nodes => self.toggle_nodes(act.value),
             Order::GrowHair => self.grow_hair(),
@@ -1255,16 +1425,7 @@ impl Editor {
             }
             Order::Tool => self.start_modal([Tool::Move, Tool::Rotate, Tool::Scale][act.value as usize]),
             Order::Shape => {
-                type Shape = (&'static str, fn() -> Mesh, bool, f32);
-                let shapes: [Shape; 6] = [
-                    ("Cubo", || cube(1.0), false, 0.5),
-                    ("Esfera", || sphere(0.5, 64, 32), true, 0.5),
-                    ("Cilindro", || cylinder(0.5, 1.0, 64), false, 0.5),
-                    ("Cono", || cone(0.5, 1.0, 64), false, 0.5),
-                    ("Toro", || torus(0.5, 0.2, 96, 48), true, 0.2),
-                    ("Plano", || plane(4.0), false, 0.0),
-                ];
-                let (name, mesh, smooth, height) = shapes[act.value as usize];
+                let (name, mesh, smooth, height) = SHAPES[act.value as usize];
                 self.add(name, mesh(), smooth, height);
             }
             Order::Mode => self.set_mode(act.value),
@@ -1285,6 +1446,7 @@ impl Editor {
             Order::ForgetWeights => self.forget_weights(),
             Order::Close => return Some(Request::Close),
             Order::ExportSequence => return Some(Request::ExportSequence),
+            Order::ExportGame => return Some(Request::ExportGame),
             Order::Rename => {
                 let id = if act.value == NONE { self.document.selection() } else { Some(ObjectId(act.value)) };
                 self.start_naming(id);
@@ -1389,6 +1551,19 @@ impl Edit {
         self.object || self.modify || self.comb || self.flow || self.crowd || self.write || self.trace
     }
 }
+
+/// Cómo se llama una forma, cómo se hace, si se ve suave y a qué altura descansa en el suelo.
+pub(super) type Shape = (&'static str, fn() -> Mesh, bool, f32);
+
+/// Las que se pueden añadir, en el orden de los botones.
+pub(super) const SHAPES: [Shape; 6] = [
+    ("Cubo", || cube(1.0), false, 0.5),
+    ("Esfera", || sphere(0.5, 64, 32), true, 0.5),
+    ("Cilindro", || cylinder(0.5, 1.0, 64), false, 0.5),
+    ("Cono", || cone(0.5, 1.0, 64), false, 0.5),
+    ("Toro", || torus(0.5, 0.2, 96, 48), true, 0.2),
+    ("Plano", || plane(4.0), false, 0.0),
+];
 
 /// Más copias, como objetos sueltos, harían lento todo lo demás.
 const MOST_FREE: usize = 2000;

@@ -200,6 +200,9 @@ unsafe extern "C" {
     fn edilpir_render_view(render: *mut Shown, camera: *const Camera, width: u32, height: u32);
     fn edilpir_render_advance(render: *mut Shown, budget: u64) -> bool;
     fn edilpir_render_resolve(render: *mut Shown, denoise: bool, exposure: f32, out: *mut u32);
+    fn edilpir_render_blend(sums: *mut [u16; 4], image: *mut u32, pixels: usize, count: u32);
+    fn edilpir_render_polish(image: *const u32, out: *mut u32, width: usize, height: usize);
+    fn edilpir_render_fit(small: *const u32, from: *const [usize; 2], out: *mut u32, size: *const [usize; 2]);
     fn edilpir_render_enlarge(small: *const u32, out: *mut u32, width: usize, height: usize);
 }
 
@@ -389,6 +392,31 @@ impl Drop for Render {
         // SAFETY: se cierra una vez.
         unsafe { edilpir_render_close(self.raw.as_ptr()) };
     }
+}
+
+/// Suma una imagen más de la misma vista y deja en `image` la media de todas. `count` es
+/// cuántas van con esta, hasta 128.
+pub fn blend(sums: &mut Vec<[u16; 4]>, image: &mut [u32], count: u32) {
+    assert!((1..=128).contains(&count) && (count == 1 || sums.len() == image.len()));
+    sums.resize(image.len(), [0; 4]);
+    // SAFETY: las dos listas miden lo mismo.
+    unsafe { edilpir_render_blend(sums.as_mut_ptr(), image.as_mut_ptr(), image.len(), count) };
+}
+
+/// Quita los dientes de sierra de una imagen de `width` × `height`. `room` guarda la de antes.
+pub fn polish(image: &mut [u32], room: &mut Vec<u32>, (width, height): (usize, usize)) {
+    assert!(image.len() == width * height);
+    room.clear();
+    room.extend_from_slice(image);
+    // SAFETY: las dos miden lo mismo.
+    unsafe { edilpir_render_polish(room.as_ptr(), image.as_mut_ptr(), width, height) };
+}
+
+/// Estira `small`, que mide `from`, hasta que mida `size`.
+pub fn fit(small: &[u32], from: [usize; 2], out: &mut [u32], size: [usize; 2]) {
+    assert!(small.len() == from[0] * from[1] && out.len() == size[0] * size[1]);
+    // SAFETY: las medidas acaban de comprobarse.
+    unsafe { edilpir_render_fit(small.as_ptr(), &from, out.as_mut_ptr(), &size) };
 }
 
 /// Amplía al doble `small`, que mide la mitad de `width` × `height` redondeada hacia arriba.

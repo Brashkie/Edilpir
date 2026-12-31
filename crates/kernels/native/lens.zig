@@ -7,6 +7,7 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 const tasks = @import("tasks.zig");
+const stage = @import("stage.zig");
 const a = memory.a;
 const must = memory.must;
 
@@ -150,7 +151,7 @@ pub fn guess() [256]f32 {
         var high: f32 = whitest;
         for (0..24) |_| {
             const middle = (low + high) / 2;
-            if (Grade.shown(all4(middle))[0] * 255 < @as(f32, @floatFromInt(code))) low = middle else high = middle;
+            if (stage.shown(all4(middle))[0] * 255 < @as(f32, @floatFromInt(code))) low = middle else high = middle;
         }
         light.* = high;
     }
@@ -276,7 +277,7 @@ const Grade = struct {
                 c *= all4(shade * shade);
                 const gray = all4(luma(c));
                 c = @max(gray + (c - gray) * all4(1 + l.saturation), all4(0));
-                var s = shown(c);
+                var s = stage.shown(c);
                 // Una curva en ese que no recorta, o al revés, hacia el gris.
                 s = if (l.contrast >= 0)
                     s + (s * s * (all4(3) - all4(2) * s) - s) * all4(l.contrast)
@@ -286,18 +287,6 @@ const Grade = struct {
                 g.out[y * g.w + x] = bytes[0] << 16 | bytes[1] << 8 | bytes[2];
             }
         }
-    }
-
-    /// La misma curva que `encode` en `image.c`.
-    inline fn shown(light: F) F {
-        var x = @min(light * all4(0.6), all4(1e4));
-        x = x * (all4(2.51) * x + all4(0.03)) / (x * (all4(2.43) * x + all4(0.59)) + all4(0.14));
-        x = @min(x, all4(1));
-        const p = @sqrt(x);
-        const q = @sqrt(p);
-        const r = @sqrt(q);
-        const s = all4(0.662002687) * p + all4(0.684122060) * q - all4(0.323583601) * r - all4(0.0225411470) * x;
-        return @min(@max(s, all4(0)), all4(1));
     }
 };
 

@@ -36,6 +36,16 @@ pub fn save(scene: &Scene, path: &Path) -> Result<(), String> {
     })
 }
 
+/// Lo que escribiría `save`.
+pub fn to_bytes(scene: &Scene) -> Vec<u8> {
+    encode(scene)
+}
+
+/// Lo que ha dado `to_bytes`.
+pub fn from_bytes(data: &[u8]) -> Result<Scene, String> {
+    decode(data)
+}
+
 pub fn load(path: &Path) -> Result<Scene, String> {
     let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode(&data).map_err(|e| format!("{}: {e}", path.display()))
@@ -94,7 +104,7 @@ impl<'a, T> Unique<'a, T> {
     }
 }
 
-fn encode(scene: &Scene) -> Vec<u8> {
+pub(crate) fn encode(scene: &Scene) -> Vec<u8> {
     let (mut meshes, mut images) = (Unique::new(), Unique::new());
     let slots: Vec<(u32, u32)> = scene
         .objects
@@ -197,6 +207,12 @@ fn encode(scene: &Scene) -> Vec<u8> {
                 physics: o.physics,
                 pins: Vec3::arrays(o.pins()).into(),
                 link: o.link.to_values(),
+                parent: o.family.to_values().0,
+                hold: o.family.to_values().1,
+                role: o.role.to_values().0,
+                role_axis: o.role.to_values().1,
+                role_values: o.role.to_values().2,
+                script: o.script.as_bytes().into(),
                 nodes: o.nodes().into(),
                 hair: o.hair[..].into(),
                 scalp: Vec3::arrays(o.scalp()).into(),
@@ -312,7 +328,7 @@ fn mesh(m: &files::Mesh) -> Result<Arc<Mesh>, String> {
     Ok(Arc::new(mesh))
 }
 
-fn decode(data: &[u8]) -> Result<Scene, String> {
+pub(crate) fn decode(data: &[u8]) -> Result<Scene, String> {
     files::read_project(data, build)?
 }
 
@@ -352,6 +368,9 @@ fn build(p: &Project) -> Result<Scene, String> {
             physics: o.physics,
             pins: Vec3::list(&o.pins)[..].into(),
             link: crate::Link::from_values(o.link),
+            family: crate::family::Family::from_values(o.parent, o.hold),
+            role: crate::Role::from_values((o.role, o.role_axis, o.role_values)),
+            script: done.iter().find(|d| d.script.as_bytes() == &o.script[..]).map_or_else(|| text(&o.script)[..].into(), |d| d.script.clone()),
             nodes: o.nodes[..].into(),
             hair: o.hair[..].into(),
             scalp: Vec3::list(&o.scalp)[..].into(),

@@ -69,6 +69,7 @@ pub fn export(scene: &Scene, path: &Path) -> Result<(), String> {
     if scene.objects.is_empty() {
         return Err("No hay nada que exportar".into());
     }
+    let scene = &*scene.loose();
     match extension(path).as_str() {
         "glb" => write(path, &gltf::glb(scene)?),
         "obj" => {

@@ -150,6 +150,14 @@ const Object = extern struct {
     pins: List([3]f32) = .{},
     /// A qué objeto corta, o `none`, y cómo.
     link: [2]u32 = .{ none, 0 },
+    /// De quién depende, o `none`, y dónde estaba al emparentarlo.
+    parent: u32 = none,
+    hold: [9]f32 = @splat(0),
+    /// Lo que hace cuando se juega y en qué eje, cuánto y a qué velocidad.
+    role: [2]u32 = .{ 0, 1 },
+    role_values: [2]f32 = .{ 0, 0 },
+    /// Su script: la letra del lenguaje y el texto.
+    script: List(u8) = .{},
     /// Los del material.
     nodes: List(shader.Node) = .{},
     /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.
@@ -526,6 +534,40 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         try w.close();
     }
     if (for (objects) |o| {
+        if (o.parent != none) break true;
+    } else false) {
+        try w.begin("PADR");
+        for (objects) |o| {
+            try w.put(o.parent);
+            try w.put(o.hold);
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
+        if (o.role[0] != 0) break true;
+    } else false) {
+        try w.begin("PAPL");
+        for (objects) |o| {
+            try w.put(o.role);
+            try w.put(o.role_values);
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
+        if (o.script.count > 0) break true;
+    } else false) {
+        try w.begin("GUIO");
+        // El que ya ha salido en otro objeto se guarda una vez.
+        for (objects, 0..) |o, i| {
+            const same = for (objects[0..i], 0..) |other, k| {
+                if (std.mem.eql(u8, o.script.slice(), other.script.slice())) break k;
+            } else none;
+            try w.put(@as(u32, @intCast(same)));
+            if (same == none) try w.text(o.script);
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
         if (o.nodes.count > 0) break true;
     } else false) {
         try w.begin("NODO");
@@ -879,6 +921,23 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 o.link = .{ try r.u(), try r.u() };
                 if (o.link[1] > 2) return report.say("sólido desconocido");
             },
+            name("PADR") => for (objects.items) |*o| {
+                o.parent = try r.u();
+                o.hold = try r.floats(9);
+            },
+            name("PAPL") => for (objects.items) |*o| {
+                o.role = .{ try r.u(), try r.u() };
+                o.role_values = try r.floats(2);
+                if (o.role[0] > 8 or o.role[1] > 2) return report.say("papel desconocido");
+            },
+            name("GUIO") => for (objects.items, 0..) |*o, i| {
+                const same = try r.u();
+                if (same != none and same >= i) return report.say("script no válido");
+                o.script = if (same == none) try r.text() else objects.items[same].script;
+                const s = o.script.slice();
+                if (s.len > 0 and std.mem.indexOfScalar(u8, "czs", s[0]) == null) return report.say("lenguaje de script desconocido");
+                if (!std.unicode.utf8ValidateSlice(s)) return report.say("script con un texto no válido");
+            },
             name("NODO") => for (objects.items) |*o| {
                 o.nodes = try r.copy(shader.Node, try r.u());
                 if (!shader.check(o.nodes.items, o.nodes.count)) return report.say("nodos de material no válidos");
@@ -1044,6 +1103,11 @@ test "ida y vuelta, cortes y daños" {
         .modifiers = .{ .mirror = 5, .count = 3, .more = .{ .thick = 0.5, .ring = 6 }, .extra = .{ .bend = 0.7, .bumps = 0.1 } },
         .physics = .{ .kind = 1 },
         .link = .{ 0, 1 },
+        .parent = 7,
+        .hold = .{ 1, 2, 3, 0, 0, 0, 1, 1, 1 },
+        .role = .{ 2, 0 },
+        .role_values = .{ 3, 4 },
+        .script = List(u8).from("cvoid al_empezar(Objeto yo) {}"),
         .nodes = List(shader.Node).from(&nodes),
         .pins = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }),
     };
@@ -1093,7 +1157,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLINODOPELOPEINPARTCLONTEXTLENTSONISONCCLIPCLAVPENDCOMP";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLIPADRGUIONODOPELOPEINPARTCLONTEXTLENTSONISONCCLIPCLAVPENDCOMP";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

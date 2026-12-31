@@ -32,7 +32,7 @@ impl Rect {
 /// La letra tal como la lee el núcleo.
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct RawFont {
+pub struct RawFont {
     glyphs: *const Glyph,
     count: usize,
     coverage: *const u8,
@@ -40,7 +40,8 @@ struct RawFont {
 }
 
 impl RawFont {
-    fn new(font: &Font) -> RawFont {
+    /// La letra debe vivir mientras se use.
+    pub fn new(font: &Font) -> RawFont {
         let fits = |g: &Glyph| g.start as usize + g.width as usize * font.height <= font.coverage.len();
         assert!(font.height <= i32::MAX as usize && font.glyphs.iter().all(fits));
         RawFont {
@@ -52,7 +53,22 @@ impl RawFont {
     }
 }
 
+/// El color que se ve entre los paneles, según el tema.
+pub fn window() -> u32 {
+    // SAFETY: solo lee un número.
+    unsafe { edilpir_ui_window() }
+}
+
+/// El que destaca lo que está en uso.
+pub fn accent() -> u32 {
+    // SAFETY: véase `window`.
+    unsafe { edilpir_ui_accent() }
+}
+
 unsafe extern "C" {
+    fn edilpir_ui_accent() -> u32;
+    fn edilpir_ui_window() -> u32;
+    fn edilpir_ui_mask(canvas: *const Canvas, r: *const Rect, radius: i32);
     fn edilpir_ui_fill(canvas: *const Canvas, r: *const Rect, color: u32);
     fn edilpir_ui_text(
         canvas: *const Canvas,
@@ -133,6 +149,12 @@ impl Canvas<'_> {
     pub fn fill(&mut self, r: Rect, color: u32) {
         // SAFETY: véase la nota de este bloque.
         unsafe { edilpir_ui_fill(self, &r, color) };
+    }
+
+    /// Redondea las esquinas de un panel ya dibujado.
+    pub fn mask(&mut self, r: Rect, radius: i32) {
+        // SAFETY: véase la nota de este bloque.
+        unsafe { edilpir_ui_mask(self, &r, radius) };
     }
 
     /// Escribe hasta `limit` (coordenada X) y devuelve dónde ha terminado.

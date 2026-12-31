@@ -22,3 +22,15 @@ edilpir-exchange = { path = "crates/exchange" }
 [profile.release]
 lto = "fat"
 codegen-units = 1
+# Un fallo cierra el programa sin más: la copia de seguridad ya está en el disco.
+panic = "abort"
+
+# Lo que no calcula: ventanas, paneles y documento. Más pequeño y sin notarse.
+[profile.release.package.edilpir]
+opt-level = "s"
+
+[profile.release.package.edilpir-platform]
+opt-level = "s"
+
+[profile.release.package.edilpir-ui]
+opt-level = "s"

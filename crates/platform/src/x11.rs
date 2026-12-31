@@ -13,7 +13,7 @@ use keys::{Keyboard, Typed};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use wire::{Out, Packet, Setup};
 
@@ -54,7 +54,9 @@ pub struct Window {
     id: u32,
     context: u32,
     /// Uno por forma del puntero.
-    pointers: [u32; 4],
+    pointers: [u32; 5],
+    /// Desde dónde se mide lo que se mueve el ratón con el puntero escondido.
+    last: Cell<(i32, i32)>,
     pointer: Cell<Pointer>,
     title: RefCell<String>,
     atoms: Atoms,
@@ -125,7 +127,8 @@ impl Window {
             later: RefCell::default(),
             id,
             context,
-            pointers: [0; 4],
+            pointers: [0; 5],
+            last: Cell::default(),
             pointer: Cell::default(),
             title: RefCell::default(),
             atoms: zero,
@@ -183,6 +186,8 @@ impl Window {
             *pointer = out.id();
             out.create_pointer(*pointer, font, shape);
         }
+        self.pointers[4] = out.id();
+        out.create_empty_pointer(self.pointers[4], self.id);
         out.set_pointer(self.id, self.pointers[0]);
         let words = |list: &[u32]| list.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         out.set_property(self.id, self.atoms.protocols, wire::ATOM, 32, &words(&[self.atoms.delete]));
@@ -288,9 +293,38 @@ impl Window {
                 Pointer::Wide => 1,
                 Pointer::Tall => 2,
                 Pointer::Text => 3,
+                Pointer::Hidden => 4,
             };
+            if pointer == Pointer::Hidden {
+                self.recenter();
+            }
             self.out.borrow_mut().set_pointer(self.id, self.pointers[shape]);
         }
+    }
+
+    fn middle(&self) -> (i32, i32) {
+        let (w, h) = self.size.get();
+        (w as i32 / 2, h as i32 / 2)
+    }
+
+    fn recenter(&self) {
+        let (x, y) = self.middle();
+        self.out.borrow_mut().move_pointer(self.id, x, y);
+    }
+
+    /// Lo que se ha movido el ratón hasta un sitio, con el puntero escondido.
+    fn turn(&self, at: (i32, i32)) -> Option<(i32, i32)> {
+        let last = self.last.replace(at);
+        let middle = self.middle();
+        if at == middle {
+            // Es donde lo deja `recenter`.
+            return None;
+        }
+        // Solo al alejarse, para no llenar el servidor de peticiones.
+        if (at.0 - middle.0).abs() > middle.0 / 2 || (at.1 - middle.1).abs() > middle.1 / 2 {
+            self.recenter();
+        }
+        Some((at.0 - last.0, at.1 - last.1))
     }
 
     /// Cierra la ventana, lo que termina `run`.
@@ -383,6 +417,17 @@ impl Window {
                     wire::BUTTON_PRESS => Event::MouseDown { button, x, y, modifiers },
                     _ => Event::MouseUp { button, x, y },
                 });
+            }
+            wire::KEY_RELEASE => ready.extend(self.keyboard.borrow_mut().release(p.byte(1), state).map(Event::KeyUp)),
+            wire::FOCUS_OUT => ready.push_back(Event::Blur),
+            wire::MOTION if self.pointer.get() == Pointer::Hidden => {
+                if let Some((mut dx, mut dy)) = self.turn((x, y)) {
+                    if let Some(&Event::Turn { dx: x, dy: y }) = ready.back() {
+                        ready.pop_back();
+                        (dx, dy) = (dx + x, dy + y);
+                    }
+                    ready.push_back(Event::Turn { dx, dy });
+                }
             }
             wire::MOTION => {
                 // Del movimiento solo cuenta el último sitio: llegan cientos.
@@ -516,36 +561,42 @@ pub fn font_file() -> Option<&'static [u8]> {
 
 fn letters() -> Option<&'static [u8]> {
     static FOUND: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            let places = [
-                home.join(".local/share/fonts"),
-                home.join(".fonts"),
-                "/usr/share/fonts".into(),
-                "/usr/local/share/fonts".into(),
-                "/run/current-system/sw/share/X11/fonts".into(),
-                "/usr/share/X11/fonts".into(),
-                "/System/Library/Fonts".into(),
-                "/Library/Fonts".into(),
-            ];
-            let mut files = Vec::new();
-            places.iter().for_each(|p| fonts(p, 6, &mut files));
-            files.sort();
-            files.into_iter().find_map(|(_, path)| {
-                std::fs::read(path).ok().filter(|data| edilpir_kernels::files::draw_font(data, 17).is_some())
-            })
-        })
-        .as_deref()
+    FOUND.get_or_init(|| find_letters(rank)).as_deref()
+}
+
+/// La de escribir código: todas miden igual. Sin ninguna, la de siempre.
+fn code_letters() -> Option<&'static [u8]> {
+    static FOUND: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    FOUND.get_or_init(|| find_letters(|file| rank(file).filter(|_| file.to_lowercase().contains("mono")))).as_deref().or_else(letters)
+}
+
+fn find_letters(rank: impl Fn(&str) -> Option<usize> + Copy) -> Option<Vec<u8>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let places = [
+        home.join(".local/share/fonts"),
+        home.join(".fonts"),
+        "/usr/share/fonts".into(),
+        "/usr/local/share/fonts".into(),
+        "/run/current-system/sw/share/X11/fonts".into(),
+        "/usr/share/X11/fonts".into(),
+        "/System/Library/Fonts".into(),
+        "/Library/Fonts".into(),
+    ];
+    let mut files = Vec::new();
+    places.iter().for_each(|p| fonts(p, 6, rank, &mut files));
+    files.sort();
+    files.into_iter().find_map(|(_, path)| {
+        std::fs::read(path).ok().filter(|data| edilpir_kernels::files::draw_font(data, 17).is_some())
+    })
 }
 
 /// Apunta las fuentes de una carpeta, con lo que gustan: menos es mejor.
-fn fonts(folder: &Path, depth: usize, files: &mut Vec<(usize, PathBuf)>) {
+fn fonts(folder: &Path, depth: usize, rank: impl Fn(&str) -> Option<usize> + Copy, files: &mut Vec<(usize, PathBuf)>) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
             if depth > 0 {
-                fonts(&path, depth - 1, files);
+                fonts(&path, depth - 1, rank, files);
             }
         } else if let Some(rank) = path.file_name().and_then(|n| rank(&n.to_string_lossy())) {
             files.push((rank, path));
@@ -565,7 +616,29 @@ fn rank(file: &str) -> Option<usize> {
 
 /// Dibuja la letra a la altura de línea indicada, en píxeles.
 pub fn rasterize_font(height: usize) -> Font {
-    let Some((widths, coverage)) = letters().and_then(|data| edilpir_kernels::files::draw_font(data, height)) else {
+    rasterize(letters(), height)
+}
+
+/// Lo mismo, con una letra en la que todas miden igual: para el código.
+pub fn rasterize_code(height: usize) -> Font {
+    rasterize(code_letters(), height)
+}
+
+/// Lo copiado aquí. Con otros programas aún no se comparte.
+static COPIED: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn clipboard() -> Option<String> {
+    COPIED.lock().ok()?.clone()
+}
+
+pub fn set_clipboard(text: &str) {
+    if let Ok(mut copied) = COPIED.lock() {
+        *copied = Some(text.to_owned());
+    }
+}
+
+fn rasterize(letters: Option<&[u8]>, height: usize) -> Font {
+    let Some((widths, coverage)) = letters.and_then(|data| edilpir_kernels::files::draw_font(data, height)) else {
         return Font::default();
     };
     let mut start = 0;

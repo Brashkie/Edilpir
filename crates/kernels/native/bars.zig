@@ -10,7 +10,6 @@ const document = @import("scene.zig");
 const menus = @import("menus.zig");
 const Ui = interface.Ui;
 const Rect = interface.Rect;
-const dim = interface.dim;
 
 /// Lo que se ha pedido con un botón.
 pub const Order = enum(u32) {
@@ -132,6 +131,40 @@ pub const Order = enum(u32) {
     open_clip,
     add_title,
     add_card,
+    /// Cómo se ve la escena.
+    style,
+    /// Los materiales listos para poner, y las preferencias.
+    shelf,
+    settings,
+    /// Mover, girar y escalar a pasos exactos.
+    magnet,
+    /// Reunir lo elegido, colgarlo del objeto con ese número (o `none`: del último elegido),
+    /// soltarlo y elegir también a sus hijos.
+    group,
+    adopt,
+    release,
+    children,
+    /// La pantalla de inicio; empezar una escena de las suyas, abrir uno de los últimos, y
+    /// recuperar (1) o tirar (0) lo que se salvó.
+    welcome,
+    begin,
+    recent,
+    rescue,
+    /// Entre proyectos: copiar, cortar y pegar objetos, y guardar o quitar un material.
+    copy,
+    cut,
+    paste,
+    keep_material,
+    drop_material,
+    /// El menú en círculo.
+    ring,
+    walk,
+    export_game,
+    /// Abrir o cerrar el código, ponerle un script a lo elegido (`value`: el ejemplo por
+    /// cuatro, más el lenguaje) y quitárselo.
+    code,
+    write_script,
+    drop_script,
 };
 
 /// Lo que hay que hacer.
@@ -185,6 +218,13 @@ pub const Given = extern struct {
     split: bool,
     /// La activa mira de frente a un eje y no gira.
     side: bool,
+    /// Los materiales, a la vista.
+    shelf: bool,
+    /// `look.Style`.
+    style: u32,
+    magnet: bool,
+    /// El código, a la vista.
+    code: bool,
 };
 
 /// Pinceles de escultura y de peinar. Se recuerdan de una vez para otra.
@@ -259,7 +299,7 @@ fn segments(u: *Ui, shell: *menus.Shell, act: *Act, g: *const Given, at: Rect, l
             const hover = u.hot(r);
             u.note(c.name, r);
             u.canvas.round(r, u.corner(), if (on) interface.accent else if (hover) interface.hovered else interface.control);
-            const color: u32 = if (on) 0xFFFFFF else interface.text_color;
+            const color: u32 = if (on) interface.on_accent else interface.text_color;
             const gap = @divTrunc(text, 3);
             u.canvas.icon(c.icon, .{ .x = x + gap, .y = at.y + @divTrunc(at.h - text, 2), .w = text, .h = text }, color);
             u.label(.{ .x = x + text + gap * 2 - 1, .y = at.y, .w = w, .h = at.h }, c.name, color);
@@ -272,7 +312,7 @@ fn segments(u: *Ui, shell: *menus.Shell, act: *Act, g: *const Given, at: Rect, l
 
 export fn edilpir_top_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menus.Shell, act: *Act) void {
     act.* = .{};
-    u.canvas.fill(r.*, interface.back);
+    u.canvas.fill(r.*, interface.window);
     const text: i32 = @intCast(u.font.height);
     const y = r.y + g.gap;
     const h = r.h - g.gap * 2;
@@ -287,11 +327,11 @@ export fn edilpir_top_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menus
         const open = shell.menu == menu;
         const hover = u.hot(own);
         if (open or hover) u.canvas.round(own, u.corner(), if (open) interface.accent else interface.control);
-        u.label(.{ .x = x + @divTrunc(text, 2), .y = y, .w = own.w, .h = h }, name, interface.text_color);
+        u.label(.{ .x = x + @divTrunc(text, 2), .y = y, .w = own.w, .h = h }, name, if (open) interface.on_accent else interface.text_color);
         const under = [2]i32{ x, r.y + r.h };
         if (hover and u.input.pressed) {
             if (open) shell.menu = .none else shell.open(menu, under);
-        } else if (hover and !open and shell.menu != .none and shell.menu != .search and shell.menu != .context) {
+        } else if (hover and !open and shell.menu != .none and shell.menu != .search and shell.menu != .context and shell.menu != .settings and shell.menu != .welcome and shell.menu != .ring) {
             // Con uno abierto, basta pasar por encima del siguiente.
             shell.open(menu, under);
         }
@@ -301,7 +341,7 @@ export fn edilpir_top_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menus
     // Lo de la derecha se coloca primero: lo que sobra decide si los modos llevan nombre.
     const w = h + 4;
     var right = r.x + r.w - g.gap;
-    for ([_]menus.Command{ menus.live, menus.denoise, menus.timeline, menus.nodes, menus.split, .{}, menus.change[1], menus.change[0] }) |c| {
+    for ([_]menus.Command{ menus.play, menus.script, .{}, menus.denoise, menus.split, .{}, menus.nodes, menus.shelf, menus.timeline, .{}, menus.change[1], menus.change[0] }) |c| {
         if (c.name.len == 0) {
             right -= text;
             continue;
@@ -349,7 +389,7 @@ const Tools = struct {
         for (list, 0..) |c, i| if (t.button(c, @intFromEnum(t.shell.handle) == i)) {
             t.shell.handle = @enumFromInt(i);
         };
-        t.all(&.{menus.box});
+        t.all(&.{ menus.box, menus.magnet });
         t.gap();
     }
 };
@@ -445,7 +485,7 @@ const Status = extern struct {
             if (x + all > r.x + r.w and x > r.x) return;
             if (cut != null) u.canvas.round(.{ .x = x, .y = r.y + 3, .w = w + pad * 2, .h = r.h - 6 }, u.corner(), interface.control);
             u.label(.{ .x = x + pad, .y = r.y, .w = @min(w + pad, r.x + r.w - x), .h = r.h }, key, interface.text_color);
-            u.label(.{ .x = x + w + pad * 3, .y = r.y, .w = @min(all, r.x + r.w - x - w - pad * 3), .h = r.h }, use, dim);
+            u.label(.{ .x = x + w + pad * 3, .y = r.y, .w = @min(all, r.x + r.w - x - w - pad * 3), .h = r.h }, use, interface.dim);
             x += all + pad;
         }
     }
@@ -478,7 +518,7 @@ const Status = extern struct {
                     "Clic en la malla: empezar un hueso, en mitad de su grosor · Clic en una articulación: elegirla · 2: posturas · Tab: salir",
             },
             .edit => "1/2/3: vértices, aristas, caras · Mayús + clic: sumar · Ctrl + arrastrar: recuadro · E: extruir · I: insertar · B: biselar · K: bucle · L: cuchillo · Tab: salir",
-            else => if (g.side) "Arrastrar: desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F: encuadrar · F3: buscar · Q: una sola vista" else "Arrastrar: girar · Derecho: menú, o desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F3: buscar · Tab: editar malla · V: render",
+            else => if (g.side) "Arrastrar: desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F: encuadrar · F3: buscar · Q: una sola vista" else "Arrastrar: girar · Derecho: menú, o desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · W: menú rápido · F3: buscar · Tab: editar malla · Z: cómo se ve · V: render",
         };
     }
 
@@ -500,7 +540,7 @@ const Status = extern struct {
             switch (tool) {
                 4 => print(&extra, "Rueda: segmentos ({d})", .{s.segments}),
                 3 => "Crece hacia la derecha",
-                else => "X/Y/Z: eje",
+                else => "X/Y/Z: eje · Ctrl: a pasos exactos",
             },
         });
     }
@@ -526,13 +566,13 @@ pub fn print(room: []u8, comptime format: []const u8, args: anytype) []const u8 
 }
 
 export fn edilpir_status_bar(u: *Ui, r: *const Rect, g: *const Given, s: *const Status) void {
-    u.canvas.fill(r.*, interface.back);
+    u.canvas.fill(r.*, interface.window);
     const inset = g.gap * 2;
     var room: [256]u8 = undefined;
     const state = s.state(&room);
     const w = u.font.width(state);
     const x = r.x + r.w - w - inset;
-    u.label(.{ .x = x, .y = r.y, .w = w + inset, .h = r.h }, state, dim);
+    u.label(.{ .x = x, .y = r.y, .w = w + inset, .h = r.h }, state, interface.dim);
     var other: [256]u8 = undefined;
     const message = s.message.slice();
     const place: Rect = .{ .x = r.x + inset, .y = r.y, .w = x - r.x - inset * 2, .h = r.h };

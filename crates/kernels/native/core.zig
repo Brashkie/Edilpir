@@ -21,6 +21,7 @@ comptime {
     _ = @import("graph.zig");
     _ = @import("geometry.zig");
     _ = @import("gizmo.zig");
+    _ = @import("glow.zig");
     _ = @import("menus.zig");
     _ = @import("bars.zig");
     _ = @import("bvh.zig");
@@ -34,6 +35,9 @@ comptime {
     _ = @import("skeleton.zig");
     _ = @import("bind.zig");
     _ = @import("side.zig");
+    _ = @import("shelf.zig");
+    _ = @import("code.zig");
+    _ = @import("library.zig");
     _ = @import("montage.zig");
     _ = @import("physics.zig");
     _ = @import("skin.zig");
@@ -50,4 +54,6 @@ comptime {
     _ = @import("ui.zig");
     _ = @import("unique.zig");
     _ = @import("view.zig");
+    _ = @import("walk.zig");
+    _ = @import("gait.zig");
 }

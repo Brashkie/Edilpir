@@ -739,7 +739,7 @@ impl Writer {
     /// Atributos e índices de una malla. Cada esquina con otra UV es otro vértice.
     /// `weights`, si no está vacío, son los huesos de cada vértice.
     fn mesh(&mut self, mesh: &Mesh, smooth: bool, weights: &[Weight]) -> (Json, Json) {
-        let normals = if smooth { mesh.vertex_normals() } else { Vec::new() };
+        let normals: &[Vec3] = if smooth { mesh.vertex_normals() } else { &[] };
         let corners = mesh.triangles().as_flattened();
         let uv = |i: usize| mesh.uvs().map_or([0.0; 2], |uvs| uvs.as_flattened()[i]);
         let key = |(i, &v): (usize, &u32)| {

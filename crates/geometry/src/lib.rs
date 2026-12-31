@@ -25,7 +25,7 @@ pub use edilpir_kernels::shatter::{BreakKind, Breaking};
 
 use edilpir_kernels::geometry::{self as native, Input, Op, Output};
 use edilpir_math::Vec3;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const VALID: &str = "índices válidos y memoria suficiente";
 
@@ -46,6 +46,7 @@ pub struct Mesh {
     /// Por triángulo, las de sus tres esquinas.
     uvs: Option<Arc<Vec<[Uv; 3]>>>,
     bounds: Option<(Vec3, Vec3)>,
+    smooth: Smooth,
 }
 
 impl Mesh {
@@ -56,7 +57,7 @@ impl Mesh {
             ..Default::default()
         };
         let bounds = bounds(&native::run(&input)?, &positions);
-        Ok(Mesh { positions, triangles: triangles.into(), faces: None, uvs: None, bounds })
+        Ok(Mesh { positions, triangles: triangles.into(), faces: None, uvs: None, bounds, smooth: Smooth::default() })
     }
 
     /// Triángulos con UV.
@@ -108,13 +109,14 @@ impl Mesh {
             uvs: (!uvs.is_empty()).then(|| uvs.to_vec().into()),
             positions,
             triangles: triangles.into(),
+            smooth: Smooth::default(),
         }
     }
 
     /// La misma malla con los vértices en otro sitio; lo demás se comparte.
     fn placed(&self, positions: Vec<Vec3>, output: &Output) -> Mesh {
         let (faces, uvs) = (self.faces.clone(), self.uvs.clone());
-        Mesh { bounds: bounds(output, &positions), triangles: self.triangles.clone(), positions, faces, uvs }
+        Mesh { bounds: bounds(output, &positions), triangles: self.triangles.clone(), positions, faces, uvs, smooth: Smooth::default() }
     }
 
     /// Malla nueva que devuelve una operación.
@@ -138,7 +140,7 @@ impl Mesh {
 
     /// La misma malla con cada triángulo como una cara y sin UV.
     pub fn as_triangles(&self) -> Mesh {
-        Mesh { positions: self.positions.clone(), triangles: self.triangles.clone(), faces: None, uvs: None, bounds: self.bounds }
+        Mesh { positions: self.positions.clone(), triangles: self.triangles.clone(), faces: None, uvs: None, bounds: self.bounds, smooth: Smooth::default() }
     }
 
     /// UV por triángulo, si las hay.
@@ -184,7 +186,7 @@ impl Mesh {
             .map_err(|i| format!("el vértice {i} no es finito"))?
             .map(|(lo, hi)| (Vec3::from_array(lo), Vec3::from_array(hi)));
         let (triangles, faces) = (self.triangles.clone(), self.faces.clone());
-        Ok(Mesh { positions, triangles, faces, uvs: self.uvs.clone(), bounds })
+        Ok(Mesh { positions, triangles, faces, uvs: self.uvs.clone(), bounds, smooth: Smooth::default() })
     }
 
     pub fn positions(&self) -> &[Vec3] {
@@ -220,16 +222,30 @@ impl Mesh {
         self.positions.len() * 12 + triangles + faces + uvs
     }
 
-    /// Normales por vértice, ponderadas por el área de cada cara.
-    pub fn vertex_normals(&self) -> Vec<Vec3> {
-        let mut normals = vec![Vec3::ZERO; self.positions.len()];
-        native::vertex_normals(Vec3::arrays(&self.positions), &self.triangles, Vec3::arrays_mut(&mut normals));
-        normals
+    /// Normales por vértice, ponderadas por el área de cada cara. Se calculan la primera vez
+    /// que se piden.
+    pub fn vertex_normals(&self) -> &[Vec3] {
+        self.smooth.0.get_or_init(|| {
+            let mut normals = vec![Vec3::ZERO; self.positions.len()];
+            native::vertex_normals(Vec3::arrays(&self.positions), &self.triangles, Vec3::arrays_mut(&mut normals));
+            normals
+        })
     }
 
     /// Caja envolvente (mínimo, máximo), o `None` si no hay vértices.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.bounds
+    }
+}
+
+/// Las normales, si ya se han pedido. Salen de lo demás: no cuentan para saber si dos mallas
+/// son iguales.
+#[derive(Clone, Debug, Default)]
+struct Smooth(OnceLock<Vec<Vec3>>);
+
+impl PartialEq for Smooth {
+    fn eq(&self, _: &Smooth) -> bool {
+        true
     }
 }
 

@@ -5,11 +5,13 @@
 //! historial. Las estructuras coinciden con las de `crates/app/src/editor/panels.rs`.
 
 const std = @import("std");
+const memory = @import("memory.zig");
 const interface = @import("ui.zig");
 const bars = @import("bars.zig");
 const document = @import("scene.zig");
 const view = @import("view.zig");
 const menus = @import("menus.zig");
+const shelf = @import("shelf.zig");
 const Ui = interface.Ui;
 const Rect = interface.Rect;
 const Rows = bars.Rows;
@@ -27,7 +29,6 @@ const Knot = @import("knots.zig").Knot;
 const Lens = @import("lens.zig").Lens;
 const shatter = @import("shatter.zig");
 const Breaking = shatter.Breaking;
-const dim = interface.dim;
 const lossy = std.math.lossyCast;
 const none = bars.none;
 const print = bars.print;
@@ -46,7 +47,7 @@ const axes = [3][]const u8{ "X", "Y", "Z" };
 
 // ------------------------------------------------------------- lo que coincide
 
-const Page = enum(u32) { object, material, modifiers, clones, hair, particles, physics, world };
+const Page = enum(u32) { object, material, modifiers, clones, hair, particles, physics, play, world };
 
 /// Lo que recuerda el panel.
 const State = extern struct {
@@ -73,7 +74,71 @@ const State = extern struct {
     held: bool,
     /// Punto elegido de una curva, o `none`.
     knot: u32,
+    /// Los que tienen plegados a sus hijos, con uno de más; cero es un sitio libre.
+    folded: [32]u32,
+    /// El que se arrastra por la lista, con uno de más, y dónde se agarró.
+    grabbed: u32,
+    grabbed_at: [2]i32,
+
+    fn isFolded(s: *const State, id: u32) bool {
+        return std.mem.indexOfScalar(u32, &s.folded, id + 1) != null;
+    }
+
+    fn fold(s: *State, id: u32) void {
+        if (std.mem.indexOfScalar(u32, &s.folded, id + 1)) |i| {
+            s.folded[i] = 0;
+        } else {
+            // Si no caben más, se despliega el más antiguo.
+            const i = std.mem.indexOfScalar(u32, &s.folded, 0) orelse blk: {
+                std.mem.copyForwards(u32, s.folded[0..31], s.folded[1..]);
+                break :blk 31;
+            };
+            s.folded[i] = id + 1;
+        }
+    }
 };
+
+/// Una fila de la lista de objetos: cuál es, a cuántos pasos está de la raíz y si tiene hijos.
+const Leaf = struct { index: u32, depth: u32 = 0, kids: bool = false };
+
+/// Los objetos en orden de árbol, sin lo plegado. Nulo si nadie depende de nadie.
+fn tree(scene: anytype, state: *const State) ?[]Leaf {
+    const all = scene.objects.slice();
+    for (all) |o| {
+        if (o.family.parent != none) break;
+    } else return null;
+    const a = memory.a;
+    // Por objeto, su primer hijo y su siguiente hermano.
+    const links = memory.must(a.alloc([2]u32, all.len));
+    defer a.free(links);
+    @memset(links, .{ none, none });
+    var root: u32 = none;
+    var i = all.len;
+    while (i > 0) {
+        i -= 1;
+        const first = if (scene.above(i)) |up| &links[up][0] else &root;
+        links[i][1] = first.*;
+        first.* = @intCast(i);
+    }
+    var out: std.ArrayListUnmanaged(Leaf) = .empty;
+    memory.must(out.ensureTotalCapacity(a, all.len));
+    // Cada nivel, por dónde va.
+    var way: std.ArrayListUnmanaged(u32) = .empty;
+    defer way.deinit(a);
+    memory.must(way.append(a, root));
+    while (way.items.len > 0) {
+        const at = way.items[way.items.len - 1];
+        if (at == none) {
+            _ = way.pop();
+            continue;
+        }
+        const child, const next = links[at];
+        way.items[way.items.len - 1] = next;
+        out.appendAssumeCapacity(.{ .index = at, .depth = @intCast(way.items.len - 1), .kids = child != none });
+        if (child != none and !state.isFolded(all[at].id)) memory.must(way.append(a, child));
+    }
+    return memory.must(out.toOwnedSlice(a));
+}
 
 /// Partes de las páginas que se pueden plegar.
 const Section = enum(u6) {
@@ -125,9 +190,13 @@ const Section = enum(u6) {
     ride,
     living,
     weather,
+    role,
+    script,
 
     fn words(s: Section) []const u8 {
         return switch (s) {
+            .role => "Al jugar",
+            .script => "Script",
             .place => "Transformación",
             .look => "Aspecto",
             .surface => "Superficie",
@@ -211,6 +280,9 @@ const Known = extern struct {
     /// La imagen y sus reducciones, si se usa.
     levels: ?[*]const Level,
     level_count: usize,
+    /// Una bola con el material de lo elegido, y lo que mide de lado.
+    ball: ?[*]const u32,
+    ball_side: i32,
 };
 
 const Level = extern struct { width: usize, height: usize, pixels: [*]const u32 };
@@ -231,6 +303,7 @@ const Edit = extern struct {
     transform: [9]f32 = @splat(0),
     material: document.Material = std.mem.zeroes(document.Material),
     physics: document.Physics = std.mem.zeroes(document.Physics),
+    role: document.Role = .{},
 
     modify: bool = false,
     modifiers: document.Modifiers = std.mem.zeroes(document.Modifiers),
@@ -353,7 +426,7 @@ const Panel = struct {
     edit: *Edit,
 
     fn title(p: *Panel, words: []const u8) void {
-        p.u.label(p.rows.next(), words, dim);
+        p.u.label(p.rows.next(), words, interface.dim);
     }
     fn button(p: *Panel, name: []const u8, on: bool) bool {
         return p.u.button(p.rows.next(), name, on);
@@ -403,7 +476,6 @@ const Panel = struct {
     fn list(p: *Panel, r: Rect) void {
         const u = p.u;
         const all = p.g.document.scene.objects.slice();
-        const chosen = p.g.document.history.selection.items;
         const text: i32 = @intCast(u.font.height);
         const step = p.rows.h + 1;
         var room: [64]u8 = undefined;
@@ -413,18 +485,43 @@ const Panel = struct {
         else
             print(&room, "{d} de {d} elegidos", .{ p.known.selected, all.len });
         const w = u.font.width(count);
-        u.label(.{ .x = r.x + 4, .y = r.y, .w = r.w - w - 12, .h = top.h }, "Escena", interface.text_color);
-        u.label(.{ .x = @max(r.x + r.w - w - 4, r.x), .y = r.y, .w = w + 4, .h = top.h }, count, dim);
+        // El título es también donde se busca.
+        const field: Rect = .{ .x = r.x, .y = r.y, .w = @max(r.w - w - 12, 0), .h = top.h };
+        u.note("Buscar un objeto", field);
+        p.shell.explain(u, field, "Buscar un objeto por su nombre", "", true);
+        const part = p.shell.filter.slice();
+        if (p.shell.filtering or part.len > 0) {
+            u.entry(field, part, "Nombre");
+            const clear: Rect = .{ .x = field.x + field.w - field.h, .y = field.y, .w = field.h, .h = field.h };
+            if (u.picture(clear.inset(2), .close, "Dejar de buscar", false)) {
+                p.shell.filter = .{};
+                p.shell.filtering = false;
+            }
+        } else {
+            const over = u.hot(field);
+            if (over) u.canvas.round(field, u.corner(), interface.control);
+            u.canvas.icon(.search, .{ .x = r.x + 4, .y = r.y + @divTrunc(top.h - text, 2) + 1, .w = text - 2, .h = text - 2 }, interface.dim);
+            u.label(.{ .x = r.x + text + 8, .y = r.y, .w = field.w - text - 8, .h = top.h }, "Escena", interface.text_color);
+            if (over and u.input.pressed) p.shell.filtering = true;
+        }
+        if (part.len > 0) return p.found(r, top, part);
+        u.label(.{ .x = @max(r.x + r.w - w - 4, r.x), .y = r.y, .w = w + 4, .h = top.h }, count, interface.dim);
 
         const box: Rect = .{ .x = r.x, .y = r.y + top.h + 1, .w = r.w, .h = @max(r.h - top.h - 1, 0) };
-        u.canvas.round(box, u.corner(), interface.back);
+        u.canvas.card(box, u.corner(), interface.back, interface.outline);
+        const rows = tree(&p.g.document.scene, p.state);
+        defer if (rows) |x| memory.a.free(x);
+        const lines = if (rows) |x| x.len else all.len;
         const seen: usize = @intCast(@max(@divTrunc(box.h - 2, step), 1));
-        const most = all.len -| seen;
+        const most = lines -| seen;
         const active = document.edilpir_document_active(p.g.document);
         if (active != p.state.last or p.shell.naming != none and p.shell.naming != p.state.named) {
             // Lo que se acaba de elegir en la vista tiene que verse en la lista.
             const wanted = if (p.shell.naming != none) p.shell.naming else active;
-            if (p.g.document.scene.find(wanted)) |i| {
+            if (p.g.document.scene.find(wanted)) |object| {
+                const i = if (rows) |x| for (x, 0..) |leaf, i| {
+                    if (leaf.index == object) break i;
+                } else p.state.scroll else object;
                 if (i < p.state.scroll) p.state.scroll = @intCast(i);
                 if (i >= p.state.scroll + seen) p.state.scroll = @intCast(i + 1 - seen);
             }
@@ -441,46 +538,140 @@ const Panel = struct {
         const first = p.state.scroll;
         // La barra lleva la cuenta con decimales para no perder los arrastres cortos.
         const exact = if (@round(p.state.exact) == @as(f32, @floatFromInt(first))) p.state.exact else @as(f32, @floatFromInt(first));
-        p.state.exact = u.scroll(.{ .x = box.x + box.w - bar, .y = box.y + 1, .w = bar, .h = box.h - 2 }, exact, @floatFromInt(seen), @floatFromInt(all.len));
+        p.state.exact = u.scroll(.{ .x = box.x + box.w - bar, .y = box.y + 1, .w = bar, .h = box.h - 2 }, exact, @floatFromInt(seen), @floatFromInt(lines));
         p.state.scroll = @min(lossy(u32, @round(p.state.exact)), lossy(u32, most));
 
+        const rest: Rect = .{ .x = box.x + 1, .y = box.y + 1, .w = box.w - bar - 2, .h = box.h - 2 };
+        for (first..@min(first + seen, lines), 0..) |i, line| {
+            const leaf: Leaf = if (rows) |x| x[i] else .{ .index = @intCast(i) };
+            p.item(all[leaf.index], leaf, .{ .x = rest.x, .y = rest.y + @as(i32, @intCast(line)) * step, .w = rest.w, .h = step }, i, active);
+        }
+
+        // Arrastrar una fila a otra la cuelga de ella; a lo vacío, la suelta.
+        const next = u.next;
+        defer u.next = next;
+        u.next = .{ .scope = 1 << 46 };
+        const using = u.hold(rest);
+        const mouse = u.input.mouse;
+        const own = p.state.grabbed -% 1;
+        if (!using or p.state.grabbed == 0) {
+            p.state.grabbed = 0;
+            return;
+        }
+        const from = p.state.grabbed_at;
+        if (@abs(mouse[0] - from[0]) + @abs(mouse[1] - from[1]) < 8) return;
+        const line: usize = @intCast(@max(@divFloor(mouse[1] - rest.y, step), 0));
+        if (u.over(rest)) {
+            const i = first + line;
+            if (i < lines) {
+                const target = all[if (rows) |x| x[i].index else i];
+                if (target.id != own) {
+                    const row: Rect = .{ .x = rest.x, .y = rest.y + @as(i32, @intCast(line)) * step, .w = rest.w, .h = step };
+                    for ([_]Rect{
+                        .{ .x = row.x, .y = row.y, .w = row.w, .h = 2 },
+                        .{ .x = row.x, .y = row.y + row.h - 2, .w = row.w, .h = 2 },
+                        .{ .x = row.x, .y = row.y, .w = 2, .h = row.h },
+                        .{ .x = row.x + row.w - 2, .y = row.y, .w = 2, .h = row.h },
+                    }) |edge| u.canvas.fill(edge, interface.accent);
+                    if (u.input.released) p.edit.act.ask(.adopt, target.id);
+                }
+            } else if (u.input.released) p.edit.act.ask(.release, 0);
+        }
+        const o = all[p.g.document.scene.find(own) orelse return];
+        const name = o.name.slice();
+        const tag: Rect = .{ .x = mouse[0] + 12, .y = mouse[1] + 4, .w = u.font.width(name) + 12, .h = step };
+        u.canvas.card(tag, u.corner(), interface.popup, interface.accent);
+        u.label(.{ .x = tag.x + 6, .y = tag.y, .w = tag.w, .h = tag.h }, name, interface.text_color);
+    }
+
+    /// Los objetos con ese trozo en su nombre.
+    fn found(p: *Panel, r: Rect, top: Rect, part: []const u8) void {
+        const u = p.u;
+        const step = p.rows.h + 1;
+        const box: Rect = .{ .x = r.x, .y = r.y + top.h + 1, .w = r.w, .h = @max(r.h - top.h - 1, 0) };
+        u.canvas.card(box, u.corner(), interface.back, interface.outline);
+        const active = document.edilpir_document_active(p.g.document);
         var y = box.y + 1;
-        for (all[first..@min(first + seen, all.len)], first..) |o, i| {
-            const row: Rect = .{ .x = box.x + 1, .y = y, .w = box.w - bar - 2, .h = step };
+        for (p.g.document.scene.objects.slice(), 0..) |o, i| {
+            if (!menus.has(o.name.slice(), part)) continue;
+            if (y + step > box.y + box.h) return;
+            p.item(o, .{ .index = @intCast(i) }, .{ .x = box.x + 1, .y = y, .w = box.w - 2, .h = step }, i, active);
             y += step;
-            const on = std.mem.indexOfScalar(u32, chosen, o.id) != null;
+        }
+        if (y == box.y + 1) u.label(.{ .x = box.x + 6, .y = y, .w = box.w - 8, .h = step }, "Ninguno se llama así", interface.dim);
+    }
+
+    /// Una fila de la lista.
+    fn item(p: *Panel, o: *const Object, leaf: Leaf, row: Rect, line: usize, active: u32) void {
+        const i = leaf.index;
+        const u = p.u;
+        const text: i32 = @intCast(u.font.height);
+        const step = row.h;
+        {
+            const on = std.mem.indexOfScalar(u32, p.g.document.history.selection.items, o.id) != null;
             const eye: Rect = .{ .x = row.x + row.w - step, .y = row.y, .w = step, .h = step };
             const hover = u.hot(row);
-            const color: u32 = if (on) (if (o.id == active) interface.accent else darker(interface.accent)) else if (hover) interface.control else if (i % 2 == 1) 0x23252A else interface.back;
+            const color: u32 = if (on) (if (o.id == active) interface.accent else interface.tinted) else if (hover) interface.control else if (line % 2 == 1) interface.stripe else interface.back;
             u.canvas.round(row, u.corner(), color);
-            const ink: u32 = if (o.hidden) dim else interface.text_color;
-            const icon: interface.Icon = if (o.bones.len > 0) .bone else if (o.clones.len > 0) .clones else if (o.letters.len > 0) .letter else if (o.curve.len > 0) .curve else if (o.material.emission > 0) .light else if (o.physics.kind != 0) .physics else .cube;
-            u.canvas.icon(icon, .{ .x = row.x + 4, .y = row.y + @divTrunc(step - text, 2) + 1, .w = text - 2, .h = text - 2 }, ink);
-            const name: Rect = .{ .x = row.x + text + 6, .y = row.y, .w = row.w - text - step - 8, .h = step };
+            const ink: u32 = if (o.hidden) interface.dim else if (on) interface.on_accent else interface.text_color;
+            // Cada nivel se mete un poco más; con muchos, dejan de meterse para que quepa el nombre.
+            const inner = @divTrunc(text * 3, 4);
+            var x = row.x + @min(@as(i32, @intCast(leaf.depth)) * inner, @divTrunc(row.w, 3));
+            for (0..leaf.depth) |k| {
+                const at = row.x + @as(i32, @intCast(k)) * inner + @divTrunc(text, 2) + 2;
+                if (at < x) u.canvas.fill(.{ .x = at, .y = row.y, .w = 1, .h = step }, interface.outline);
+            }
+            if (leaf.kids or leaf.depth > 0) {
+                const arrow: Rect = .{ .x = x, .y = row.y, .w = inner + 2, .h = step };
+                if (leaf.kids) {
+                    var branch: [32]u8 = undefined;
+                    const closed = p.state.isFolded(o.id);
+                    u.note(print(&branch, "rama {d}", .{i}), arrow);
+                    u.canvas.icon(if (closed) .right else .down, .{ .x = x + 2, .y = row.y + @divTrunc(step - text, 2) + 3, .w = text - 5, .h = text - 5 }, ink);
+                    if (u.hot(arrow) and u.input.pressed) {
+                        p.state.fold(o.id);
+                        return;
+                    }
+                }
+                x += inner;
+            }
+            const icon: interface.Icon = if (leaf.kids and document.isHollow(o)) .folder else if (o.bones.len > 0) .bone else if (o.clones.len > 0) .clones else if (o.letters.len > 0) .letter else if (o.curve.len > 0) .curve else if (o.material.emission > 0) .light else if (o.physics.kind != 0) .physics else .cube;
+            const tint: u32 = if (o.hidden or on) ink else switch (icon) {
+                .folder => 0xB9C0CC,
+                .light => 0xF2C14E,
+                .bone => 0xC9A7F0,
+                .clones, .curve, .letter => 0x7FC8A9,
+                .physics => 0xE58A6B,
+                else => 0xE09A4A,
+            };
+            u.canvas.icon(icon, .{ .x = x + 4, .y = row.y + @divTrunc(step - text, 2) + 1, .w = text - 2, .h = text - 2 }, tint);
+            const name: Rect = .{ .x = x + text + 6, .y = row.y, .w = row.x + row.w - x - text - step - 8, .h = step };
             var tag: [48]u8 = undefined;
             u.note(print(&tag, "objeto {d}", .{i}), name);
             if (p.shell.naming == o.id) {
                 u.entry(name, p.shell.words.slice(), "Nombre");
                 p.shell.pointer = 3;
-                continue;
+                return;
             }
             u.label(name, o.name.slice(), ink);
-            if (o.hidden or hover) {
+            {
                 u.note(print(&tag, "ojo {d}", .{i}), eye);
                 p.shell.explain(u, eye, if (o.hidden) "Mostrar" else "Ocultar", "", true);
-                u.canvas.icon(if (o.hidden) .eye_off else .eye, eye.inset(@divTrunc(step - text + 2, 2)), if (u.hot(eye)) 0xFFFFFF else ink);
+                u.canvas.icon(if (o.hidden) .eye_off else .eye, eye.inset(@divTrunc(step - text + 2, 2)), if (u.hot(eye) or on) ink else interface.dim);
                 if (u.hot(eye) and u.input.pressed) {
                     p.edit.act.ask(.show, o.id);
-                    continue;
+                    return;
                 }
             }
-            if (!hover or !u.input.pressed) continue;
+            if (!hover or !u.input.pressed) return;
             if (u.input.twice and !u.input.fine) {
                 p.edit.act.ask(.rename, o.id);
             } else {
                 p.edit.pick = true;
                 p.edit.add = u.input.fine;
                 p.edit.picked = o.id;
+                p.state.grabbed = o.id + 1;
+                p.state.grabbed_at = u.input.mouse;
             }
         }
     }
@@ -496,7 +687,7 @@ const Panel = struct {
             .comb => .{ "Pincel", .brush },
         };
         var r: Rect = .{ .x = x, .y = top, .w = side, .h = side };
-        for ([_]First{ first, .{ "Material", .material }, .{ "Modificadores", .wrench }, .{ "Clones", .clones }, .{ "Pelo", .hair }, .{ "Partículas", .particles }, .{ "Física", .physics }, .{ "Mundo y cámara", .world } }, 0..) |t, i| {
+        for ([_]First{ first, .{ "Material", .material }, .{ "Modificadores", .wrench }, .{ "Clones", .clones }, .{ "Pelo", .hair }, .{ "Partículas", .particles }, .{ "Física", .physics }, .{ "Juego", .pad }, .{ "Mundo y cámara", .world } }, 0..) |t, i| {
             p.shell.explain(p.u, r, t[0], "", true);
             if (p.u.picture(r, t[1], t[0], @intFromEnum(p.state.page) == i) and @intFromEnum(p.state.page) != i) {
                 p.state.page = @enumFromInt(i);
@@ -517,9 +708,9 @@ const Panel = struct {
         const hover = u.hot(r);
         if (hover and u.input.pressed) p.state.closed ^= bit;
         const open = p.state.closed & bit == 0;
-        u.canvas.round(r, u.corner(), if (hover) interface.control else interface.header);
+        u.canvas.round(r, u.corner(), if (hover) interface.hovered else interface.header);
         const text: i32 = @intCast(u.font.height);
-        u.canvas.icon(if (open) .down else .right, .{ .x = r.x + 4, .y = r.y + @divTrunc(r.h - text, 2) + 2, .w = text - 4, .h = text - 4 }, dim);
+        u.canvas.icon(if (open) .down else .right, .{ .x = r.x + 4, .y = r.y + @divTrunc(r.h - text, 2) + 2, .w = text - 4, .h = text - 4 }, interface.dim);
         u.label(.{ .x = r.x + text + 5, .y = r.y, .w = r.w - text - 5, .h = r.h }, name, interface.text_color);
         return open;
     }
@@ -765,7 +956,7 @@ const Panel = struct {
             }
         }
         if (p.section(.look)) {
-            changed = p.flip("Normales suaves (render)", &e.smooth) or changed;
+            changed = p.flip("Normales suaves", &e.smooth) or changed;
             if (p.button("Oculto", o.hidden)) e.act.ask(.show, o.id);
             var room: [80]u8 = undefined;
             p.title(print(&room, "{d} vértices · {d} triángulos", .{ p.known.vertices, p.known.shown }));
@@ -780,6 +971,22 @@ const Panel = struct {
         const act = &p.edit.act;
         const colors = [2]f32{ 0, 1 };
         var changed = false;
+        if (p.known.ball) |pixels| {
+            // A su lado, lo que se hace con el material entero.
+            const side = p.known.ball_side;
+            const top = p.rows.y;
+            const box: Rect = .{ .x = p.rows.x, .y = top, .w = p.rows.w, .h = side + p.rows.gap };
+            p.u.canvas.card(box, p.u.corner() + 1, interface.back, interface.outline);
+            shelf.ball(p.u.canvas, pixels, side, box.x + p.rows.gap, top + @divTrunc(p.rows.gap, 2));
+            const left = box.x + side + p.rows.gap * 3;
+            const w = box.x + box.w - left - p.rows.gap * 2;
+            if (w > p.rows.h * 3) {
+                const y = top + @divTrunc(box.h - p.rows.step * 2, 2);
+                if (p.u.button(.{ .x = left, .y = y, .w = w, .h = p.rows.h }, "Biblioteca", p.g.shelf)) act.ask(.shelf, 0);
+                if (p.u.button(.{ .x = left, .y = y + p.rows.step, .w = w, .h = p.rows.h }, "Nodos", p.g.nodes == 1)) act.ask(.nodes, 0);
+            }
+            p.rows.y += box.h + p.rows.gap;
+        }
         if (p.section(.surface)) changed = p.surface(m, colors);
         if (p.section(.pattern)) changed = p.pattern(o, m, act, colors) or changed;
         if (p.section(.maps)) changed = p.pictures(o, m, act) or changed;
@@ -812,7 +1019,7 @@ const Panel = struct {
 
     fn surface(p: *Panel, m: *document.Material, colors: [2]f32) bool {
         const line = p.rows.next();
-        p.u.label(line, "Color", dim);
+        p.u.label(line, "Color", interface.dim);
         var swatch: u32 = 0;
         for (m.color) |c| swatch = swatch << 8 | lossy(u32, @sqrt(std.math.clamp(c, 0, 1)) * 255);
         const third = @divTrunc(line.w, 3);
@@ -844,7 +1051,7 @@ const Panel = struct {
         if (m.pattern != 0 or mapped) {
             changed = p.u.number(p.rows.next(), "Repeticiones", &m.pattern_scale, 0.02, null, false) or changed;
             const cells = p.rows.split(3);
-            p.u.label(cells[0], "Colocar", dim);
+            p.u.label(cells[0], "Colocar", interface.dim);
             if (p.u.button(cells[1], "Por ejes", !m.mapped) and m.mapped) {
                 m.mapped = false;
                 changed = true;
@@ -1135,6 +1342,86 @@ const Panel = struct {
         return false;
     }
 
+    // ---- juego
+
+    /// Lo que hace al jugar, sin programar nada.
+    fn play(p: *Panel, o: *const document.Object) bool {
+        const role = &p.edit.role;
+        var changed = false;
+        if (p.section(.role)) {
+            const names = .{ .{ "Nada", "Gira", "Va y viene" }, .{ "Se recoge", "Trampolín", "Peligro" }, .{ "Meta", "Se atraviesa", "Agua" } };
+            inline for (names, [3]u32{ 0, 3, 6 }) |line, first| {
+                if (p.choice(line.len, line, role.kind -% first)) |k| if (role.kind != first + k) {
+                    role.* = roleOf(first + k);
+                    changed = true;
+                };
+            }
+            p.title(switch (role.kind) {
+                1 => "Da vueltas sin parar",
+                2 => "Lleva encima a quien lo pise",
+                3 => "Desaparece al tocarlo y da puntos",
+                4 => "Lanza hacia arriba a quien lo pise",
+                5 => "Quien lo toca vuelve al principio",
+                6 => "Se gana al llegar hasta él",
+                7 => "Se ve, pero no se choca con él",
+                8 => "Se nada dentro; un plano es un mar",
+                else => "Se choca con él y nada más",
+            });
+            if (role.kind == 1 or role.kind == 2) if (p.choice(3, axes, role.axis)) |i| {
+                changed = changed or role.axis != i;
+                role.axis = i;
+            };
+            changed = switch (role.kind) {
+                1 => p.u.number(p.rows.next(), "Grados por segundo", &role.speed, 1, .{ -3600, 3600 }, false),
+                2 => two: {
+                    const far = p.u.number(p.rows.next(), "Recorrido (m)", &role.amount, 0.02, .{ -1000, 1000 }, false);
+                    break :two p.u.number(p.rows.next(), "Ida y vuelta (s)", &role.speed, 0.02, .{ 0.2, 600 }, false) or far;
+                },
+                3 => p.u.number(p.rows.next(), "Puntos", &role.amount, 0.05, .{ 0, 1000 }, true),
+                4 => p.u.number(p.rows.next(), "Altura (m)", &role.amount, 0.02, .{ 0.1, 100 }, false),
+                else => false,
+            } or changed;
+        }
+        if (p.section(.script)) p.script(o.script.slice());
+        p.ask("Jugar (F5)", .walk, 0);
+        return changed;
+    }
+
+    /// Lo que hace, programado. El texto empieza por la letra de su lenguaje.
+    fn script(p: *Panel, own: []const u8) void {
+        if (own.len > 0) {
+            var room: [64]u8 = undefined;
+            const tongue = switch (own[0]) {
+                'c' => "C",
+                'z' => "Zig",
+                else => "Ensamblador",
+            };
+            p.title(print(&room, "En {s}, {d} líneas", .{ tongue, std.mem.count(u8, own, "\n") + 1 }));
+            p.ask(if (p.g.code) "Cerrar el código" else "Abrir el código", .code, 0);
+            p.ask("Quitar el script", .drop_script, 0);
+            return;
+        }
+        p.title("Lo que quieras, en el lenguaje que quieras");
+        if (p.choice(3, .{ "C", "Zig", "Ensamblador" }, tongue_now)) |i| tongue_now = i;
+        // En ensamblador, el que hay ya gira.
+        const starts = [_][]const u8{ "En blanco", "Girar y latir", "Perseguir al jugador", "Puerta que se abre", "Disparar" };
+        for (starts[0..if (tongue_now == 2) 1 else starts.len], 0..) |name, i| p.ask(name, .write_script, @intCast(i * 4 + tongue_now));
+    }
+
+    /// En qué lenguaje se empieza el próximo.
+    var tongue_now: u32 = 0;
+
+    /// Con valores normales para lo que es. Los mismos que `Role::new`.
+    fn roleOf(kind: u32) document.Role {
+        return switch (kind) {
+            1 => .{ .kind = kind, .speed = 90 },
+            2 => .{ .kind = kind, .axis = 0, .amount = 3, .speed = 4 },
+            3 => .{ .kind = kind, .amount = 1 },
+            4 => .{ .kind = kind, .amount = 3 },
+            else => .{ .kind = kind },
+        };
+    }
+
     // ---- mundo
 
     fn world(p: *Panel) bool {
@@ -1355,6 +1642,7 @@ const Panel = struct {
         e.smooth = o.smooth;
         e.material = o.material;
         e.physics = o.physics;
+        e.role = o.role;
         e.modifiers = o.modifiers;
         p.title(o.name.slice());
         if (which == .object) switch (p.g.mode) {
@@ -1376,7 +1664,7 @@ const Panel = struct {
                 return p.skeleton(o, brush, joints);
             },
         };
-        p.scope((@as(u64, id) + 1) * 8 + @intFromEnum(which));
+        p.scope((@as(u64, id) + 1) * 16 + @intFromEnum(which));
         switch (which) {
             .object => {
                 p.written(o);
@@ -1389,6 +1677,7 @@ const Panel = struct {
             .hair => p.strands(o),
             .particles => p.particles(o),
             .physics => e.object = p.physics(o),
+            .play => e.object = p.play(o),
             .world => unreachable,
         }
     }
@@ -1440,10 +1729,6 @@ export fn edilpir_spread_curve(old: *const Curve, new: *const Curve, to: *Curve)
     spread(Curve, old.*, new.*, to);
 }
 
-fn darker(color: u32) u32 {
-    return (color >> 1 & 0x7F7F7F) + (color >> 3 & 0x1F1F1F);
-}
-
 export fn edilpir_side_panel(u: *Ui, r: *const Rect, g: *const Given, known: *const Known, shell: *menus.Shell, state: *State, brush: *bars.Brush, joints: *bars.Joints, edit: *Edit) void {
     edit.* = .{ .world = g.document.scene.world };
     state.map.rect = std.mem.zeroes(Rect);
@@ -1472,7 +1757,7 @@ export fn edilpir_side_panel(u: *Ui, r: *const Rect, g: *const Given, known: *co
         state.list = std.math.clamp(state.list + u.input.drag[1] / em, 3, 60);
         shell.pointer = 2;
     } else if (u.hot(between)) shell.pointer = 2;
-    u.canvas.fill(.{ .x = r.x, .y = between.y + g.gap - 1, .w = r.w, .h = 1 }, interface.outline);
+    u.canvas.fill(.{ .x = r.x, .y = between.y + g.gap - 1, .w = r.w, .h = 1 }, interface.window);
 
     const column = text + g.gap * 2;
     var p: Panel = .{

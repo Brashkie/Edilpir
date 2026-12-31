@@ -11,8 +11,10 @@ const Rect = interface.Rect;
 const Icon = interface.Icon;
 const Order = bars.Order;
 const Given = bars.Given;
+const settings = @import("settings.zig");
+const welcome = @import("welcome.zig");
 
-pub const Menu = enum(u32) { none, file, change, add, act, view, context, search };
+pub const Menu = enum(u32) { none, file, change, add, act, view, context, search, settings, welcome, ring };
 
 /// Lo que se agarra en la vista para transformar.
 pub const Handle = enum(u32) { none, move, rotate, scale };
@@ -39,13 +41,16 @@ pub const Shell = extern struct {
     tip_at: Rect,
     /// Si el aviso va debajo y no al lado.
     tip_below: bool,
+    /// Lo que se busca en la lista de objetos, y si se está escribiendo.
+    filter: interface.Words,
+    filtering: bool,
 
     pub fn open(s: *Shell, menu: Menu, at: [2]i32) void {
         s.menu = menu;
         s.at = at;
         s.fresh = true;
         s.accept = false;
-        s.chosen = 0;
+        s.chosen = if (menu == .ring) bars.none else 0;
         s.step = 0;
         s.words = .{};
     }
@@ -89,7 +94,9 @@ pub const file = [_]Command{
     .{ .name = "Exportar modelo...", .icon = .export_, .order = .export_model },
     .{ .name = "Exportar imagen...", .icon = .image, .order = .export_image, .keys = "F12" },
     .{ .name = "Exportar animación...", .icon = .film, .order = .export_sequence },
+    .{ .name = "Exportar juego...", .icon = .pad, .order = .export_game },
     line,
+    .{ .name = "Pantalla de inicio", .icon = .image, .order = .welcome },
     .{ .name = "Cerrar", .icon = .exit, .order = .close },
 };
 
@@ -97,8 +104,15 @@ pub const change = [_]Command{
     .{ .name = "Deshacer", .icon = .undo, .order = .undo, .keys = "Ctrl Z" },
     .{ .name = "Rehacer", .icon = .redo, .order = .redo, .keys = "Ctrl Y" },
     line,
+    .{ .name = "Copiar", .icon = .copy, .order = .copy, .keys = "Ctrl C" },
+    .{ .name = "Cortar", .order = .cut, .keys = "Ctrl X" },
+    .{ .name = "Pegar", .icon = .file, .order = .paste, .keys = "Ctrl V" },
+    line,
     .{ .name = "Cambiar nombre", .icon = .pencil, .order = .rename, .value = bars.none, .keys = "F2" },
     .{ .name = "Buscar una acción...", .icon = .search, .order = .search, .keys = "F3" },
+    .{ .name = "Menú en círculo", .icon = .all, .order = .ring, .keys = "W" },
+    line,
+    .{ .name = "Preferencias...", .icon = .gear, .order = .settings, .keys = "Ctrl ," },
 };
 
 pub const add = [_]Command{
@@ -123,6 +137,8 @@ pub const transforms = [_]Command{
 };
 pub const box: Command = .{ .name = "Recuadro", .icon = .box, .order = .box, .keys = "C" };
 
+pub const magnet: Command = .{ .name = "Imán: a pasos exactos", .icon = .magnet, .order = .magnet, .keys = "Mayús Tab" };
+
 pub const on_whole = [_]Command{
     .{ .name = "Duplicar", .icon = .copy, .order = .duplicate, .keys = "Mayús D" },
     .{ .name = "Subdividir", .icon = .grid, .order = .subdivide },
@@ -135,6 +151,11 @@ const on_objects = transforms ++ [_]Command{
     on_whole[1],
     .{ .name = "Aplicar escala", .icon = .scale, .order = .apply_scale, .keys = "Ctrl A" },
     .{ .name = "Poner clave", .icon = .key, .order = .insert_key, .keys = "I" },
+    line,
+    .{ .name = "Agrupar", .icon = .folder, .order = .group, .keys = "Ctrl G" },
+    .{ .name = "Colgar del último", .icon = .nodes, .order = .adopt, .value = bars.none, .keys = "Ctrl P" },
+    .{ .name = "Soltar del padre", .order = .release, .keys = "Ctrl Mayús P" },
+    .{ .name = "Elegir también los hijos", .order = .children },
     line,
     .{ .name = "Unir sólidos", .icon = .join, .order = .solid, .value = 0, .keys = "Ctrl +" },
     .{ .name = "Restar sólidos", .icon = .subtract, .order = .solid, .value = 1, .keys = "Ctrl -" },
@@ -236,10 +257,20 @@ pub const modes = [_]Command{
 };
 
 pub const live: Command = .{ .name = "Render en vivo", .icon = .light, .order = .live, .keys = "V" };
+/// Cómo se ve la escena, en el orden de `look.Style` y con el render al final.
+pub const styles = [_]Command{
+    .{ .name = "Alambre", .icon = .world, .order = .style, .value = 2, .keys = "Z" },
+    .{ .name = "Sólido", .icon = .ball, .order = .style, .value = 0, .keys = "Z" },
+    .{ .name = "Materiales con luz", .icon = .material, .order = .style, .value = 1, .keys = "Z" },
+    live,
+};
 pub const denoise: Command = .{ .name = "Quitar ruido", .icon = .clean, .order = .denoise };
 pub const timeline: Command = .{ .name = "Animación", .icon = .film, .order = .timeline };
 pub const nodes: Command = .{ .name = "Nodos del material", .icon = .nodes, .order = .nodes, .value = 0, .keys = "N" };
+pub const shelf: Command = .{ .name = "Biblioteca de materiales", .icon = .shelf, .order = .shelf, .keys = "Mayús M" };
 const composing: Command = .{ .name = "Composición de la imagen", .icon = .nodes, .order = .nodes, .value = 1, .keys = "Mayús N" };
+pub const play: Command = .{ .name = "Jugar", .icon = .play, .order = .walk, .keys = "F5" };
+pub const script: Command = .{ .name = "Código de los scripts", .icon = .code, .order = .code, .keys = "F4" };
 pub const split: Command = .{ .name = "Cuatro vistas", .icon = .panes, .order = .split, .keys = "Q" };
 
 pub const sides = [_]Command{
@@ -250,10 +281,10 @@ pub const sides = [_]Command{
     .{ .name = "Vista superior", .order = .look, .value = 4, .keys = "Num 7" },
     .{ .name = "Vista inferior", .order = .look, .value = 5, .keys = "Ctrl Num 7" },
 };
-const seeing = [_]Command{
-    live,
+const seeing = [_]Command{ play, script } ++ styles ++ [_]Command{
     denoise,
     timeline,
+    shelf,
     nodes,
     composing,
     .{ .name = "Reproducir o parar", .icon = .play, .order = .play, .keys = "Espacio" },
@@ -262,6 +293,39 @@ const seeing = [_]Command{
     .{ .name = "Vista ortográfica", .icon = .cube, .order = .flat, .keys = "Num 5" },
     split,
 } ++ sides;
+
+/// Los menús en círculo: lo que más se usa en cada momento, siempre en el mismo sitio, para
+/// que la mano lo aprenda. El primero va arriba y los demás siguen al reloj.
+const around_whole = [_]Command{
+    transforms[0],
+    transforms[1],
+    transforms[2],
+    on_whole[0],
+    modes[1],
+    .{ .name = "Encuadrar", .icon = .frame, .order = .focus, .keys = "F" },
+    shelf,
+    .{ .name = "Ocultar", .icon = .eye_off, .order = .hide, .keys = "Mayús H" },
+};
+const around_mesh = [_]Command{ modeling[0], modeling[1], modeling[2], modeling[3], elements[2], elements[1], elements[0], modeling[4] };
+const around_clay = brushes ++ [_]Command{details[1]};
+const around_pose = tasks ++ posing;
+const around_bones = tasks ++ building;
+const around_weights = tasks ++ painting;
+
+fn circle(g: *const Given) []const Command {
+    return switch (g.mode) {
+        .object => if (g.document.history.selection.items.len == 0) add[0..7] else &around_whole,
+        .edit => &around_mesh,
+        .sculpt => &around_clay,
+        .comb => &on_hair_ring,
+        .skeleton => switch (g.task) {
+            .build => &around_bones,
+            .pose => &around_pose,
+            .paint => &around_weights,
+        },
+    };
+}
+const on_hair_ring = combs ++ [_]Command{on_hair[on_hair.len - 1]};
 
 /// Lo que se puede hacer con lo elegido.
 fn acting(g: *const Given) []const Command {
@@ -291,7 +355,7 @@ pub fn acts(g: *const Given) []const u8 {
 
 fn listed(menu: Menu, g: *const Given) []const Command {
     return switch (menu) {
-        .none, .search => &.{},
+        .none, .search, .settings, .welcome, .ring => &.{},
         .file => &file,
         .change => &change,
         .add => &add,
@@ -307,6 +371,10 @@ pub fn isOn(c: Command, g: *const Given) bool {
     return switch (c.order) {
         .live => g.live,
         .denoise => g.denoise,
+        .style => !g.live and g.style == c.value,
+        .shelf => g.shelf,
+        .code => g.code,
+        .magnet => g.magnet,
         .timeline => g.timeline,
         .nodes => g.nodes == c.value + 1,
         .box => g.boxing,
@@ -337,7 +405,7 @@ fn plain(letter: u21) u21 {
     };
 }
 
-fn has(words: []const u8, part: []const u8) bool {
+pub fn has(words: []const u8, part: []const u8) bool {
     var from = std.unicode.Utf8View.initUnchecked(words).iterator();
     while (true) {
         var a = from;
@@ -374,10 +442,10 @@ const Popup = struct {
 
     fn frame(p: *Popup, r: Rect) void {
         const c = p.u.canvas;
-        // Una sombra que se va perdiendo.
-        for ([_]i32{ 5, 3, 1 }) |grow| c.shade(.{ .x = r.x - grow, .y = r.y - grow + 3, .w = r.w + grow * 2, .h = r.h + grow * 2 }, 0, 34);
-        c.round(r.inset(-1), p.u.corner() + 1, interface.outline);
-        c.round(r, p.u.corner(), interface.popup);
+        const radius = p.u.corner() + 2;
+        c.shadow(r, p.text);
+        c.round(r.inset(-1), radius + 1, interface.outline);
+        c.card(r, radius, interface.popup, interface.header);
     }
 
     /// Dentro de la ventana, si cabe.
@@ -419,11 +487,12 @@ const Popup = struct {
             const on = isOn(c, p.g);
             const place: Rect = .{ .x = own.x + 5, .y = own.y + @divTrunc(high - p.text, 2), .w = p.text, .h = p.text };
             if (on and !marked) u.canvas.round(place.inset(-2), u.corner(), interface.accent);
-            u.canvas.icon(if (c.icon == .none and on) .dots else c.icon, place, interface.text_color);
+            const ink: u32 = if (marked) interface.on_accent else interface.text_color;
+            u.canvas.icon(if (c.icon == .none and on) .dots else c.icon, place, if (on) interface.on_accent else ink);
             const x = own.x + p.text + 14;
             const wide = u.font.width(c.keys);
-            u.label(.{ .x = x, .y = own.y, .w = own.x + own.w - x - wide - 12, .h = high }, c.name, interface.text_color);
-            u.label(.{ .x = own.x + own.w - wide - 8, .y = own.y, .w = wide + 8, .h = high }, c.keys, if (marked) interface.text_color else interface.dim);
+            u.label(.{ .x = x, .y = own.y, .w = own.x + own.w - x - wide - 12, .h = high }, c.name, ink);
+            u.label(.{ .x = own.x + own.w - wide - 8, .y = own.y, .w = wide + 8, .h = high }, c.keys, if (marked) ink else interface.dim);
             if ((hover and u.input.pressed and !s.fresh) or (marked and s.accept)) {
                 s.menu = .none;
                 p.act.ask(c.order, c.value);
@@ -447,6 +516,78 @@ const Popup = struct {
         p.frame(r);
         p.rows(list, .{ .x = r.x, .y = r.y + 3, .w = r.w, .h = r.h - 3 }, 0);
         return r;
+    }
+
+    /// Se elige con la dirección en la que se mueve el ratón, esté lo lejos que esté.
+    fn ring(p: *Popup) Rect {
+        const u = p.u;
+        const s = p.s;
+        const all = u.canvas.clip;
+        const list = circle(p.g);
+        const n: f32 = @floatFromInt(list.len);
+        const high = p.text + 12;
+        const wide = p.text * 5;
+        const tall = p.text * 5;
+        // Con sitio para lo más largo a los lados, si lo hay.
+        const room = wide + p.text * 10;
+        const x = @max(@min(s.at[0], all.x + all.w - room), all.x + @min(room, @divTrunc(all.w, 2)));
+        const y = @max(@min(s.at[1], all.y + all.h - tall - high), all.y + @min(tall + high, @divTrunc(all.h, 2)));
+        const middle = [2]f32{ @floatFromInt(x), @floatFromInt(y) };
+        // Hacia dónde se ha movido desde que se abrió: cerca del borde no es desde el centro.
+        const dx: f32 = @floatFromInt(u.input.mouse[0] - s.at[0]);
+        const dy: f32 = @floatFromInt(u.input.mouse[1] - s.at[1]);
+        const size: f32 = @floatFromInt(p.text);
+        const turn = std.math.tau / n;
+        const away = std.math.hypot(dx, dy);
+        const pointed = away > size * 0.8;
+        if (pointed) {
+            s.chosen = @intFromFloat(@mod(@round(std.math.atan2(dx, -dy) / turn), n));
+        } else if (s.step != 0) {
+            const at: i32 = if (s.chosen >= list.len) (if (s.step > 0) -1 else 0) else @intCast(s.chosen);
+            s.chosen = @intCast(@mod(at + s.step, @as(i32, @intCast(list.len))));
+        }
+        s.step = 0;
+        const c = u.canvas;
+        c.disc(middle, size * 1.15, interface.outline);
+        c.disc(middle, size * 1.1, interface.popup);
+        c.disc(middle, size * 0.72, interface.control);
+        for (list, 0..) |item, i| {
+            const angle = turn * @as(f32, @floatFromInt(i));
+            const side = @sin(angle);
+            const up = -@cos(angle);
+            const marked = s.chosen == i;
+            if (marked) {
+                const out = size * 1.55;
+                c.stroke(.{ middle[0] + side * size * 0.9, middle[1] + up * size * 0.9 }, .{ middle[0] + side * out, middle[1] + up * out }, 4, interface.accent);
+                c.disc(.{ middle[0] + side * size * 0.9, middle[1] + up * size * 0.9 }, size * 0.24, interface.accent);
+            }
+            const w = p.text + 24 + u.font.width(item.name) + (if (item.keys.len > 0) u.font.width(item.keys) + 12 else 0);
+            const px: i32 = x + @as(i32, @intFromFloat(side * @as(f32, @floatFromInt(wide))));
+            const py: i32 = y + @as(i32, @intFromFloat(up * @as(f32, @floatFromInt(tall))));
+            const own: Rect = .{
+                .x = if (side > 0.2) px else if (side < -0.2) px - w else px - @divTrunc(w, 2),
+                .y = py - @divTrunc(high, 2),
+                .w = w,
+                .h = high,
+            };
+            u.note(item.name, own);
+            const on = isOn(item, p.g);
+            const radius = @divTrunc(high, 2);
+            c.round(own.inset(-1), radius + 1, if (on) interface.accent else interface.outline);
+            c.round(own, radius, if (marked) interface.accent else interface.popup);
+            const ink: u32 = if (marked) interface.on_accent else interface.text_color;
+            const left = own.x + 10;
+            c.icon(item.icon, .{ .x = left, .y = own.y + 6, .w = p.text, .h = p.text }, ink);
+            const after = left + p.text + 6;
+            u.label(.{ .x = after, .y = own.y, .w = own.x + w - after, .h = high }, item.name, ink);
+            const keys = u.font.width(item.keys);
+            u.label(.{ .x = own.x + w - keys - 9, .y = own.y, .w = keys + 2, .h = high }, item.keys, if (marked) ink else interface.dim);
+        }
+        if (s.chosen < list.len and ((pointed and u.input.pressed and !s.fresh) or s.accept)) {
+            s.menu = .none;
+            p.act.ask(list[s.chosen].order, list[s.chosen].value);
+        } else if (u.input.pressed and !s.fresh) s.menu = .none;
+        return all;
     }
 
     fn search(p: *Popup) Rect {
@@ -490,11 +631,17 @@ const Popup = struct {
 };
 
 /// Lo último que se dibuja: el menú abierto, o la explicación de un botón.
-export fn edilpir_popups(u: *Ui, g: *const Given, s: *Shell, act: *bars.Act) void {
+export fn edilpir_popups(u: *Ui, g: *const Given, s: *Shell, taste: *settings.Taste, page: *welcome.Page, act: *bars.Act) void {
     act.* = .{};
     var p: Popup = .{ .u = u, .s = s, .g = g, .act = act, .text = @intCast(u.font.height) };
     if (s.menu != .none) {
-        const r = if (s.menu == .search) p.search() else p.drop();
+        const r = switch (s.menu) {
+            .search => p.search(),
+            .ring => p.ring(),
+            .settings => settings.window(u, s, taste),
+            .welcome => welcome.window(u, s, page, act),
+            else => p.drop(),
+        };
         if (u.input.pressed and !s.fresh and !r.contains(u.input.mouse)) s.menu = .none;
     } else if (s.tip.len > 0) p.tip();
     s.fresh = false;
@@ -505,6 +652,19 @@ export fn edilpir_menu_open(s: *Shell, menu: Menu, at: *const [2]i32) void {
     s.open(menu, at.*);
     // Lo que se pulse a partir de ahora ya es para él.
     s.fresh = false;
+}
+
+/// Tecla para el buscador de la lista de objetos.
+export fn edilpir_filter_key(s: *Shell, code: u32) void {
+    switch (code) {
+        interface.escape => {
+            s.filter = .{};
+            s.filtering = false;
+        },
+        interface.enter, interface.tab => s.filtering = false,
+        interface.backspace => interface.eraseWords(&s.filter),
+        else => {},
+    }
 }
 
 /// Tecla para el menú abierto.

@@ -16,8 +16,6 @@ const Clip = scenes.Clip;
 const lossy = std.math.lossyCast;
 
 const max_frame = 100_000;
-const back = 0x1B1D21;
-const grid = 0x2B2E34;
 const handle_color = 0xF0F0F0;
 const colors = [3]u32{ 0xE8606A, 0x7CC850, 0x5C90F5 };
 /// De las claves de los objetos y de la cámara.
@@ -323,7 +321,7 @@ export fn edilpir_timeline_height(text: i32, gap: i32, graph_open: bool, sounds:
     var rows: [scenes.most_sounds]i32 = undefined;
     var floors: [scenes.most_clips]i32 = undefined;
     const more = if (chosen) row + gap else 0;
-    return row * 2 + text + gap + text * 2 + gap * 4 + graph + more + (lanes(sounds, fps, &rows) + storeys(clips, &floors)) * laneHeight(text);
+    return row * 2 + text + gap + text * 2 + gap * 5 + graph + more + (lanes(sounds, fps, &rows) + storeys(clips, &floors)) * laneHeight(text);
 }
 
 /// En qué fila va cada cosa del montaje, contando desde abajo: encima de todo lo de antes
@@ -402,7 +400,13 @@ export fn edilpir_timeline(u: *Ui, p: *Panel, g: *const Given, act: *Act) void {
     u.next = .{ .scope = 1 << 41 };
 
     var top: Row = .{ .u = u, .x = r.x + gap, .y = r.y + gap, .h = row, .end = r.x + r.w - gap, .gap = gap };
-    if (u.button(top.fit("Reproducir"), if (g.playing) "Parar" else "Reproducir", g.playing)) {
+    const ends = [2]bool{
+        u.picture(top.cell(row), .first, "Al principio", false),
+        // El de en medio, más ancho: es el que más se usa.
+        u.picture(top.cell(row * 2), if (g.playing) .pause else .play, if (g.playing) "Parar" else "Reproducir", g.playing),
+    };
+    const at_end = u.picture(top.cell(row), .last, "Al final", false);
+    if (ends[1]) {
         act.toggle = true;
     } else if (u.input.pressed) act.stop = true;
     var now = g.now;
@@ -413,6 +417,10 @@ export fn edilpir_timeline(u: *Ui, p: *Panel, g: *const Given, act: *Act) void {
         act.stop = true;
         act.go = true;
         act.to = now;
+    }
+    if (ends[0] or at_end) {
+        act.go = true;
+        act.to = if (at_end) g.end else 0;
     }
     act.timing = u.whole(top.cell(text * 6), "Final", &act.end, .{ 1, max_frame }, 0.25);
     act.timing = u.whole(top.cell(text * 7), "Por segundo", &act.fps, .{ 1, 240 }, 0.1) or act.timing;
@@ -524,7 +532,7 @@ fn reel(u: *Ui, p: *Panel, g: *const Given, act: *Act, axis: Axis, ruler: Rect, 
     const high = laneHeight(text);
     const size = @max(@divTrunc(text, 4), 2);
     const all: Rect = .{ .x = ruler.x, .y = top, .w = ruler.w, .h = tall * high - 1 };
-    u.canvas.fill(all, back);
+    u.canvas.fill(all, interface.back);
     u.label(.{ .x = g.r.x + g.gap, .y = top, .w = text * 4 - g.gap, .h = text }, "Montaje", interface.dim);
     const held = u.hold(all);
     const mouse = u.input.mouse;
@@ -636,7 +644,7 @@ fn noise(u: *Ui, p: *Panel, g: *const Given, act: *Act, axis: Axis, ruler: Rect,
     const text: i32 = @intCast(u.font.height);
     const high = laneHeight(text);
     const all: Rect = .{ .x = ruler.x, .y = top, .w = ruler.w, .h = bottom - top };
-    u.canvas.fill(all, back);
+    u.canvas.fill(all, interface.back);
     u.label(.{ .x = g.r.x + g.gap, .y = top, .w = text * 4 - g.gap, .h = text }, "Sonidos", interface.dim);
     const held = u.hold(all);
     const mouse = u.input.mouse;
@@ -752,7 +760,7 @@ const Strip = struct {
         const text = s.text;
         const gap = s.g.gap;
         var room: [16]u8 = undefined;
-        c.fill(ruler, back);
+        c.fill(ruler, interface.back);
         const step = rulerStep(lossy(u32, @ceil(axis.to - axis.from)), ruler.w, text * 3);
         var f = std.math.divCeil(u32, lossy(u32, @ceil(axis.from)), step) catch 0;
         f *= step;
@@ -767,7 +775,7 @@ const Strip = struct {
         }
         for ([_][]const u8{ if (s.g.camera_only) "Mundo" else "Objetos", "Cámara" }, key_colors, 0..) |name, color, i| {
             const own = s.line(@intCast(i));
-            c.fill(own, back);
+            c.fill(own, interface.back);
             s.u.label(.{ .x = s.g.r.x + gap, .y = own.y, .w = text * 4 - gap, .h = own.h }, name, interface.dim);
             for (0..s.count(i == 1)) |k| {
                 const at = s.key(i == 1, k);
@@ -781,7 +789,7 @@ const Strip = struct {
         const w = font.width(label) + 6;
         const from = @min(@max(x - @divTrunc(w, 2), ruler.x), @max(ruler.x + ruler.w - w, ruler.x));
         c.fill(.{ .x = from, .y = ruler.y, .w = w, .h = text }, interface.accent);
-        s.u.label(.{ .x = from + 3, .y = ruler.y, .w = w - 3, .h = text }, label, interface.text_color);
+        s.u.label(.{ .x = from + 3, .y = ruler.y, .w = w - 3, .h = text }, label, interface.on_accent);
     }
 
     fn drag(s: Strip, grab: *Grab, act: *Act) void {
@@ -972,7 +980,7 @@ fn curves(u: *Ui, p: *Graph, g: *const Given, act: *Act, bar: *Row, r: Rect, axi
         for (0..2) |side| track.edilpir_track_set_slope(&t, frame, k, side, act.slope);
     }
 
-    u.canvas.fill(r, back);
+    u.canvas.fill(r, interface.back);
     if (r.w < 2 or r.h < text * 2) return;
     if (t.isEmpty()) {
         const place: Rect = .{ .x = r.x + bar.gap * 2, .y = r.y, .w = r.w - bar.gap * 4, .h = r.h };
@@ -1003,7 +1011,7 @@ fn curves(u: *Ui, p: *Graph, g: *const Given, act: *Act, bar: *Row, r: Rect, axi
         const v = (first + @as(f32, @floatFromInt(i))) * step;
         const y = lossy(i32, scale.place(v / group.scale));
         if (y <= r.y) break;
-        u.canvas.fill(.{ .x = r.x, .y = y, .w = r.w, .h = 1 }, grid);
+        u.canvas.fill(.{ .x = r.x, .y = y, .w = r.w, .h = 1 }, interface.header);
         const place: Rect = .{ .x = left, .y = y -| @divTrunc(text, 2), .w = r.x - left - bar.gap, .h = text };
         if (place.y < r.y or place.y +| text > r.y + r.h) continue;
         const decimals: usize = lossy(usize, std.math.clamp(-@floor(@log10(step)), 0, 4));

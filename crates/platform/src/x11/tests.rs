@@ -20,6 +20,8 @@ struct Seen {
     messages: Vec<(u32, u32)>,
     title: String,
     pointer: u32,
+    /// Veces que se ha llevado el puntero a otro sitio.
+    warps: usize,
     destroyed: bool,
 }
 
@@ -129,7 +131,8 @@ fn serve(mut stream: TcpStream, seen: Arc<Mutex<Seen>>) {
                     seen.image[place] = u32::from_le_bytes(pixel.try_into().unwrap());
                 }
             }
-            1 | 8 | 18 | 45 | 55 | 78 | 94 => {}
+            41 => seen.warps += 1,
+            1 | 8 | 18 | 45 | 53 | 55 | 70 | 78 | 93 | 94 => {}
             other => panic!("petición {other}"),
         }
     }
@@ -243,6 +246,34 @@ fn events_arrive_in_order() {
     let close = [1, s.name("WM_PROTOCOLS"), s.name("WM_DELETE_WINDOW")];
     s.send(event(wire::CLIENT_MESSAGE | 0x80, 32, &close));
     assert_eq!(s.next(), Event::CloseRequested);
+}
+
+#[test]
+fn with_the_pointer_hidden_only_the_movement_counts() {
+    let mut s = stage();
+    assert_eq!(s.next(), Event::Redraw);
+    s.window.set_pointer(Pointer::Hidden);
+    let (w, h) = s.window.size();
+    let (x, y) = (w as i16 / 2, h as i16 / 2);
+    let input = |kind, detail, x, y| event(kind, detail, &[0, ROOT, 1, 0, 0, at(x, y), 0]);
+    let mut all = input(wire::MOTION, 0, x, y);
+    all.extend(input(wire::MOTION, 0, x + 3, y - 2));
+    all.extend(input(wire::KEY_RELEASE, 10, 0, 0));
+    // Lejos: vuelve al centro, y ese aviso no cuenta.
+    all.extend(input(wire::MOTION, 0, w as i16 - 1, y - 2));
+    all.extend(input(wire::MOTION, 0, x, y));
+    all.extend(input(wire::MOTION, 0, x + 1, y));
+    all.extend(event(wire::FOCUS_OUT, 0, &[0, 1]));
+    s.send(all);
+    assert_eq!(s.next(), Event::Turn { dx: 3, dy: -2 });
+    assert_eq!(s.next(), Event::KeyUp(Key::Char('A')));
+    let (mut turned, mut next) = ((0, 0), s.next());
+    while let Event::Turn { dx, dy } = next {
+        turned = (turned.0 + dx, turned.1 + dy);
+        next = s.next();
+    }
+    assert_eq!((turned, next), ((w as i32 - 1 - x as i32 - 3 + 1, 0), Event::Blur));
+    assert_eq!(s.settle().warps, 2);
 }
 
 #[test]

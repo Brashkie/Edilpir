@@ -44,7 +44,7 @@ impl Scene {
             return Err("Eso no es una curva".into());
         }
         let Some(object) = self.get_mut(id) else { return Err("El objeto ya no está".into()) };
-        let mut motion = Motion::default();
+        let mut places = Vec::with_capacity(stops.len());
         let mut last: Option<Vec3> = None;
         for (i, stop) in (0..).zip(&stops) {
             let flat = (stop.way.x * stop.way.x + stop.way.z * stop.way.z).sqrt();
@@ -60,10 +60,17 @@ impl Scene {
             last = Some(turn);
             let place = Transform { position: stop.at, rotation: turn, scale: object.transform.scale };
             let frame = i * end / count;
-            motion.set(frame, place.to_values());
-            motion.set_ease(frame, crate::Ease::Linear);
+            places.push((frame, place));
         }
-        object.motion = motion;
+        // Una a una, porque las de un hijo se cuentan desde su padre.
+        let now = object.transform;
+        object.motion = Motion::default();
+        for (frame, place) in places {
+            object.transform = place;
+            object.set_key(frame);
+            object.motion.set_ease(frame, crate::Ease::Linear);
+        }
+        object.transform = now;
         Ok(())
     }
 }

@@ -241,13 +241,12 @@ impl Editor {
             self.message = "El objeto está estirado y doblará mal: sal y pulsa Ctrl + A".into();
         } else if stretched {
             self.document.checkpoint();
-            match self.document.scene.get_mut(id).map(|o| o.apply_scale()) {
-                Some(Ok(())) => self.message = "Escala aplicada a la malla, para que los huesos la doblen bien".into(),
-                Some(Err(error)) => {
+            match self.document.scene.apply_scale(id) {
+                Ok(()) => self.message = "Escala aplicada a la malla, para que los huesos la doblen bien".into(),
+                Err(error) => {
                     self.document.rollback();
                     self.message = error;
                 }
-                None => self.document.rollback(),
             }
         }
     }

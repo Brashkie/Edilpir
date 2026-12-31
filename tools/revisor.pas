@@ -647,6 +647,8 @@ end;
 procedure TChecker.Block(const Tag: AnsiString; var R: TReader);
 var
   I, K: Integer;
+  Same: LongWord;
+  Script: AnsiString;
   P: PByte;
 begin
   { Una malla o una imagen es un bloque; de lo demás solo hay uno. }
@@ -730,6 +732,34 @@ begin
       begin
         R.Whole;
         if R.Whole > 2 then Bad('sólido desconocido');
+      end;
+    { De quién depende cada uno, y dónde estaba el padre. }
+    'PADR':
+      for I := 0 to High(Objects) do
+      begin
+        R.Whole;
+        R.Numbers(9);
+      end;
+    { Lo que hace al jugar. }
+    'PAPL':
+      for I := 0 to High(Objects) do
+      begin
+        if R.Whole > 7 then Bad('papel desconocido');
+        if R.Whole > 2 then Bad('eje que no existe');
+        R.Numbers(2);
+      end;
+    { Su script. El que ya ha salido en otro no se repite. }
+    'GUIO':
+      for I := 0 to High(Objects) do
+      begin
+        Same := R.Whole;
+        if Same <> $FFFFFFFF then
+        begin
+          if Same >= LongWord(I) then Bad('script no válido');
+          Continue;
+        end;
+        Script := R.Text;
+        if (Script <> '') and not (Script[1] in ['c', 'z', 's']) then Bad('lenguaje de script desconocido');
       end;
     'NODO': ReadNodes(R);
     'COMP': ReadComposition(R);

@@ -6,6 +6,8 @@ pub mod film;
 pub mod guests;
 mod modeling;
 pub mod montage;
+pub mod package;
+pub mod script;
 mod orbit;
 mod png;
 
@@ -16,7 +18,7 @@ pub use png::to_png;
 use edilpir_geometry::{Mesh, cube, plane, sphere, torus};
 use edilpir_kernels::tasks::Pool;
 use edilpir_math::vec3;
-use edilpir_raster::{Image, Instance};
+use edilpir_raster::{Image, Instance, Stuff};
 use edilpir_scene::{ObjectId, Pattern, Scene, Sky, Texture};
 use std::collections::HashSet;
 use std::path::Path;
@@ -126,9 +128,15 @@ pub fn instances<'a>(scene: &'a Scene, selected: &HashSet<ObjectId>, pool: &Pool
             mesh: if o.hidden { &NOTHING } else { &o.mesh },
             transform: o.transform.matrix(),
             color: o.average_color(),
-            look: (o.material.pattern != Pattern::Plain || !o.nodes().is_empty()).then(|| edilpir_pathtrace::look(o)),
+            look: (o.material.pattern != Pattern::Plain || !o.nodes().is_empty() || o.maps.all().iter().any(|m| m.is_some())).then(|| edilpir_pathtrace::look(o)),
             selected: selected.contains(&o.id),
             highlighted: &[],
+            smooth: o.smooth,
+            stuff: {
+                let average = o.average();
+                let m = &o.material;
+                Stuff { metallic: average.metallic, roughness: average.roughness, emission: m.emission.max(0.0), glass: average.glass, ior: m.ior.clamp(1.0, 4.0), maps: edilpir_pathtrace::maps(o), relief: m.relief }
+            },
         }
     })
 }

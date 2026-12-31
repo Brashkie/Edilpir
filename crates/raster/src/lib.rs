@@ -5,12 +5,14 @@
 
 mod look;
 
+pub use edilpir_kernels::raster::Style;
 pub use look::{Look, Paint, Picture};
 
 use edilpir_geometry::Mesh;
 use edilpir_math::{Affine, Vec3};
 use edilpir_kernels::tasks::Pool;
-use edilpir_kernels::raster::{self as native, Phase, Raster, Wires};
+use edilpir_kernels::raster::{self as native, Glow, Lit, Phase, Raster, Wires};
+use edilpir_kernels::render::World;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,7 +42,44 @@ pub struct Instance<'a> {
     pub selected: bool,
     /// Triángulos que se resaltan; puede estar vacío.
     pub highlighted: &'a [bool],
+    /// Lo que solo se nota en la vista iluminada: si se ven suaves sus caras, y de qué es.
+    pub smooth: bool,
+    pub stuff: Stuff,
 }
+
+/// De qué está hecho un objeto, además de su color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stuff {
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emission: f32,
+    pub glass: f32,
+    pub ior: f32,
+    /// Imágenes de normales, rugosidad y metal.
+    pub maps: [edilpir_kernels::Map; 3],
+    pub relief: f32,
+}
+
+impl Default for Stuff {
+    fn default() -> Stuff {
+        Stuff { metallic: 0.0, roughness: 0.5, emission: 0.0, glass: 0.0, ior: 1.45, maps: [edilpir_kernels::Map::NONE; 3], relief: 1.0 }
+    }
+}
+
+/// Cómo se ilumina la vista.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shine {
+    pub style: Style,
+    /// El sol y el cielo; hacen falta con `Style::Material`.
+    pub world: Option<World>,
+    /// Cuántas veces se ha dibujado ya la misma vista: la media de varias queda más suave.
+    pub pass: u32,
+    /// Si lo que tiene cerca lo oscurece.
+    pub creases: bool,
+}
+
+/// Con más triángulos, cada uno es tan pequeño que no se nota si se suavizan.
+const MOST_SMOOTH: usize = 400_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -152,11 +191,13 @@ pub struct Renderer {
     /// Si se pide, lo cerca que está cada píxel de la última imagen: `near / z`, o 0 donde no
     /// hay nada.
     pub far: Option<Vec<f32>>,
+    /// La luz de la vista de materiales, si se ha usado.
+    glow: Option<Glow>,
 }
 
 impl Renderer {
     pub fn new(pool: Arc<Pool>) -> Renderer {
-        Renderer { pool, raster: Raster::default(), overlay: Vec::new(), seen: Vec::new(), far: None }
+        Renderer { pool, raster: Raster::default(), overlay: Vec::new(), seen: Vec::new(), far: None, glow: None }
     }
 
     pub fn threads(&self) -> usize {
@@ -169,17 +210,18 @@ impl Renderer {
     }
 
     pub fn render(&mut self, instances: &[Instance], camera: &Camera, options: Options, image: &mut Image) -> Stats {
-        self.render_edited(instances, None, camera, options, image)
+        self.render_edited(instances, None, camera, options, None, image)
     }
 
-    /// Como `render`, con las aristas de la malla que se edita. No afectan a
-    /// `Options::ids`.
+    /// Como `render`, con las aristas de la malla que se edita, que no afectan a
+    /// `Options::ids`, y con la luz que diga `shine`.
     pub fn render_edited(
         &mut self,
         instances: &[Instance],
         wires: Option<&Wires>,
         camera: &Camera,
         options: Options,
+        shine: Option<&Shine>,
         image: &mut Image,
     ) -> Stats {
         let (width, height) = (image.width, image.height);
@@ -195,8 +237,17 @@ impl Renderer {
                 Vec::new()
             };
         let shapes = self.pool.collect(instances.len(), |i| {
-            shape(&instances[i], levels.get(i).map_or(&[], |l| l))
+            shape(&instances[i], levels.get(i).map_or(&[], |l| l), shine.is_some())
         });
+        if let Some(Shine { style: Style::Material, world: Some(world), .. }) = shine {
+            let glow = self.glow.get_or_insert_with(|| Glow::new(self.pool.clone()));
+            // SAFETY: como en la llamada de más abajo.
+            unsafe { glow.update(world, &shapes, camera.eye.to_array()) };
+        } else {
+            // Con otra luz no hace falta, y ocupa memoria.
+            self.glow = None;
+        }
+        let lit = shine.map(|s| Lit::new(s.style, self.glow.as_ref(), s.pass, s.creases));
         let view = native::View {
             eye: camera.eye.to_array(),
             right: camera.right.to_array(),
@@ -240,6 +291,7 @@ impl Renderer {
                 wires,
                 &mut image.pixels,
                 far.as_deref_mut(),
+                lit.as_ref(),
                 pool.threads(),
                 |count, task| pool.run(count, task),
                 done,
@@ -250,8 +302,9 @@ impl Renderer {
     }
 }
 
-fn shape(i: &Instance, levels: &[native::Level]) -> native::Shape {
+fn shape(i: &Instance, levels: &[native::Level], lit: bool) -> native::Shape {
     let (positions, triangles) = (Vec3::arrays(i.mesh.positions()), i.mesh.triangles());
+    let smooth = lit && i.smooth && triangles.len() <= MOST_SMOOTH;
     let (low, high) = i.mesh.bounds().unwrap_or_default();
     let look = i.look.unwrap_or(Look {
         paint: Paint::Plain,
@@ -280,6 +333,14 @@ fn shape(i: &Instance, levels: &[native::Level]) -> native::Shape {
         average: look.average,
         painted: i.look.is_some(),
         selected: i.selected,
+        normals: if smooth { Vec3::arrays(i.mesh.vertex_normals()).as_ptr() } else { std::ptr::null() },
+        metallic: i.stuff.metallic,
+        roughness: i.stuff.roughness,
+        emission: i.stuff.emission,
+        glass: i.stuff.glass,
+        ior: i.stuff.ior,
+        maps: i.stuff.maps,
+        relief_strength: i.stuff.relief,
     }
 }
 
@@ -304,7 +365,7 @@ mod tests {
     }
 
     fn instance(mesh: &Mesh) -> Instance<'_> {
-        Instance { mesh, transform: Affine::IDENTITY, color: [0.8, 0.3, 0.1], look: None, selected: false, highlighted: &[] }
+        Instance { mesh, transform: Affine::IDENTITY, color: [0.8, 0.3, 0.1], look: None, selected: false, highlighted: &[], smooth: false, stuff: Stuff::default() }
     }
 
     fn render(mesh: &Mesh, camera: &Camera, threads: usize, cull: bool) -> (Image, Stats) {
@@ -413,7 +474,8 @@ mod tests {
     /// Desde fuera y desde tan cerca que muchas aristas se salen de la vista.
     #[test]
     fn wires_look_like_their_marks() {
-        let mesh = torus(1.0, 0.4, 60, 30);
+        // Con pocas aristas: apretadas se funden, y no serían las mismas marcas.
+        let mesh = torus(1.0, 0.4, 8, 5);
         let ends: Vec<u32> = (1..=mesh.triangles().len() as u32).map(|i| i * 3).collect();
         let sides = mesh.triangles().iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]);
         let mut edges: Vec<[u32; 2]> = sides.map(|[a, b]| [a.min(b), a.max(b)]).collect();
@@ -427,7 +489,7 @@ mod tests {
             triangles: mesh.triangles(),
             to_world: Affine::IDENTITY.columns(),
         };
-        let items: Vec<u32> = (0..700).collect();
+        let items: Vec<u32> = (0..20).collect();
         let highlight = model.highlight(&Chosen { mode: Mode::Vertex, items: &items });
         let (dark, bright) = (0x14161A, 0xFFA028);
         for eye in [vec3(0.0, 0.3, 4.0), vec3(1.0, 0.1, 0.9)] {
@@ -437,7 +499,7 @@ mod tests {
                 if !with_wires {
                     let at = |v: u32| mesh.positions()[v as usize];
                     for on in [false, true] {
-                        renderer.overlay.extend(edges.iter().filter(|e| (e[1] < 700) == on).map(|e| Mark {
+                        renderer.overlay.extend(edges.iter().filter(|e| (e[1] < 20) == on).map(|e| Mark {
                             from: at(e[0]),
                             to: at(e[1]),
                             color: if on { bright } else { dark },
@@ -445,13 +507,13 @@ mod tests {
                         }));
                     }
                     for on in [false, true] {
-                        let points = (0..mesh.positions().len() as u32).filter(|&v| (v < 700) == on);
+                        let points = (0..mesh.positions().len() as u32).filter(|&v| (v < 20) == on);
                         let (color, width) = if on { (bright, 7) } else { (dark, 5) };
                         renderer.overlay.extend(points.map(|v| Mark::point(at(v), color, width)));
                     }
                 }
                 let wires = with_wires.then(|| model.wires(&highlight));
-                renderer.render_edited(&[instance(&mesh)], wires.as_ref(), &camera(eye), Options::default(), &mut image);
+                renderer.render_edited(&[instance(&mesh)], wires.as_ref(), &camera(eye), Options::default(), None, &mut image);
                 image
             };
             let wires = draw(7, true);
@@ -462,6 +524,36 @@ mod tests {
             assert!(other <= 3, "{other}");
             assert!(wires.pixels.iter().filter(|&&p| p == bright).count() > 100);
         }
+    }
+
+    /// Una malla apretada sigue enseñando su forma debajo del alambre.
+    #[test]
+    fn dense_wires_do_not_hide_the_mesh() {
+        let mesh = torus(1.0, 0.4, 200, 100);
+        let ends: Vec<u32> = (1..=mesh.triangles().len() as u32).map(|i| i * 3).collect();
+        let edges: Vec<[u32; 2]> = mesh.triangles().iter().map(|t| [t[0], t[1]]).collect();
+        let model = Model {
+            positions: Vec3::arrays(mesh.positions()),
+            corners: mesh.triangles().as_flattened(),
+            ends: &ends,
+            edges: &edges,
+            triangles: mesh.triangles(),
+            to_world: Affine::IDENTITY.columns(),
+        };
+        let highlight = model.highlight(&Chosen { mode: Mode::Vertex, items: &[7] });
+        let draw = |threads: usize, wired: bool| {
+            let mut image = Image::new(333, 200);
+            let mut renderer = Renderer::new(Arc::new(Pool::new(threads)));
+            let wires = wired.then(|| model.wires(&highlight));
+            let view = camera(vec3(0.0, 0.3, 4.0));
+            renderer.render_edited(&[instance(&mesh)], wires.as_ref(), &view, Options::default(), None, &mut image);
+            image
+        };
+        let light = |image: &Image| image.pixels.iter().map(|&p| u64::from(p >> 8 & 0xFF)).sum::<u64>();
+        let (plain, wired) = (draw(7, false), draw(7, true));
+        assert!(wired == draw(1, true), "no depende de los hilos");
+        assert!(light(&wired) < light(&plain), "se nota el alambre");
+        assert!(light(&wired) * 4 > light(&plain) * 3, "y se ve la malla");
     }
 
     #[test]

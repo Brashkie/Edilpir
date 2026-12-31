@@ -300,6 +300,12 @@ const Pictures = struct {
 // -------------------------------------------------------------------- el panel
 
 /// El panel para una clase de nodos, que dice `L`.
+/// Los nodos de uno de los materiales hechos.
+pub fn material(name: []const u8, out: *[wiring.most]shader.Node) usize {
+    for (&Materials.recipes) |*recipe| if (std.mem.eql(u8, recipe.name, name)) return Panel(Materials).cook(recipe, out);
+    unreachable;
+}
+
 fn Panel(comptime L: type) type {
     return struct {
         const Op = L.Op;

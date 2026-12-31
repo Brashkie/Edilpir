@@ -5,7 +5,7 @@
 //! esperan aquí y se cambian por ella al pasar el ratón, así que ninguna herramienta
 //! tiene que saber que hay varias.
 
-use super::{Editor, Image, Instant, Orbit, Rect, Shown, panels, project};
+use super::{Editor, Image, Instant, Orbit, Rect, Shown, Soft, panels, project};
 use edilpir_math::Vec3;
 use edilpir_raster::Camera;
 use edilpir_ui::Ui;
@@ -17,8 +17,6 @@ pub(super) const MAIN: usize = 1;
 const SIDES: [(usize, usize); 3] = [(0, 4), (2, 0), (3, 2)];
 /// Entre una vista y otra, en píxeles.
 const GAP: i32 = 2;
-const ACTIVE: u32 = 0x3D7BD9;
-const BETWEEN: u32 = 0x0F1012;
 
 /// Una vista que no es la activa.
 struct Pane {
@@ -27,6 +25,7 @@ struct Pane {
     area: Rect,
     view: Image,
     shown: Option<(Shown, f32)>,
+    soft: Soft,
     flight: Option<(Instant, [f32; 6], [f32; 6])>,
 }
 
@@ -100,6 +99,7 @@ impl Editor {
         swap(&mut self.area, &mut other.area);
         swap(&mut self.view, &mut other.view);
         swap(&mut self.shown, &mut other.shown);
+        swap(&mut self.soft, &mut other.soft);
         swap(&mut self.flight, &mut other.flight);
     }
 
@@ -150,6 +150,7 @@ impl Editor {
             area: Rect::default(),
             view: Image::default(),
             shown: None,
+            soft: Soft::default(),
             flight: None,
         };
         self.panes.others = SIDES.map(new).into();
@@ -178,8 +179,8 @@ impl Editor {
             return;
         }
         let (r, first) = (self.panes.whole, self.panes.place(0));
-        ui.canvas.fill(Rect::new(first.x + first.w, r.y, GAP.min(r.w), r.h), BETWEEN);
-        ui.canvas.fill(Rect::new(r.x, first.y + first.h, r.w, GAP.min(r.h)), BETWEEN);
+        ui.canvas.fill(Rect::new(first.x + first.w, r.y, GAP.min(r.w), r.h), edilpir_ui::window());
+        ui.canvas.fill(Rect::new(r.x, first.y + first.h, r.w, GAP.min(r.h)), edilpir_ui::window());
         let a = self.area;
         if a.w < 2 || a.h < 2 {
             return;
@@ -187,7 +188,7 @@ impl Editor {
         for (x, y, w, h) in
             [(a.x, a.y, a.w, 1), (a.x, a.y + a.h - 1, a.w, 1), (a.x, a.y, 1, a.h), (a.x + a.w - 1, a.y, 1, a.h)]
         {
-            ui.canvas.fill(Rect::new(x, y, w, h), ACTIVE);
+            ui.canvas.fill(Rect::new(x, y, w, h), edilpir_ui::accent());
         }
     }
 

@@ -168,11 +168,14 @@ impl Recipe {
     fn new(scene: &Scene, object: &Object, swarm: &Swarm, piece: Option<&Object>, frame: f32) -> Recipe {
         let fps = scene.timeline.fps.max(1);
         let places = |object: &Object| {
-            if object.motion.is_empty() {
-                return vec![place(&object.transform)];
-            }
             let first = first(swarm, frame, fps);
             let count = (frame.ceil() - first).max(0.0) as usize + 1;
+            if let Some(path) = scene.path(object, first, 1.0, count) {
+                return path.iter().map(place).collect();
+            }
+            if object.motion.is_empty() || object.parent().is_some() {
+                return vec![place(&object.transform)];
+            }
             let at = |i| object.motion.at(first + i as f32).map_or(object.transform, Transform::from_values);
             (0..count).map(|i| place(&at(i))).collect()
         };

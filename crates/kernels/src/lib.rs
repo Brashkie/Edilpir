@@ -26,6 +26,8 @@ pub mod sky;
 pub mod sound;
 pub mod tasks;
 pub mod view;
+pub mod walk;
+pub mod gait;
 
 /// Hijos por nodo; debe coincidir con `width` en `trace.zig`.
 pub const WIDTH: usize = 8;
@@ -143,7 +145,7 @@ pub struct Span {
 }
 
 /// Imagen con datos en vez de colores, o `Map::NONE`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Map {
     pub texels: *const u32,
@@ -153,6 +155,10 @@ pub struct Map {
 
 // SAFETY: solo señalan datos que nadie cambia; leerlos es cosa de `render`.
 unsafe impl Send for Instance {}
+// SAFETY: como `Instance`.
+unsafe impl Send for Map {}
+// SAFETY: como `Instance`.
+unsafe impl Sync for Map {}
 
 impl Map {
     pub const NONE: Map = Map { texels: std::ptr::null(), width: 0, height: 0 };
@@ -197,16 +203,18 @@ pub struct Kernels {
     pub name: &'static str,
     /// (tramo, distancias, cantidad, colores)
     pub paint: Paint,
+    pub(crate) lit: raster::Draw,
     pub raster: &'static raster::Table,
     pub render: render::Table,
 }
 
 macro_rules! level {
-    ($constant:ident, $name:literal, $trace:ident, $paint:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident, $develop:ident) => {
+    ($constant:ident, $name:literal, $trace:ident, $paint:ident, $lit:ident, $raster:ident, $prepare:ident, $filter:ident, $resolve:ident, $develop:ident) => {
         unsafe extern "C" {
             fn $trace(s: *const render::Scene, x0: u32, y0: u32, x1: u32, y1: u32, n: u32, p: *mut Pixel);
             static $raster: raster::Table;
             fn $paint(s: *const Span, d: *const f32, n: u32, o: *mut u32);
+            fn $lit(c: *const std::ffi::c_void, x0: u32, y0: u32, x1: u32, y1: u32);
             fn $prepare(
                 p: *const Pixel, l: *mut f32, g: *mut f32, w: i32, p4: i32, y0: i32, y1: i32,
                 n: f32,
@@ -224,6 +232,7 @@ macro_rules! level {
         static $constant: Kernels = Kernels {
             name: $name,
             paint: $paint,
+            lit: $lit,
             // SAFETY: tabla constante, con la misma forma que en `raster.zig`.
             raster: unsafe { &$raster },
             render: render::Table { trace: $trace, prepare: $prepare, filter: $filter, resolve: $resolve, develop: $develop },
@@ -231,9 +240,9 @@ macro_rules! level {
     };
 }
 
-level!(BASE, "base", edilpir_trace_base, edilpir_paint_base, edilpir_raster_base, edilpir_prepare_base, edilpir_filter_base, edilpir_resolve_base, edilpir_develop_base);
+level!(BASE, "base", edilpir_trace_base, edilpir_paint_base, edilpir_lit_base, edilpir_raster_base, edilpir_prepare_base, edilpir_filter_base, edilpir_resolve_base, edilpir_develop_base);
 #[cfg(target_arch = "x86_64")]
-level!(V3, "avx2", edilpir_trace_v3, edilpir_paint_v3, edilpir_raster_v3, edilpir_prepare_v3, edilpir_filter_v3, edilpir_resolve_v3, edilpir_develop_v3);
+level!(V3, "avx2", edilpir_trace_v3, edilpir_paint_v3, edilpir_lit_v3, edilpir_raster_v3, edilpir_prepare_v3, edilpir_filter_v3, edilpir_resolve_v3, edilpir_develop_v3);
 
 /// Niveles que admite esta CPU, del más básico al mejor.
 pub fn supported() -> Vec<&'static Kernels> {
@@ -283,7 +292,7 @@ mod tests {
             (file, child.expect("Zig"))
         };
         let mut failed = Vec::new();
-        for (file, child) in ["raster.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig", "compose.zig", "track.zig", "skin.zig", "view.zig", "hull.zig"].map(start) {
+        for (file, child) in ["raster.zig", "stage.zig", "lit.zig", "glow.zig", "library.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig", "compose.zig", "track.zig", "skin.zig", "view.zig", "hull.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             if !output.status.success() {
                 failed.push(format!("{file}: {}", String::from_utf8_lossy(&output.stderr)));

@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const m = @import("math.zig");
 const looks = @import("look.zig");
+const lights = @import("backdrop.zig");
 const Look = looks.Look;
 const Span = looks.Span;
 const surface = @import("plane.zig");
@@ -55,32 +56,7 @@ const max_size = 16384;
 const selected_unit: u32 = 0x0100_0000;
 const outline_color: u32 = 0x00FF_A028;
 
-const Level = extern struct { texels: [*]const u32, width: u32, height: u32 };
-
-/// Objeto que se dibuja. Debe coincidir con `Shape` en `src/raster.rs`.
-const Shape = extern struct {
-    positions: [*]const P,
-    position_count: usize,
-    triangles: [*]const [3]u32,
-    triangle_count: usize,
-    /// Por triángulo, o nulo.
-    uvs: ?[*]const [3]Uv,
-    /// Por triángulo, si se resalta; puede tener menos.
-    highlighted: [*]const u8,
-    highlighted_count: usize,
-    /// La imagen y sus reducciones.
-    levels: [*]const Level,
-    level_count: usize,
-    transform: m.Affine,
-    low: P,
-    high: P,
-    color: P,
-    /// Aspecto con la imagen entera, si `painted`.
-    look: Look,
-    average: P,
-    painted: bool,
-    selected: bool,
-};
+const Shape = looks.Shape;
 
 /// Línea o punto sobre la imagen.
 const Mark = extern struct { from: P, to: P, color: u32, width: u8 };
@@ -123,10 +99,14 @@ const Frame = extern struct {
     threads: u32,
     cull: u32,
     grid: u32,
-    /// En lugar de la imagen, escribe el índice de cada objeto más 1.
+    /// 1: en lugar de la imagen, escribe el índice de cada objeto más 1. 2: solo interesa
+    /// `far`, y `pixels` no se toca.
     ids: u32,
     /// Si no es nulo, recibe `near / w` de cada píxel, sin las marcas.
     far: ?[*]f32,
+    /// Con ella, los píxeles se iluminan después de saber qué hay en cada uno. Con `ids` no
+    /// cuenta.
+    lit: ?*const looks.Lit,
 };
 
 /// Cuántos trabajos tiene cada fase; el contorno se hace en dos.
@@ -135,9 +115,11 @@ const Plan = extern struct {
     triangles: usize,
     marks: usize,
     tiles: usize,
+    /// Iluminar cada baldosa, cuando ya se sabe lo que hay en todas.
+    lights: usize,
     spots: usize,
     /// Los de cada clase de alambre, que van una detrás de otra.
-    wires: [wire_kinds.len]usize,
+    wires: [wire_steps]usize,
     outline: usize,
 };
 
@@ -150,6 +132,7 @@ const Table = extern struct {
     triangles: *const fn (*Raster, usize) callconv(.c) void,
     marks: *const fn (*Raster, usize) callconv(.c) void,
     tile: *const fn (*Raster, usize) callconv(.c) void,
+    light: *const fn (*Raster, usize) callconv(.c) void,
     spots: *const fn (*Raster, usize) callconv(.c) void,
     wires: *const fn (*Raster, usize, usize) callconv(.c) void,
     find_outline: *const fn (*Raster, usize) callconv(.c) void,
@@ -166,6 +149,7 @@ const table: Table = .{
     .triangles = fillChunk,
     .marks = fillMarks,
     .tile = drawTile,
+    .light = lightTile,
     .spots = placeSpots,
     .wires = drawWires,
     .find_outline = findOutline,
@@ -236,8 +220,7 @@ const MarkChunk = struct {
     ready: bool = false,
 };
 
-/// Objeto que puede verse, con dónde empiezan sus datos en los búferes.
-const Visible = struct { index: u32, first_vertex: usize, first_triangle: usize };
+const Visible = looks.Visible;
 
 /// Vértices por tarea, contando seguidos los de todos los objetos.
 const batch_size = 8192;
@@ -262,7 +245,19 @@ const Raster = struct {
     /// Solo con alambre: la profundidad de la imagen, y la más lejana de cada celda.
     depth: Buffer(f32) = .{},
     farthest: Buffer(f32) = .{},
+    /// Dónde hay alambre sin elegir, y cómo se funde.
+    woven: Buffer(u32) = .{},
+    weave: Weave = .{},
     spots: Buffer(P) = .{},
+    /// Para iluminar después: qué triángulo se ve en cada píxel, y lo mismo con el cristal.
+    refs: [2]Buffer(u32) = .{ .{}, .{} },
+    glass: Buffer(f32) = .{},
+    has_glass: bool = false,
+    cover: looks.Cover = undefined,
+
+    fn lit(r: *const Raster) ?*const looks.Lit {
+        return if (r.frame.ids == 0) r.frame.lit else null;
+    }
 
     fn wires(r: *const Raster) ?*const Wires {
         return if (r.frame.ids == 0) r.frame.wires else null;
@@ -307,9 +302,12 @@ fn destroy(r: *Raster) callconv(.c) void {
     r.mark_chunks.free();
     r.places.free();
     r.outline.free();
+    r.woven.free();
     r.depth.free();
     r.farthest.free();
     r.spots.free();
+    for (&r.refs) |*b| b.free();
+    r.glass.free();
     page.destroy(r);
 }
 
@@ -338,9 +336,11 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     var triangles: usize = 0;
     var painted = false;
     var outlined = false;
+    var glass = false;
     for (frame.shapes[0..frame.shape_count], 0..) |*s, i| {
         painted = painted or s.painted;
         outlined = outlined or s.selected;
+        glass = glass or s.glass > 0;
         if (s.position_count == 0 or !r.view.maySee(s)) continue;
         try r.visible.push(.{ .index = @intCast(i), .first_vertex = vertices, .first_triangle = triangles });
         vertices += s.position_count;
@@ -355,7 +355,7 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     try lots(MarkChunk, &r.mark_chunks, (frame.mark_count + mark_batch - 1) / mark_batch);
     @memset(frame.seen[0..frame.mark_count], 0);
     r.places.clear();
-    if (painted and frame.ids == 0) {
+    if (painted and frame.ids == 0 and frame.lit == null) {
         try r.places.reserve(frame.shape_count);
         const base = Place.Rays.init(&r.view);
         for (frame.shapes[0..frame.shape_count]) |*s| try r.places.push(Place.init(s, &base));
@@ -363,15 +363,47 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
     const has_outline = outlined and frame.ids == 0;
     const words = (@as(usize, frame.width) + 63) / 64;
     if (has_outline) try r.outline.resize(words * frame.height);
-    var kinds: [wire_kinds.len]usize = @splat(0);
+    var kinds: [wire_steps]usize = @splat(0);
     var spots: usize = 0;
+    const size = @as(usize, frame.width) * frame.height;
+    if (r.wires() != null or r.lit() != null) try r.depth.resize(size);
+    if (r.lit()) |lit| {
+        r.has_glass = glass and lit.glow != null;
+        try r.refs[0].resize(size);
+        if (lit.glow != null) try r.refs[1].resize(size);
+        if (r.has_glass) try r.glass.resize(size) else if (lit.glow != null) @memset(r.refs[1].items, 0);
+        r.view.shift = .{ fixed(-lit.shift[0] * one), fixed(-lit.shift[1] * one) };
+        const rays = Place.Rays.init(&r.view);
+        r.cover = .{
+            .shapes = frame.shapes,
+            .visible = r.visible.items.ptr,
+            .visible_count = r.visible.items.len,
+            .refs = .{ r.refs[0].items.ptr, r.refs[1].items.ptr },
+            .depth = .{ r.depth.items.ptr, r.glass.items.ptr },
+            .width = frame.width,
+            .height = frame.height,
+            .near = frame.near,
+            .eye = frame.eye,
+            .corner = rays.corner + rays.across * splat(lit.shift[0]) + rays.down * splat(lit.shift[1]),
+            .across = rays.across,
+            .down = rays.down,
+            .pixels = frame.pixels,
+            .lit = lit,
+        };
+    }
     if (r.wires()) |w| {
-        try r.depth.resize(@as(usize, frame.width) * frame.height);
         try r.farthest.resize(cells(frame.width) * cells(frame.height));
         try r.spots.resize(w.count);
         spots = batches(w.count);
-        for (&kinds, wire_kinds) |*k, kind| {
-            k.* = if (!kind.points) batches(w.edge_count) else if (w.points_on != null) spots else 0;
+        try r.woven.resize(size);
+        r.weave = Weave.init(r, w);
+        for (&kinds, 0..) |*k, i| {
+            if (i == melt_step) {
+                k.* = (frame.height + outline_rows - 1) / outline_rows;
+                continue;
+            }
+            const kind = wire_kinds[i - @intFromBool(i > melt_step)];
+            k.* = if (!kind.points) batches(w.edge_count) else if (w.points_on != null and (kind.chosen or r.weave.points)) spots else 0;
         }
     }
     plan.* = .{
@@ -379,6 +411,7 @@ fn prepare(r: *Raster, frame: *const Frame, plan: *Plan) Error!void {
         .triangles = count,
         .marks = r.mark_chunks.items.len,
         .tiles = r.columns * r.rows,
+        .lights = if (r.lit() != null) r.columns * r.rows else 0,
         .spots = spots,
         .wires = kinds,
         .outline = if (has_outline) (frame.height + outline_rows - 1) / outline_rows else 0,
@@ -442,6 +475,8 @@ const View = struct {
     forward: V,
     near: f32,
     light: V,
+    /// Lo que se corre la imagen, en punto fijo.
+    shift: [2]i32 = .{ 0, 0 },
     /// Tamaño en unidades de punto fijo.
     wide: f32,
     tall: f32,
@@ -482,8 +517,8 @@ const View = struct {
         const inv = 1.0 / w;
         return .{
             .clip = at,
-            .x = fixed((0.5 + 0.5 * x * inv) * s.wide),
-            .y = fixed((0.5 - 0.5 * y * inv) * s.tall),
+            .x = fixed((0.5 + 0.5 * x * inv) * s.wide) +% s.shift[0],
+            .y = fixed((0.5 - 0.5 * y * inv) * s.tall) +% s.shift[1],
             .z = s.near * inv,
             .code = code,
         };
@@ -644,6 +679,8 @@ const Triangle = struct {
     z_min: f32,
     z_max: f32,
     color: u32,
+    /// Es de cristal, y va aparte para que se sepa qué hay detrás.
+    behind: bool = false,
 
     /// `null` si es degenerado, no cubre ningún centro de píxel o es una cara
     /// trasera que se debe descartar.
@@ -685,6 +722,7 @@ const Triangle = struct {
         t.z_min = @min(a.z, b.z, c.z);
         t.z_max = @max(a.z, b.z, c.z);
         t.color = 0;
+        t.behind = false;
         return t;
     }
 
@@ -750,6 +788,9 @@ const Coat = struct {
     mark: u32,
     cull: bool,
     ids: bool,
+    /// Se ilumina después: basta saber qué triángulo es. El primero del objeto.
+    later: bool,
+    first: usize,
     paint: bool,
     width: i32,
     height: i32,
@@ -772,6 +813,8 @@ fn fillShape(r: *Raster, chunk: *Chunk, s: *const Shape, v: Visible, first: usiz
         .mark = if (s.selected) (v.index % 255 + 1) * selected_unit else 0,
         .cull = f.cull != 0,
         .ids = f.ids != 0,
+        .later = r.lit() != null,
+        .first = v.first_triangle,
         .paint = s.painted,
         .width = @intCast(f.width),
         .height = @intCast(f.height),
@@ -801,6 +844,9 @@ inline fn push(r: *Raster, chunk: *Chunk, s: *const Shape, coat: *const Coat, v:
     const tiles = t.tiles();
     if (coat.ids) {
         t.color = coat.index + 1;
+    } else if (coat.later) {
+        t.color = @intCast(coat.first + number + 1);
+        t.behind = r.has_glass and s.glass > 0;
     } else {
         const own = s.triangles[number];
         const p: V = s.positions[own[0]];
@@ -974,13 +1020,55 @@ inline fn drawMark(canvas: *const Canvas, mark: *const ScreenMark) bool {
 /// guardarlas, y varios hilos pueden pintar a la vez con el mismo resultado siempre.
 const Kind = struct { points: bool, chosen: bool, color: u32, width: i32 };
 
-/// Lo elegido va encima, y los vértices, encima de las aristas.
+/// Cómo se dibuja una malla según lo apretadas que caigan sus aristas en la imagen: con
+/// pocos píxeles entre una y otra, el alambre opaco la dejaría negra y no se vería la forma.
+const Weave = struct {
+    /// De 256, lo que tapa el alambre sin elegir.
+    cover: u32 = 256,
+    /// Lo que se le quita de grosor a cada marca.
+    thin: i32 = 0,
+    points: bool = true,
+
+    /// Con el largo medio en píxeles de unas cuantas aristas.
+    fn init(r: *const Raster, w: *const Wires) Weave {
+        const samples = 512;
+        const step = @max(w.edge_count / samples, 1);
+        var sum: f32 = 0;
+        var count: f32 = 0;
+        var i: usize = 0;
+        while (i < w.edge_count) : (i += step) {
+            const a = r.view.from(m.point(&w.to_world, w.positions[w.edges[i][0]]));
+            const b = r.view.from(m.point(&w.to_world, w.positions[w.edges[i][1]]));
+            if (!r.view.holds(a) or !r.view.holds(b)) continue;
+            const from = r.view.place(a);
+            const to = r.view.place(b);
+            sum += @min(std.math.hypot(from[0] - to[0], from[1] - to[1]), 100);
+            count += 1;
+        }
+        if (count == 0) return .{};
+        const long = sum / count;
+        return .{
+            .cover = @intFromFloat(256 * @min(@max(long / 24, 0.2), 1)),
+            .thin = if (long < 9) 4 else if (long < 18) 2 else 0,
+            .points = long >= 7,
+        };
+    }
+};
+
+/// Lo elegido va encima, y los vértices, encima de las aristas. Las aristas sin elegir se
+/// apuntan aparte y se funden todas a la vez: donde se cruzan no oscurecen dos veces, y da
+/// igual qué hilo llegue antes.
 const wire_kinds = [_]Kind{
-    .{ .points = false, .chosen = false, .color = 0x14161A, .width = 1 },
+    .{ .points = false, .chosen = false, .color = 1, .width = 1 },
     .{ .points = false, .chosen = true, .color = 0xFFA028, .width = 2 },
     .{ .points = true, .chosen = false, .color = 0x14161A, .width = 5 },
     .{ .points = true, .chosen = true, .color = 0xFFA028, .width = 7 },
 };
+
+const wire_color = 0x14161A;
+/// Entre las aristas sin elegir y lo demás va el fundido, por grupos de filas.
+const wire_steps = wire_kinds.len + 1;
+const melt_step = 1;
 
 fn batches(count: usize) usize {
     return (count + mark_batch - 1) / mark_batch;
@@ -994,10 +1082,37 @@ fn cells(pixels: usize) usize {
 }
 
 /// Guarda la profundidad de una baldosa y la más lejana de cada celda.
+/// Con `ids` 2, detrás de la imagen va cada cuadro de `looks.block` píxeles: si en él solo hay
+/// un plano, su altura y lo que cambia por píxel; si hay más, algo que no es un número.
+fn keepPeaks(tile: *const Tile, far: [*]f32, width: usize, height: usize) void {
+    const step = looks.block;
+    const across = (width + step - 1) / step;
+    var y: usize = 0;
+    while (y < tile.h) : (y += step) {
+        var x: usize = 0;
+        while (x < tile.w) : (x += step) {
+            const Line = @Vector(step, f32);
+            const first = tile.depth[y][x];
+            const dx = (tile.depth[y][x + step - 1] - first) / (step - 1);
+            const dy = (tile.depth[y + step - 1][x] - first) / (step - 1);
+            // Un plano, visto en perspectiva, cambia siempre lo mismo de un píxel a otro.
+            const slope = @as(Line, @splat(dx)) * @as(Line, std.simd.iota(f32, step));
+            var most: Line = @splat(0);
+            for (tile.depth[y..][0..step], 0..) |*row, k| {
+                most = @max(most, @abs(@as(Line, row[x..][0..step].*) - slope - @as(Line, @splat(first + dy * real(k)))));
+            }
+            const flat = @reduce(.Max, most) <= first * 2e-4;
+            const out = far[width * height + ((tile.oy + y) / step * across + (tile.ox + x) / step) * 3 ..][0..3];
+            out.* = .{ if (flat) first else std.math.nan(f32), dx, dy };
+        }
+    }
+}
+
 fn keepDepth(r: *Raster, tile: *const Tile) void {
     const width: usize = r.frame.width;
     for (tile.depth[0..tile.h], tile.oy..) |*row, y| {
         @memcpy(r.depth.items[y * width + tile.ox ..][0..tile.w], row[0..tile.w]);
+        @memset(r.woven.items[y * width + tile.ox ..][0..tile.w], 0);
     }
     var y: usize = 0;
     while (y < tile.h) : (y += patch) {
@@ -1057,15 +1172,31 @@ inline fn buried(r: *const Raster, from: P, to: P, width: i32) bool {
 
 fn drawWires(r: *Raster, which: usize, job: usize) callconv(.c) void {
     switch (which) {
-        inline 0...wire_kinds.len - 1 => |i| drawKind(r, wire_kinds[i], job),
+        melt_step => melt(r, job),
+        inline 0, 2...wire_steps - 1 => |i| drawKind(r, wire_kinds[i - @intFromBool(i > melt_step)], job),
         else => unreachable,
+    }
+}
+
+fn melt(r: *Raster, job: usize) void {
+    const width: usize = r.frame.width;
+    const from = job * outline_rows * width;
+    const to = @min(from + outline_rows * width, width * r.frame.height);
+    const cover = r.weave.cover;
+    const pair: u32 = 0xFF00FF;
+    for (r.frame.pixels[from..to], r.woven.items[from..to]) |*p, on| {
+        const amount = on * cover;
+        const rest = 256 - amount;
+        const ends = ((p.* & pair) * rest + (wire_color & pair) * amount) >> 8 & pair;
+        const middle = ((p.* >> 8 & 0xFF) * rest + (wire_color >> 8 & 0xFF) * amount) & 0xFF00;
+        p.* = p.* & 0xFF00_0000 | ends | middle;
     }
 }
 
 fn drawKind(r: *Raster, comptime kind: Kind, job: usize) void {
     const w = r.frame.wires.?;
     const canvas: Canvas = .{
-        .color = r.frame.pixels,
+        .color = if (!kind.chosen and !kind.points) r.woven.items.ptr else r.frame.pixels,
         .depth = r.depth.items.ptr,
         .stride = r.frame.width,
         .origin = .{ 0, 0 },
@@ -1075,6 +1206,7 @@ fn drawKind(r: *Raster, comptime kind: Kind, job: usize) void {
     const from = job * mark_batch;
     const to = @min(from + mark_batch, if (kind.points) w.count else w.edge_count);
     const spots = r.spots.items;
+    const width = @max(kind.width - if (kind.points) r.weave.thin else @divTrunc(r.weave.thin, 4), 1);
     for (on[from..to], from..) |chosen, i| {
         if (chosen != kind.chosen) continue;
         const ends: [2]u32 = if (kind.points) @splat(@intCast(i)) else w.edges[i];
@@ -1086,8 +1218,8 @@ fn drawKind(r: *Raster, comptime kind: Kind, job: usize) void {
             a[2] *= closeness(r);
             b[2] *= closeness(r);
         }
-        if (buried(r, a, b, kind.width)) continue;
-        _ = drawMark(&canvas, &.{ .from = a, .to = b, .color = kind.color, .width = kind.width, .index = 0 });
+        if (buried(r, a, b, width)) continue;
+        _ = drawMark(&canvas, &.{ .from = a, .to = b, .color = kind.color, .width = width, .index = 0 });
     }
 }
 
@@ -1103,19 +1235,40 @@ const Tile = struct {
     depth: [tile_size][tile_size]f32,
 };
 
-fn drawTile(r: *Raster, index: usize) callconv(.c) void {
-    const f = &r.frame;
+fn openTile(r: *const Raster, index: usize) Tile {
     var tile: Tile = undefined;
     tile.ox = index % r.columns * tile_size;
     tile.oy = index / r.columns * tile_size;
-    tile.w = @min(tile_size, f.width - tile.ox);
-    tile.h = @min(tile_size, f.height - tile.oy);
-    for (&tile.color, 0..) |*row, y| @memset(row, if (f.ids != 0) 0 else background(tile.oy + y, f.height));
+    tile.w = @min(tile_size, r.frame.width - tile.ox);
+    tile.h = @min(tile_size, r.frame.height - tile.oy);
+    return tile;
+}
+
+/// Copia una lista de la baldosa a la imagen, o al revés.
+inline fn keep(comptime T: type, r: *const Raster, tile: *const Tile, own: *const [tile_size][tile_size]T, out: [*]T) void {
+    for (own[0..tile.h], tile.oy..) |*row, y| @memcpy(out[y * r.frame.width + tile.ox ..][0..tile.w], row[0..tile.w]);
+}
+
+fn drawTile(r: *Raster, index: usize) callconv(.c) void {
+    const f = &r.frame;
+    var tile = openTile(r, index);
+    const later = r.lit() != null;
+    for (&tile.color, 0..) |*row, y| @memset(row, if (f.ids != 0 or later) 0 else lights.backdrop(tile.oy + y, f.height));
     @memset(std.mem.asBytes(&tile.depth), 0);
-    for (r.chunks.items) |*chunk| {
-        if (!chunk.ready) continue;
-        for (chunk.bins.of(index)) |i| fillTriangle(&tile, &chunk.triangles.items[i]);
+    if (later) {
+        fillTile(r, &tile, index, false);
+        keep(u32, r, &tile, &tile.color, r.refs[0].items.ptr);
+        keep(f32, r, &tile, &tile.depth, r.depth.items.ptr);
+        if (f.far) |far| keep(f32, r, &tile, &tile.depth, far);
+        if (!r.has_glass) return;
+        // El cristal, solo donde nada lo tapa.
+        @memset(std.mem.asBytes(&tile.color), 0);
+        fillTile(r, &tile, index, true);
+        keep(u32, r, &tile, &tile.color, r.refs[1].items.ptr);
+        keep(f32, r, &tile, &tile.depth, r.glass.items.ptr);
+        return;
     }
+    fillTile(r, &tile, index, false);
     if (r.places.items.len > 0) for (r.chunks.items) |*chunk| {
         if (!chunk.ready) continue;
         for (chunk.painted_bins.of(index)) |i| {
@@ -1123,11 +1276,42 @@ fn drawTile(r: *Raster, index: usize) callconv(.c) void {
             paintTriangle(r, &tile, &chunk.triangles.items[painted.triangle], painted);
         }
     };
-    if (f.grid != 0 and f.ids == 0) drawGrid(&tile, &r.view);
-    if (r.wires() != null) keepDepth(r, &tile);
-    if (f.far) |far| for (tile.depth[0..tile.h], tile.oy..) |*row, y| {
-        @memcpy(far[y * f.width + tile.ox ..][0..tile.w], row[0..tile.w]);
-    };
+    finishTile(r, &tile, index);
+}
+
+fn fillTile(r: *const Raster, tile: *Tile, index: usize, behind: bool) void {
+    for (r.chunks.items) |*chunk| {
+        if (!chunk.ready) continue;
+        for (chunk.bins.of(index)) |i| {
+            const t = &chunk.triangles.items[i];
+            if (t.behind == behind) fillTriangle(tile, t);
+        }
+    }
+}
+
+/// Ilumina una baldosa cuando ya se sabe lo que hay en las demás, y le pone lo de encima.
+fn lightTile(r: *Raster, index: usize) callconv(.c) void {
+    const f = &r.frame;
+    var tile = openTile(r, index);
+    const x: u32 = @intCast(tile.ox);
+    const y: u32 = @intCast(tile.oy);
+    f.lit.?.draw(&r.cover, x, y, x + @as(u32, @intCast(tile.w)), y + @as(u32, @intCast(tile.h)));
+    for (tile.color[0..tile.h], tile.depth[0..tile.h], tile.oy..) |*color, *depth, row| {
+        const at = row * f.width + tile.ox;
+        @memcpy(color[0..tile.w], f.pixels[at..][0..tile.w]);
+        @memset(depth, 0);
+        @memcpy(depth[0..tile.w], (if (r.has_glass) r.glass.items else r.depth.items)[at..][0..tile.w]);
+    }
+    finishTile(r, &tile, index);
+}
+
+/// Pone la cuadrícula y las marcas, y lleva la baldosa a la imagen.
+fn finishTile(r: *Raster, tile: *Tile, index: usize) void {
+    const f = &r.frame;
+    if (f.grid != 0 and f.ids == 0) drawGrid(tile, &r.view);
+    if (r.wires() != null) keepDepth(r, tile);
+    if (f.lit == null or f.ids != 0) if (f.far) |far| keep(f32, r, tile, &tile.depth, far);
+    if (f.ids == 2) return keepPeaks(tile, f.far.?, f.width, f.height);
     const canvas: Canvas = .{
         .color = @ptrCast(&tile.color),
         .depth = @ptrCast(&tile.depth),
@@ -1143,18 +1327,7 @@ fn drawTile(r: *Raster, index: usize) callconv(.c) void {
             if (drawMark(&canvas, mark)) @atomicStore(u8, &f.seen[mark.index], 1, .monotonic);
         }
     }
-    for (tile.color[0..tile.h], tile.oy..) |*row, y| {
-        @memcpy(f.pixels[y * f.width + tile.ox ..][0..tile.w], row[0..tile.w]);
-    }
-}
-
-fn background(y: usize, height: u32) u32 {
-    const t = @as(f32, @floatFromInt(y)) / @as(f32, @floatFromInt(height));
-    var color: u32 = 0;
-    for ([3][2]f32{ .{ 58, 26 }, .{ 62, 27 }, .{ 70, 31 } }) |c| {
-        color = color << 8 | @as(u32, @intCast(whole(c[0] + (c[1] - c[0]) * t, 0, 255)));
-    }
-    return color;
+    keep(u32, r, tile, &tile.color, f.pixels);
 }
 
 /// Tramo exacto de `0..=last` en el que las tres aristas son no negativas.
@@ -1398,18 +1571,6 @@ const Place = struct {
     }
 };
 
-/// El aspecto con la imagen reducida `level` veces.
-fn lookOf(s: *const Shape, level: usize) Look {
-    var look = s.look;
-    if (look.pattern == looks.pattern_image) {
-        const own = s.levels[@min(level, s.level_count - 1)];
-        look.texels = own.texels;
-        look.width = own.width;
-        look.height = own.height;
-    }
-    return look;
-}
-
 /// Pinta un triángulo ya rellenado, solo donde quedó visible: lo que no lleva
 /// dibujo no paga nada. El color lo calcula el mismo núcleo que usa el render.
 fn paintTriangle(r: *const Raster, tile: *Tile, t: *const Triangle, painted: *const Painted) void {
@@ -1485,7 +1646,7 @@ fn paintTriangle(r: *const Raster, tile: *Tile, t: *const Triangle, painted: *co
             fade = if (std.math.isNan(fade)) 1 else @min(@max(fade, 0), 1);
         }
         const own: Span = .{
-            .look = lookOf(s, level),
+            .look = s.at(level),
             .eye = place.eye,
             .direction = ray(start, place.across, box.x0 + lo + from),
             .step = place.across,
@@ -1510,8 +1671,22 @@ const reach_x = [8]isize{ -1, 1, 0, 0, -2, 2, 0, 0 };
 const reach_y = [8]isize{ 0, 0, -1, 1, 0, 0, -2, 2 };
 
 /// Marca los píxeles que tocan un objeto seleccionado distinto del suyo. Entre
-/// dos seleccionados, la línea va solo por uno de los lados.
+/// dos seleccionados, la línea va solo por uno de los lados. Lo que está delante de
+/// lo elegido no lleva línea: solo rodea al que tapa, no al tapado.
 fn findOutline(r: *Raster, job: usize) callconv(.c) void {
+    if (r.wires() != null or r.lit() != null) {
+        findEdges(true, r, job);
+    } else {
+        findEdges(false, r, job);
+    }
+}
+
+/// Cuánto más cerca ha de estar un píxel para darlo por «delante». Lo que se toca
+/// (la base de un cubo y su suelo) queda por debajo y conserva la línea.
+const before: f32 = 1.01;
+
+fn findEdges(comptime deep: bool, r: *Raster, job: usize) void {
+    const depth: []const f32 = if (r.has_glass) r.glass.items else r.depth.items;
     const width: usize = r.frame.width;
     const height: usize = r.frame.height;
     const words = (width + 63) / 64;
@@ -1528,7 +1703,13 @@ fn findOutline(r: *Raster, job: usize) callconv(.c) void {
                 var top: U = @splat(0);
                 inline for (reach_x, reach_y) |dx, dy| {
                     const near = @as(isize, @intCast(at)) + dy * @as(isize, @intCast(width)) + dx;
-                    top = @max(top, @as(U, pixels[@intCast(near)..][0..lanes].*) >> @splat(24));
+                    var other = @as(U, pixels[@intCast(near)..][0..lanes].*) >> @splat(24);
+                    if (deep) {
+                        const mine: F = depth[at..][0..lanes].*;
+                        const theirs: F = depth[@intCast(near)..][0..lanes].*;
+                        other = @select(u32, theirs * @as(F, @splat(before)) >= mine, other, @as(U, @splat(0)));
+                    }
+                    top = @max(top, other);
                 }
                 const bits: u64 = @as(std.meta.Int(.unsigned, lanes), @bitCast(top > own));
                 const low = x % 64;
@@ -1542,7 +1723,9 @@ fn findOutline(r: *Raster, job: usize) callconv(.c) void {
                 const nx = @as(isize, @intCast(x)) + dx;
                 const ny = @as(isize, @intCast(y)) + dy;
                 if (nx < 0 or ny < 0 or nx >= width or ny >= height) continue;
-                if (pixels[@as(usize, @intCast(ny)) * width + @as(usize, @intCast(nx))] >> 24 > own) {
+                const near = @as(usize, @intCast(ny)) * width + @as(usize, @intCast(nx));
+                if (deep and depth[near] * before < depth[y * width + x]) continue;
+                if (pixels[near] >> 24 > own) {
                     found[x / 64] |= @as(u64, 1) << @intCast(x % 64);
                     break;
                 }

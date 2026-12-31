@@ -4,6 +4,11 @@ mod animation;
 mod clones;
 mod curve;
 mod document;
+mod family;
+mod role;
+mod script;
+pub use script::Tongue;
+pub use role::{Role, RoleKind};
 mod format;
 mod hair;
 #[cfg(test)]
@@ -23,7 +28,7 @@ mod texture;
 pub use animation::{Curves, Ease, MAX_FRAME, Motion, Moves, Side, Timeline, Tints, Track};
 pub use document::Document;
 pub use texture::{Texture, encode_png, stored_png};
-pub use format::{load, save};
+pub use format::{from_bytes, load, save, to_bytes};
 pub use hair::{Hair, Sight};
 pub use swarm::{Swarm, SwarmShape};
 pub use clones::Clones;
@@ -205,6 +210,10 @@ pub struct Object {
     /// Claves del material.
     pub tints: Tints,
     link: Link,
+    family: family::Family,
+    /// Lo que hace cuando se juega.
+    pub role: Role,
+    script: Text,
 }
 
 impl Object {
@@ -238,6 +247,9 @@ impl Object {
             knots: Knots::default(),
             tints: Tints::default(),
             link: Link::default(),
+            family: family::Family::default(),
+            role: Role::default(),
+            script: Text::default(),
             smooth,
             resting: false,
             hidden: false,

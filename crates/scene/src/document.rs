@@ -71,6 +71,13 @@ impl Document {
         document
     }
 
+    /// Documento con todo por guardar, como el que se recupera de una copia.
+    pub fn unsaved(scene: Scene) -> Document {
+        let mut document = Document::new(scene);
+        document.saved = Scene::default();
+        document
+    }
+
     /// Fotograma en el que están colocados los objetos animados.
     pub fn frame(&self) -> f32 {
         self.frame

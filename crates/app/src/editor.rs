@@ -10,6 +10,12 @@ mod combing;
 mod curves;
 mod sculpt;
 mod sequence;
+mod settings;
+mod keep;
+mod play;
+mod start;
+mod code;
+mod shelf;
 mod skeleton;
 mod nodes;
 mod timeline;
@@ -29,11 +35,11 @@ use edilpir_kernels::view::{center, Drag, Motion, MotionKind, Tool};
 use edilpir_math::{Affine, Vec3, vec3};
 use edilpir_kernels::compose::needs_depth;
 use edilpir_kernels::shader::Node;
-use edilpir_kernels::render::{Depth, Steps, finish_view};
+use edilpir_kernels::render::{Depth, Steps, blend, finish_view, polish};
 use edilpir_pathtrace::{PathTracer, Waker};
 use edilpir_platform::{Button, Event, Font, Key, Modifiers, Pointer, rasterize_font};
 use panels::Menu;
-use edilpir_raster::{Camera, Image, Instance, Mark, Options, Renderer};
+use edilpir_raster::{Camera, Image, Instance, Mark, Options, Renderer, Shine, Style};
 use edilpir_scene::{Document, ObjectId, Pattern, Scene, Shared, Transform};
 use edilpir_kernels::tasks::Pool;
 use edilpir_ui::{Canvas, Digits, Input, Rect, TEXT, Ui};
@@ -58,6 +64,10 @@ const AXIS_COLORS: [u32; 3] = [0xEB4655, 0x6CC04A, 0x4682F5];
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     New,
+    /// Una escena de las de la pantalla de inicio.
+    Begin(u32),
+    /// Abrir lo que se salvó de un cierre inesperado.
+    Rescue,
     Open,
     /// Abrir un proyecto concreto.
     OpenPath(PathBuf),
@@ -67,6 +77,10 @@ pub enum Request {
     ExportModel,
     /// Elegir dónde guardar la animación, imagen a imagen.
     ExportSequence,
+    /// Hacer de la escena un programa que se abre solo.
+    ExportGame,
+    /// Preguntar si se ejecutan los scripts que trae el proyecto, para jugar.
+    RunScripts,
     /// Elegir un sonido para la animación.
     OpenSound,
     /// Elegir una imagen o un vídeo para el montaje.
@@ -195,6 +209,22 @@ pub struct Editor {
     renderer: Renderer,
     live: Live,
     is_live: bool,
+    /// Cómo se ilumina la vista cuando no es un render.
+    style: Style,
+    taste: settings::Taste,
+    /// Lo que se mueve va a pasos exactos. Con Ctrl, al revés.
+    magnet: bool,
+    ctrl: bool,
+    /// Dónde se guardan las preferencias, y lo último que se escribió.
+    kept: Option<(PathBuf, [u32; 11])>,
+    keep: keep::Kept,
+    start: start::Start,
+    /// Presente mientras se juega.
+    game: Option<Box<play::Game>>,
+    /// Este programa es un juego, sin editor.
+    alone: bool,
+    shelf: shelf::Shelf,
+    code: code::Coder,
     font: Font,
     view: Image,
     /// Lo que se pone encima de la escena, y la vista con ello.
@@ -249,7 +279,22 @@ pub struct Editor {
     last_press: Option<(Instant, (i32, i32))>,
     /// Lo que muestra `view` y lo que se tardó en dibujar, si no es un render.
     shown: Option<(Shown, f32)>,
+    soft: Soft,
 }
+
+/// Las veces que se ha dibujado la misma vista mientras nada cambia. La media de todas sale
+/// sin dientes de sierra ni grano.
+#[derive(Default)]
+struct Soft {
+    sums: Vec<[u16; 4]>,
+    count: u32,
+    /// La imagen antes de suavizar sus bordes.
+    room: Vec<u32>,
+}
+
+/// Cuántas se suman: la de materiales tiene más que promediar.
+const SOFT_PASSES: u32 = 16;
+const MATERIAL_PASSES: u32 = 48;
 
 /// Todo lo que determina el dibujo de la vista de trabajo.
 #[derive(PartialEq)]
@@ -267,6 +312,9 @@ struct Shown {
     bone: Option<usize>,
     /// El que se ve entero aunque otros lo corten.
     shaped: Option<ObjectId>,
+    style: Style,
+    /// Los rincones, y si se ve la cuadrícula.
+    how: (bool, bool),
 }
 
 impl Editor {
@@ -291,6 +339,17 @@ impl Editor {
                 preparing: false,
             },
             is_live: false,
+            style: Style::Solid,
+            taste: settings::Taste::default(),
+            magnet: false,
+            ctrl: false,
+            kept: None,
+            keep: keep::Kept::default(),
+            start: start::Start::default(),
+            game: None,
+            alone: false,
+            shelf: shelf::Shelf::default(),
+            code: code::Coder::default(),
             font: Font::default(),
             view: Image::default(),
             frame: Vec::new(),
@@ -329,12 +388,14 @@ impl Editor {
             flight: None,
             last_press: None,
             shown: None,
+            soft: Soft::default(),
         }
     }
 
     /// Sustituye el documento, sin comprobar cambios pendientes.
     pub fn replace(&mut self, scene: Scene, path: Option<PathBuf>) {
         self.frame_all(Scene::bounds(&scene.objects));
+        self.forget_code();
         self.document = Document::new(scene);
         self.path = path;
         self.modal = None;
@@ -352,6 +413,9 @@ impl Editor {
     }
 
     pub fn title(&self) -> String {
+        if self.alone {
+            return self.path.as_deref().map_or_else(String::new, file_name);
+        }
         let name = self.path.as_deref().map_or("Sin título".into(), file_name);
         let mark = if self.document.has_unsaved_changes() { "*" } else { "" };
         format!("{name}{mark} - Edilpir")
@@ -381,9 +445,15 @@ impl Editor {
     // ------------------------------------------------------------- eventos
 
     pub fn event(&mut self, event: Event) -> Option<Request> {
+        if self.game.is_some() {
+            return self.play_event(event);
+        }
         self.sync_modes();
         match event {
-            Event::MouseMove { x, y, modifiers } => self.mouse_move((x, y), modifiers.shift),
+            Event::MouseMove { x, y, modifiers } => {
+                self.ctrl = modifiers.ctrl;
+                self.mouse_move((x, y), modifiers.shift);
+            }
             Event::MouseDown { button, x, y, modifiers } => {
                 self.mouse_down(button, (x, y), modifiers);
             }
@@ -436,6 +506,10 @@ impl Editor {
                 } else if self.strip.contains(self.input.mouse()) {
                     let wheel = &mut self.strip.panel.wheel;
                     *(if modifiers.shift { &mut wheel[1] } else { &mut wheel[0] }) += steps;
+                } else if self.code.contains(self.input.mouse()) {
+                    self.code.wheel(steps, modifiers.shift);
+                } else if self.shelf.contains(self.input.mouse()) {
+                    self.shelf.wheel(steps);
                 } else if self.graph.contains(self.input.mouse()) {
                     self.graph.wheel(steps, modifiers.shift);
                 } else if self.area.contains(self.input.mouse()) {
@@ -449,7 +523,12 @@ impl Editor {
                     self.side.wheel += steps;
                 }
             }
+            // Solo sirven para jugar.
+            Event::Key(Key::Shift, _) | Event::KeyUp(_) | Event::Turn { .. } | Event::Blur => {}
+            Event::Key(key, modifiers) if self.code_key(key, modifiers.ctrl, modifiers.shift) => {}
             Event::Key(key, modifiers) => return self.key(key, modifiers.ctrl, modifiers.shift),
+            Event::Text(letter) if self.shell.filtering => self.shell.filter.add(letter),
+            Event::Text(letter) if self.is_coding() => self.type_code(letter),
             Event::Text(letter) => {
                 if self.shell.naming().is_some() || self.shell.menu == Menu::Search {
                     self.shell.words.add(letter);
@@ -481,6 +560,8 @@ impl Editor {
         self.last_press = (button == Button::Left && !self.input.twice).then(|| (Instant::now(), at));
         // Pulsar en cualquier sitio acepta el nombre que se escribía.
         self.finish_naming();
+        self.shell.filtering = false;
+        self.focus_code(at);
         if self.shell.is_open() {
             if button == Button::Left {
                 self.input.pressed = true;
@@ -512,6 +593,9 @@ impl Editor {
         }
         if self.area.contains(at) {
             self.input.commit_typing();
+            if button == Button::Left && self.choose_style() {
+                return;
+            }
             self.flight = None;
             let ball = if button == Button::Left { self.ball() } else { None };
             let free = !modifiers.ctrl && !self.box_armed && ball.is_none();
@@ -583,7 +667,14 @@ impl Editor {
             return None;
         }
         if self.shell.is_open() {
+            if self.shell.menu == Menu::Ring && key == Key::Char('W') {
+                self.shell.menu = Menu::None;
+            }
             self.shell.key(key);
+            return None;
+        }
+        if self.shell.filtering {
+            self.shell.filter_key(key);
             return None;
         }
         // Al escribir un valor, el teclado numérico da cifras; si no, cambia la vista.
@@ -668,8 +759,20 @@ impl Editor {
                 self.start_naming(self.document.selection());
                 return None;
             }
+            Key::F5 => {
+                return self.start_game();
+            }
+            Key::F4 => {
+                self.toggle_code();
+                return None;
+            }
             Key::F3 => {
                 self.shell.open(Menu::Search, (0, 0));
+                return None;
+            }
+            Key::Char('W') if !ctrl => {
+                let at = self.input.mouse();
+                self.shell.open(Menu::Ring, at);
                 return None;
             }
             Key::Left | Key::Right => {
@@ -685,6 +788,7 @@ impl Editor {
             return None;
         }
         match (key, ctrl) {
+            (Key::Char(','), true) => self.shell.open(Menu::Settings, (0, 0)),
             (Key::Char('Z'), true) if shift => self.step_history(false),
             (Key::Char('Z'), true) => self.step_history(true),
             (Key::Char('Y'), true) => self.step_history(false),
@@ -693,16 +797,26 @@ impl Editor {
             (Key::Char('S'), true) if shift => return Some(Request::SaveAs),
             (Key::Char('S'), true) => return Some(Request::Save),
             (Key::Char('H'), true) => self.show_all(),
+            (Key::Char('C'), true) if self.edit.is_none() && !self.is_shaping() => {
+                self.copy();
+            }
+            (Key::Char('X'), true) if self.edit.is_none() && !self.is_shaping() => self.cut_out(),
+            (Key::Char('V'), true) if self.edit.is_none() && !self.is_shaping() => self.paste(),
             (Key::Char('+'), true) if self.edit.is_none() && !self.is_shaping() => self.combine(Solid::Join),
             (Key::Char('-'), true) if self.edit.is_none() && !self.is_shaping() => self.combine(Solid::Subtract),
             (Key::Char('-'), _) if shift && self.edit.is_none() && !self.is_shaping() => self.link(Solid::Subtract),
             (Key::Char('A'), true) if self.edit.is_none() && !self.is_shaping() => self.apply_scale(),
+            (Key::Char('G'), true) if self.edit.is_none() && !self.is_shaping() => self.group(),
+            (Key::Char('P'), true) if self.edit.is_none() && !self.is_shaping() => {
+                if shift { self.release() } else { self.adopt(None) }
+            }
             (_, true) => {}
             (Key::Char('A'), _) if shift => {
                 let at = self.input.mouse();
                 self.shell.open(Menu::Add, at);
             }
             (Key::Char('H'), _) if shift => self.hide(),
+            (Key::Tab, _) if shift => self.magnet = !self.magnet,
             (Key::Tab, _) => self.toggle_edit(),
             (Key::Char('E'), _) => self.toggle_sculpt(),
             (Key::Char('H'), _) => self.toggle_skeleton(),
@@ -718,6 +832,15 @@ impl Editor {
             (Key::Char('Q'), _) => self.toggle_split(),
             (Key::Char('N'), _) => self.toggle_nodes(shift as u32),
             (Key::Char('V'), _) => self.is_live = !self.is_live,
+            (Key::Char('Z'), _) => self.set_style(match self.style {
+                // Al salir del render se vuelve a lo que había.
+                old if self.is_live => old,
+                Style::Solid => Style::Material,
+                Style::Material => Style::Wire,
+                Style::Wire => Style::Solid,
+            }),
+
+            (Key::Char('M'), _) if shift => self.shelf.open = !self.shelf.open,
             (Key::Char('F') | Key::Home, _) => self.focus(),
             (Key::F12, _) => return Some(Request::ExportImage),
             (Key::Escape, _) => self.document.select(None),
@@ -768,13 +891,12 @@ impl Editor {
         let Some(ids) = self.some_selected() else { return };
         self.document.checkpoint();
         let (mut changed, mut problem) = (false, None);
-        for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id)) {
-            if object.is_unscaled() {
-                continue;
-            }
-            match Shared::make_mut(object).apply_scale() {
+        let stretched = self.document.scene.objects.iter().filter(|o| ids.contains(&o.id) && !o.is_unscaled());
+        let stretched: Vec<_> = stretched.map(|o| (o.id, o.name.to_string())).collect();
+        for (id, name) in stretched {
+            match self.document.scene.apply_scale(id) {
                 Ok(()) => changed = true,
-                Err(error) => problem = Some(format!("{}: {error}", &*object.name)),
+                Err(error) => problem = Some(format!("{name}: {error}")),
             }
         }
         if !changed {
@@ -884,7 +1006,8 @@ impl Editor {
     }
 
     fn hide(&mut self) {
-        let Some(ids) = self.some_selected() else { return };
+        let Some(mut ids) = self.some_selected() else { return };
+        ids.extend(self.document.scene.descendants(&ids));
         self.document.checkpoint();
         for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id)) {
             Shared::make_mut(object).hidden = true;
@@ -908,11 +1031,80 @@ impl Editor {
             return;
         }
         self.document.checkpoint();
-        let Some(object) = self.document.scene.get_mut(id) else { return };
-        object.hidden = !object.hidden;
-        if object.hidden && self.document.selected().contains(&id) {
-            self.document.toggle(id);
+        let hide = self.document.scene.get(id).is_some_and(|o| !o.hidden);
+        // Con él van los que dependen de él.
+        let mut ids = self.document.scene.descendants(&HashSet::from([id]));
+        ids.insert(id);
+        for object in self.document.scene.objects.iter_mut().filter(|o| ids.contains(&o.id) && o.hidden != hide) {
+            Shared::make_mut(object).hidden = hide;
         }
+        if hide {
+            for id in self.document.selected().intersection(&ids) {
+                self.document.toggle(*id);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- jerarquía
+
+    /// Reúne lo elegido en un grupo nuevo, que queda elegido.
+    fn group(&mut self) {
+        let Some(ids) = self.some_selected() else { return };
+        self.document.checkpoint();
+        if let Some(group) = self.document.scene.group(&ids) {
+            self.document.select(Some(group));
+            self.message = "Agrupado. Al mover el grupo se mueve todo".into();
+        } else {
+            self.document.rollback();
+        }
+    }
+
+    /// Cuelga lo elegido de un objeto. Sin decir cuál, del último elegido.
+    fn adopt(&mut self, parent: Option<ObjectId>) {
+        let Some(mut ids) = self.some_selected() else { return };
+        let Some(parent) = parent.or(self.document.selection()) else { return };
+        ids.remove(&parent);
+        if ids.is_empty() {
+            self.message = "Elige los hijos y, al final, con Mayús, al padre".into();
+            return;
+        }
+        self.document.checkpoint();
+        // Lo que ya cuelga de otro de los elegidos se queda como está.
+        let inside = self.document.scene.descendants(&ids);
+        let done = ids.difference(&inside).filter(|&&id| self.document.scene.set_parent(id, Some(parent))).count();
+        if done == 0 {
+            self.document.rollback();
+            self.message = "Un objeto no puede depender de algo que depende de él".into();
+            return;
+        }
+        let name = self.document.scene.get(parent).map(|o| o.name.to_string()).unwrap_or_default();
+        self.message = format!("Ahora depende de «{name}»");
+    }
+
+    fn release(&mut self) {
+        let Some(ids) = self.some_selected() else { return };
+        if !self.document.scene.objects.iter().any(|o| ids.contains(&o.id) && o.parent().is_some()) {
+            self.message = "No depende de nadie".into();
+            return;
+        }
+        self.document.checkpoint();
+        for &id in &ids {
+            self.document.scene.set_parent(id, None);
+        }
+        self.message = "Suelto".into();
+    }
+
+    /// Suma a lo elegido todo lo que depende de ello.
+    fn select_children(&mut self) {
+        let Some(ids) = self.some_selected() else { return };
+        let active = self.document.selection();
+        let more = self.document.scene.descendants(&ids);
+        if more.is_empty() {
+            self.message = "No tiene hijos".into();
+            return;
+        }
+        let all: Vec<_> = ids.union(&more).copied().filter(|id| Some(*id) != active).chain(active).collect();
+        self.document.select_all(all);
     }
 
     /// Si no se puede trabajar en el objeto elegido porque no se ve.
@@ -981,7 +1173,7 @@ impl Editor {
 
     /// Forma que debe tener el puntero.
     pub fn pointer(&self) -> Pointer {
-        self.shell.pointer()
+        if self.is_captured() { Pointer::Hidden } else { self.shell.pointer() }
     }
 
     /// Llamar antes de cambiar la escena desde un control: todo un arrastre
@@ -1089,17 +1281,19 @@ impl Editor {
         let ids = self.document.selected();
         if !ids.is_empty() {
             self.document.checkpoint();
-            self.document.scene.objects.retain(|o| !ids.contains(&o.id));
+            let more = &self.document.scene.descendants(&ids) - &ids;
+            self.document.scene.objects.retain(|o| !ids.contains(&o.id) && !more.contains(&o.id));
             self.document.select(None);
-            self.message = "Borrado".into();
+            self.message = if more.is_empty() { "Borrado".into() } else { "Borrado, con lo que dependía de ello".into() };
         }
     }
 
     fn duplicate(&mut self) {
-        let mut ids: Vec<ObjectId> = self.document.selected().into_iter().collect();
-        if ids.is_empty() {
+        let chosen = self.document.selected();
+        if chosen.is_empty() {
             return;
         }
+        let mut ids: Vec<ObjectId> = chosen.union(&self.document.scene.descendants(&chosen)).copied().collect();
         ids.sort_unstable();
         self.document.checkpoint();
         let copies: Vec<_> =
@@ -1112,8 +1306,14 @@ impl Editor {
             {
                 object.set_link(Some((copies[i], how)));
             }
+            // Y el hijo copiado con su padre pasa a serlo de la copia.
+            if let Some(i) = object.parent().and_then(|p| ids.binary_search(&p).ok()) {
+                self.document.scene.set_parent(copy, Some(copies[i]));
+            }
         }
-        self.document.select_all(copies);
+        // Los hijos van detrás de su padre: se eligen solo los que se habían elegido.
+        let new = ids.iter().zip(copies).filter(|(id, _)| chosen.contains(id)).map(|(_, copy)| copy);
+        self.document.select_all(new.collect::<Vec<_>>());
         self.start_modal(Tool::Move);
     }
 
@@ -1237,9 +1437,12 @@ impl Editor {
             return self.start_elements(tool, None);
         }
         self.rewind_physics();
+        self.document.scene.follow();
         let ids = self.document.selected();
         let scene = &self.document.scene;
-        let chosen = scene.objects.iter().filter(|o| ids.contains(&o.id));
+        // Los hijos de lo elegido irán detrás de su padre.
+        let inside = scene.descendants(&ids);
+        let chosen = scene.objects.iter().filter(|o| ids.contains(&o.id) && !inside.contains(&o.id));
         let originals: HashMap<_, _> = chosen.map(|o| (o.id, o.transform)).collect();
         if originals.is_empty() {
             self.message = "Selecciona antes un objeto".into();
@@ -1343,7 +1546,11 @@ impl Editor {
             typed: typed.as_ref().copied().unwrap_or(0.0),
             has_typed: typed.is_ok(),
         };
-        drag.motion()
+        let mut motion = drag.motion()?;
+        if self.magnet != self.ctrl && !drag.has_typed {
+            exact(&mut motion, axis == 4);
+        }
+        Some(motion)
     }
 
     fn apply_to_objects(
@@ -1389,6 +1596,7 @@ impl Editor {
 
     /// Mantiene los modos acordes con el documento.
     fn sync_modes(&mut self) {
+        self.document.scene.follow();
         self.sync_edit();
         self.sync_sculpt();
         self.sync_skeleton();
@@ -1758,21 +1966,36 @@ impl Editor {
     /// Dibuja la ventana completa. Devuelve la imagen, si hace falta otro
     /// fotograma y lo que haya pedido la interfaz.
     pub fn draw(&mut self, width: usize, height: usize, scale: f32) -> (&[u32], bool, Option<Request>) {
+        let old_taste = self.taste;
+        let scale = scale * self.taste.size as f32 / 100.0;
         let px = |v: f32| (v * scale).round() as i32;
         if self.font.height != px(17.0) as usize {
             self.font = rasterize_font(px(17.0) as usize);
         }
+        self.poll_code();
+        if self.game.is_some() {
+            let again = self.draw_game(width, height);
+            return (&self.frame, again, None);
+        }
         let (w, h) = (width as i32, height as i32);
-        let (top, left, bottom) = (px(32.0), px(42.0), px(24.0));
-        let right = ((self.side.width * px(17.0) as f32).round() as i32).clamp(0, (w - left).max(0));
-        let strip = if self.strip.open {
+        let (top, bottom, gap) = (px(34.0), px(26.0), px(4.0));
+        // Las barras son tarjetas con un hueco entre ellas; `left` y `right` lo incluyen.
+        let left = px(42.0) + gap * 2;
+        let right = ((self.side.width * px(17.0) as f32).round() as i32 + gap * 2).clamp(0, (w - left).max(0));
+        let strip = if self.code.open {
+            code::height(self.font.height, px(4.0)).min((h - top - bottom) * 3 / 5).max(0)
+        } else if self.strip.open {
             timeline::height(&self.font, px(4.0), self.strip.panel.graph.open, self.chosen_clip().is_some(), &self.document.scene.timeline)
         } else if self.graph.open {
             nodes::height(&self.font, px(4.0)).min((h - top - bottom) * 2 / 3).max(0)
         } else {
             0
         };
-        self.lay_out(Rect::new(left, top, (w - left - right).max(0), (h - top - bottom - strip).max(0)));
+        let shelf = if self.shelf.open { shelf::height(self.font.height, gap).min((h - top - bottom - strip) / 2).max(0) } else { 0 };
+        // Con su hueco encima.
+        let below = |size: i32| if size > 0 { size + gap } else { 0 };
+        let wide = (w - left - right).max(0);
+        self.lay_out(Rect::new(left, top, wide, (h - top - bottom - below(strip) - below(shelf)).max(0)));
         self.sync_modes();
         let exporting = self.advance_sequence();
         let playing = self.advance_playback();
@@ -1794,7 +2017,8 @@ impl Editor {
             let (sum, n) = chosen.fold((Vec3::ZERO, 0), |(s, n), o| (s + o.transform.position, n + 1));
             self.pivot = (n > 0).then(|| sum * (1.0 / n as f32));
         }
-        self.frame.resize(width * height, 0);
+        self.frame.clear();
+        self.frame.resize(width * height, edilpir_ui::window());
         let (mut again, mut elapsed) = (false, 0.0);
         self.in_each(|e, _| {
             let (more, time) = e.draw_view(&scene, exporting);
@@ -1818,30 +2042,49 @@ impl Editor {
         let font = std::mem::take(&mut self.font);
         let canvas = Canvas::new(&mut frame, width, height);
         let mut ui = Ui::new(canvas, &font, &mut input);
+        let radius = px(7.0);
         self.shell.begin();
         self.in_each(|e, active| e.draw_over(&mut ui, &scene, active));
         self.draw_borders(&mut ui);
-        let mut request = self.top_bar(&mut ui, Rect::new(0, 0, w, top), px(4.0));
+        let mut request = self.top_bar(&mut ui, Rect::new(0, 0, w, top), gap);
         // Un menú abierto se queda con el ratón: lo de debajo no lo ve.
         let covered = self.shell.is_open().then_some((ui.input.mouse, ui.input.pressed));
         if covered.is_some() {
             (ui.input.mouse, ui.input.pressed) = ([i32::MIN / 2; 2], false);
         }
-        self.tool_bar(&mut ui, Rect::new(0, top, left, h - top - bottom), px(4.0));
+        let tools = Rect::new(gap, top, left - gap * 2, h - top - bottom);
+        self.tool_bar(&mut ui, tools, gap);
         if strip > 0 {
-            let r = Rect::new(left, h - bottom - strip, (w - left - right).max(0), strip);
-            if self.strip.open {
-                request = request.or(self.timeline(&mut ui, r, px(4.0)));
+            let r = Rect::new(left, h - bottom - below(shelf) - strip, wide, strip);
+            if self.code.open {
+                request = request.or(self.draw_code(&mut ui, r, gap));
+            } else if self.strip.open {
+                request = request.or(self.timeline(&mut ui, r, gap));
             } else {
-                self.draw_nodes(&mut ui, r, px(4.0));
+                self.draw_nodes(&mut ui, r, gap);
             }
+            ui.canvas.mask(r, radius);
         }
-        request = request.or(self.side_panel(&mut ui, Rect::new(w - right, top, right, h - top - bottom), px(4.0)));
-        self.status_bar(&mut ui, Rect::new(0, h - bottom, w, bottom), px(4.0), elapsed);
+        if shelf > 0 {
+            let r = Rect::new(left, h - bottom - shelf, wide, shelf);
+            let (more, asked) = self.draw_shelf(&mut ui, r, gap);
+            again |= more;
+            request = request.or(asked);
+            ui.canvas.mask(r, radius);
+        }
+        let side = Rect::new(w - right + gap, top, (right - gap * 2).max(0), h - top - bottom);
+        request = request.or(self.side_panel(&mut ui, side, gap));
+        for r in [tools, side, self.panes.whole] {
+            ui.canvas.mask(r, radius);
+        }
+        self.status_bar(&mut ui, Rect::new(0, h - bottom, w, bottom), gap, elapsed);
         if let Some(covered) = covered {
             (ui.input.mouse, ui.input.pressed) = covered;
         }
-        request = request.or(self.popups(&mut ui, px(4.0)));
+        self.draw_ghost(&mut ui);
+        let (more, asked) = self.popups(&mut ui, gap);
+        again |= more;
+        request = request.or(asked);
         self.frame = frame;
         self.font = font;
         input.end_frame();
@@ -1849,6 +2092,10 @@ impl Editor {
             self.editing = false;
         }
         self.input = input;
+        again |= self.drop_item();
+        self.keep_taste(old_taste);
+        self.keep_safe();
+        again |= old_taste != self.taste;
         again |= playing || flying || exporting || clicked || before != self.document.scene;
         (&self.frame, again, request)
     }
@@ -1947,6 +2194,14 @@ impl Editor {
             edit: self.edit.as_ref().map(|e| (e.id, e.mode, e.selection.clone())),
             bone: self.painted_bone(),
             shaped: self.shaped(),
+            // De frente a un eje se trabaja mejor con luces de estudio, y los pesos no tienen material.
+            style: if self.style == Style::Material && (self.painted_bone().is_some() || !main) { Style::Solid } else { self.style },
+            how: (self.taste.creases, self.taste.grid),
+        };
+        let passes = match show.style {
+            _ if !self.taste.soft => 0,
+            Style::Material => MATERIAL_PASSES,
+            _ => SOFT_PASSES,
         };
         let mut elapsed = None;
         let sight = Sight { frame, camera, size: (vw, vh), stage, fine: if live { 0 } else { 2 } };
@@ -1955,9 +2210,12 @@ impl Editor {
             let steps = Steps { nodes, frame, guests: self.guests.list() };
             again = self.live.update(scene, steps, camera, (vw, vh), &mut self.view);
             self.shown = None;
-        } else if let Some((_, time)) = self.shown.as_ref().filter(|(s, _)| *s == show) {
+            self.soft = Soft::default();
+        } else if let Some((_, time)) = self.shown.as_ref().filter(|(s, _)| *s == show && (self.soft.count >= passes || self.press.is_some())) {
             elapsed = Some(*time);
         } else {
+            let still = self.shown.as_ref().filter(|(s, _)| *s == show).map(|(_, time)| *time);
+            self.soft.count = if still.is_some() { self.soft.count + 1 } else { 0 };
             if let (Some(edit), Some((to_world, _))) = (&self.edit, self.edited_transform()) {
                 self.pivot = middle(edit, &to_world);
             }
@@ -1984,9 +2242,28 @@ impl Editor {
                 list[i].selected = false; // el contorno taparía las aristas
                 list[i].highlighted = if modified { &[] } else { edit.highlighted() };
             }
-            let options = Options { grid: true, ..Default::default() };
+            // Lo que no tiene malla, como un grupo, se señala con tres rayas.
+            for o in scene.objects.iter().filter(|o| !o.hidden && o.base().positions().is_empty()) {
+                let m = o.transform.matrix();
+                let color = if chosen.contains(&o.id) { 0xFFA028 } else { 0x9AA2B1 };
+                for way in [vec3(0.3, 0.0, 0.0), vec3(0.0, 0.3, 0.0), vec3(0.0, 0.0, 0.3)] {
+                    self.renderer.overlay.push(Mark { from: m.point(way), to: m.point(way * -1.0), color, width: 2 });
+                }
+            }
+            let options = Options { grid: self.taste.grid, ..Default::default() };
             self.renderer.far = (!working && needs_depth(nodes)).then(|| self.renderer.far.take().unwrap_or_default());
-            self.renderer.render_edited(&list, wires.as_ref(), &camera, options, &mut self.view);
+            let shine = Shine { style: show.style, world: Some(edilpir_pathtrace::world(scene)), pass: self.soft.count, creases: self.taste.creases };
+            self.renderer.render_edited(&list, wires.as_ref(), &camera, options, Some(&shine), &mut self.view);
+            if self.soft.count > 0 {
+                blend(&mut self.soft.sums, self.view.pixels_mut(), self.soft.count);
+                if self.soft.count >= passes {
+                    // Terminada, solo hace falta la imagen.
+                    (self.soft.sums, self.soft.room) = Default::default();
+                }
+            } else if self.taste.soft && !working && vw * vh > 0 {
+                // Mientras algo se mueve no hay varias que promediar.
+                polish(self.view.pixels_mut(), &mut self.soft.room, (vw, vh));
+            }
             // Al modelar o esculpir hacen falta los colores tal cual.
             if !working {
                 self.guests.update(scene, nodes, sight, &self.pool);
@@ -1996,12 +2273,38 @@ impl Editor {
             }
             self.live.stale |= main;
             let time = start.elapsed().as_secs_f32() * 1e3;
+            again = self.soft.count < passes;
+            if !again {
+                // Ya está suave: lo sumado no hace falta.
+                self.soft.sums = Vec::new();
+            }
+            let time = still.unwrap_or(time);
+            elapsed = Some(time);
             self.shown = Some((show, time));
         }
         if let Some(problem) = self.guests.problem() {
             self.message = problem.to_owned();
         }
         (again, elapsed.unwrap_or_else(|| start.elapsed().as_secs_f32() * 1e3))
+    }
+}
+
+/// Lo redondea a pasos: un cuarto de metro, 15 grados o una décima. Con `along` solo cambia
+/// cuánto se mueve y no hacia dónde.
+fn exact(motion: &mut Motion, along: bool) {
+    let round = |v: f32, step: f32| (v / step).round() * step;
+    match motion.kind {
+        MotionKind::Move if along => {
+            let [x, y, z] = motion.vector;
+            let long = (x * x + y * y + z * z).sqrt();
+            let part = if long > 0.0 { round(long, 0.25) / long } else { 0.0 };
+            motion.vector = motion.vector.map(|v| v * part);
+        }
+        MotionKind::Move => motion.vector = motion.vector.map(|v| round(v, 0.25)),
+        MotionKind::Rotate => motion.amount = round(motion.amount, TAU / 24.0),
+        // A cero no se puede escalar.
+        MotionKind::Scale => motion.vector = motion.vector.map(|v| if v == 1.0 { v } else { round(v, 0.1).abs().max(0.1).copysign(v) }),
+        MotionKind::Amount => motion.amount = round(motion.amount, 0.05),
     }
 }
 
@@ -2168,6 +2471,42 @@ mod tests {
 
     fn press(e: &mut Editor, key: Key) {
         e.event(Event::Key(key, Modifiers::default()));
+    }
+
+    #[test]
+    fn the_ring_menu_goes_by_direction() {
+        let mut e = Editor::new(crate::new_scene());
+        let at = |e: &mut Editor, x: i32, y: i32| {
+            e.event(Event::MouseMove { x, y, modifiers: Modifiers::default() });
+        };
+        // Sin nada elegido, añade formas: la primera está arriba y las demás siguen al reloj.
+        e.draw(1000, 700, 1.0);
+        at(&mut e, 400, 350);
+        press(&mut e, Key::Char('W'));
+        e.draw(1000, 700, 1.0);
+        at(&mut e, 400, 250);
+        e.event(Event::MouseDown { button: Button::Left, x: 400, y: 250, modifiers: Modifiers::default() });
+        e.draw(1000, 700, 1.0);
+        e.event(Event::MouseUp { button: Button::Left, x: 400, y: 250 });
+        assert_eq!(e.document.scene.objects.len(), 1);
+        assert!(e.shell.menu == Menu::None && &*e.document.scene.objects[0].name == "Cubo");
+        // Con algo elegido, a la derecha está escalar. Las flechas también valen.
+        press(&mut e, Key::Char('W'));
+        press(&mut e, Key::Down);
+        e.draw(1000, 700, 1.0);
+        press(&mut e, Key::Down);
+        e.draw(1000, 700, 1.0);
+        press(&mut e, Key::Down);
+        press(&mut e, Key::Enter);
+        e.draw(1000, 700, 1.0);
+        assert!(e.modal.as_ref().is_some_and(|m| m.tool == Tool::Scale));
+        press(&mut e, Key::Escape);
+        // Pulsar en el centro lo cierra sin hacer nada.
+        press(&mut e, Key::Char('W'));
+        e.draw(1000, 700, 1.0);
+        e.event(Event::MouseDown { button: Button::Left, x: 400, y: 250, modifiers: Modifiers::default() });
+        e.draw(1000, 700, 1.0);
+        assert!(e.shell.menu == Menu::None && e.modal.is_none());
     }
 
     fn position(e: &Editor) -> Vec3 {
@@ -2772,7 +3111,10 @@ mod tests {
         let mut e = editor();
         let c = center(&e);
         click(&mut e, c);
-        frame(&mut e);
+        // Parado, cada fotograma suaviza un poco más; después ya no se dibuja.
+        for _ in 0..=SOFT_PASSES {
+            frame(&mut e);
+        }
         // Con la marca se sabe si se ha vuelto a dibujar.
         let redrawn = |e: &mut Editor, what: &str, expected: bool| {
             e.view.pixels_mut()[0] = 0x123456;
@@ -2801,12 +3143,18 @@ mod tests {
         redrawn(&mut e, "fin del render", true);
         e.document.select(None);
         redrawn(&mut e, "selección", true);
+        for _ in 0..=SOFT_PASSES {
+            frame(&mut e);
+        }
         redrawn(&mut e, "nada al final", false);
     }
 
     // ---- la interfaz
 
     /// Deja que termine el giro de la cámara.
+    /// Los huecos que separan los paneles a lo ancho.
+    const GAPS: i32 = 16;
+
     fn settle(e: &mut Editor) {
         while e.flight.is_some() {
             frame(e);
@@ -2890,7 +3238,7 @@ mod tests {
         settle(&mut e);
         // De frente, X queda a la derecha de la bola.
         let radius = 17.0 * 2.5;
-        let ball = (e.area.x + e.area.w - (radius * 1.25) as i32, e.area.y + (radius * 1.25) as i32);
+        let ball = (e.area.x + e.area.w - (radius * 1.25) as i32, e.area.y + (radius * 1.25 + 17.0 * 2.1) as i32);
         click(&mut e, (ball.0 + (radius * 0.76) as i32, ball.1));
         settle(&mut e);
         assert!(looks(&e, vec3(-1.0, 0.0, 0.0)));
@@ -3173,7 +3521,10 @@ mod tests {
         let mut e = editor();
         tap(&mut e, "objeto 0", 0);
         assert_eq!(e.document.selection(), Some(ObjectId(0)));
-        tap(&mut e, "objeto 0", 0); // la segunda vez seguida
+        // La segunda vez seguida, aunque el ordenador esté ocupado y tarde en llegar.
+        let at = find(&mut e, "objeto 0", 0);
+        e.last_press = Some((Instant::now(), at));
+        tap(&mut e, "objeto 0", 0);
         assert!(e.shell.naming().is_some());
         for _ in 0..9 {
             press(&mut e, Key::Backspace);
@@ -3239,7 +3590,7 @@ mod tests {
         drag_from(&mut e, (edge.x + 2, 400), (edge.x - 98, 400));
         assert_eq!(e.area.w, wide - 100);
         drag_from(&mut e, (edge.x - 98, 400), (edge.x + 900, 400));
-        assert_eq!(e.area.w, 1280 - 42 - 12 * 17);
+        assert_eq!(e.area.w, 1280 - 42 - 12 * 17 - GAPS);
 
         let shown = |e: &mut Editor, name: &str| {
             edilpir_ui::watch();
@@ -4156,6 +4507,205 @@ mod tests {
 
     // ---- animación
 
+    /// Dos cubos: el segundo, a la derecha.
+    fn pair() -> Editor {
+        let mut e = editor();
+        let copy = e.document.scene.duplicate(ObjectId(0)).unwrap();
+        e.document.scene.get_mut(copy).unwrap().transform.position.x = 3.0;
+        e.document.mark_saved();
+        frame(&mut e);
+        e
+    }
+
+    fn at(e: &Editor, id: u32) -> Vec3 {
+        e.document.scene.get(ObjectId(id)).unwrap().transform.position
+    }
+
+    #[test]
+    fn children_follow_and_can_be_dragged_in_the_list() {
+        let mut e = pair();
+        // Se arrastra la segunda fila hasta la primera.
+        let (parent, child) = (find(&mut e, "objeto 0", 0), find(&mut e, "objeto 1", 0));
+        drag_from(&mut e, child, parent);
+        let of = |e: &Editor, id: u32| e.document.scene.get(ObjectId(id)).unwrap().parent();
+        assert_eq!((of(&e, 1), of(&e, 0)), (Some(ObjectId(0)), None));
+        // Al revés no se puede: se morderían la cola.
+        let (parent, child) = (find(&mut e, "objeto 0", 0), find(&mut e, "objeto 1", 0));
+        drag_from(&mut e, parent, child);
+        assert_eq!(of(&e, 0), None);
+
+        // Mover al padre mueve al hijo; elegir a los dos no lo mueve dos veces.
+        for both in [false, true] {
+            e.document.select_all(if both { vec![ObjectId(1), ObjectId(0)] } else { vec![ObjectId(0)] });
+            press(&mut e, Key::Char('G'));
+            write(&mut e, "X2");
+            press(&mut e, Key::Enter);
+            frame(&mut e);
+            assert_eq!((at(&e, 0).x, at(&e, 1).x), (2.0, 5.0));
+            assert!(e.document.undo());
+            frame(&mut e);
+            assert_eq!((at(&e, 0).x, at(&e, 1).x), (0.0, 3.0));
+        }
+        // Cancelar lo deja todo como estaba.
+        let before = e.document.scene.clone();
+        press(&mut e, Key::Char('G'));
+        write(&mut e, "X2");
+        frame(&mut e);
+        press(&mut e, Key::Escape);
+        frame(&mut e);
+        assert!(e.document.scene == before);
+
+        // La copia del padre lleva la copia del hijo.
+        e.document.select(Some(ObjectId(0)));
+        e.duplicate();
+        press(&mut e, Key::Escape);
+        frame(&mut e);
+        press(&mut e, Key::Char('A'));
+        press(&mut e, Key::Char('A'));
+        let copies: Vec<_> = e.document.scene.objects.iter().map(|o| (o.id.0, o.parent())).collect();
+        assert!(copies.len() == 2 || copies[3].1 == Some(ObjectId(copies[2].0)), "{copies:?}");
+
+        // Plegar esconde al hijo; borrar al padre se lo lleva.
+        tap(&mut e, "rama 0", 0);
+        edilpir_ui::watch();
+        frame(&mut e);
+        assert!(edilpir_ui::spot("objeto 1", 0).is_none());
+        e.document.select(Some(ObjectId(0)));
+        press(&mut e, Key::Char('X'));
+        assert!(e.document.scene.get(ObjectId(1)).is_none());
+        assert!(e.document.undo() && at(&e, 1).x == 3.0);
+        // Suelto se queda en su sitio y ya no lo sigue.
+        e.document.select(Some(ObjectId(1)));
+        e.release();
+        e.document.scene.get_mut(ObjectId(0)).unwrap().transform.position.x = 9.0;
+        frame(&mut e);
+        assert_eq!((of(&e, 1), at(&e, 1).x), (None, 3.0));
+    }
+
+    #[test]
+    fn groups_animate_what_they_hold() {
+        let mut e = pair();
+        press(&mut e, Key::Char('A'));
+        e.event(Event::Key(Key::Char('G'), Modifiers { ctrl: true, shift: false }));
+        frame(&mut e);
+        let group = e.document.selection().unwrap();
+        assert_eq!(at(&e, group.0).x, 1.5);
+        press(&mut e, Key::Char('I'));
+        e.go_to(20);
+        press(&mut e, Key::Char('G'));
+        write(&mut e, "Y4");
+        press(&mut e, Key::Enter);
+        frame(&mut e);
+        // El hijo tiene además su propio movimiento.
+        e.document.select(Some(ObjectId(1)));
+        press(&mut e, Key::Char('I'));
+        e.go_to(0);
+        assert_eq!(at(&e, 1), vec3(3.0, 0.0, 0.0));
+        press(&mut e, Key::Char('G'));
+        write(&mut e, "X1");
+        press(&mut e, Key::Enter);
+        frame(&mut e);
+        e.document.mark_saved();
+        e.go_to(20);
+        frame(&mut e);
+        assert!((at(&e, 1) - vec3(3.0, 4.0, 0.0)).length() < 1e-4, "{:?}", at(&e, 1));
+        e.go_to(0);
+        frame(&mut e);
+        assert!((at(&e, 1) - vec3(4.0, 0.0, 0.0)).length() < 1e-4);
+        assert!(!e.document.has_unsaved_changes(), "pasar los fotogramas no es un cambio");
+    }
+
+    #[test]
+    fn the_library_puts_materials_and_shapes_where_they_are_dropped() {
+        let mut e = pair();
+        e.event(Event::Key(Key::Char('M'), Modifiers { ctrl: false, shift: true }));
+        frame(&mut e);
+        e.document.select(Some(ObjectId(1)));
+        tap(&mut e, "Metales", 0);
+        frame(&mut e);
+        // Un clic, a lo elegido; arrastrando, a lo que haya debajo.
+        tap(&mut e, "Oro", 0);
+        let metal = |e: &Editor, id: u32| e.document.scene.get(ObjectId(id)).unwrap().material.metallic;
+        assert_eq!((metal(&e, 0), metal(&e, 1)), (0.0, 1.0));
+        let (w, h) = (e.area.w as f32, e.area.h as f32);
+        let (x, y) = project(&e.orbit.camera(), Vec3::ZERO, w, h).unwrap();
+        let cube = (e.area.x + x as i32, e.area.y + y as i32);
+        let copper = find(&mut e, "Cobre", 0);
+        drag_from(&mut e, copper, cube);
+        assert_eq!(metal(&e, 0), 1.0);
+        assert!(e.document.undo() && metal(&e, 0) == 0.0);
+
+        tap(&mut e, "Formas", 0);
+        frame(&mut e);
+        let shape = find(&mut e, "Esfera", 0);
+        drag_from(&mut e, shape, cube);
+        assert_eq!(e.document.scene.objects.len(), 3);
+        // Descansa sobre lo que había, no dentro.
+        assert!(e.document.scene.objects[2].transform.position.y > 0.3);
+        assert!(e.document.undo() && !e.document.scene.objects.is_empty());
+    }
+
+    #[test]
+    fn preferences_are_written_and_read() {
+        let mut e = editor();
+        press(&mut e, Key::Char('Z'));
+        assert!(e.style == Style::Material);
+        e.taste.size = 130;
+        e.taste.grid = false;
+        e.side.width = 21.5;
+        let text = e.write_taste();
+        let mut other = editor();
+        other.read_taste(&text);
+        assert!(other.taste == e.taste && other.style == e.style && other.side.width == 21.5);
+        // Lo absurdo se ignora o se ajusta.
+        other.read_taste("tema = 99\ncolor = -1\ntamaño = 100000\npanel = 4294967295\nnada\n= 3\nvista = 77\nrincones =");
+        assert_eq!((other.taste.theme, other.taste.tint, other.taste.size), (3, e.taste.tint, 150));
+        assert!(other.side.width <= 40.0);
+        frame(&mut other);
+    }
+
+    #[test]
+    fn the_magnet_moves_in_exact_steps() {
+        let mut e = editor();
+        e.document.select(Some(ObjectId(0)));
+        let c = center(&e);
+        move_to(&mut e, c);
+        e.event(Event::Key(Key::Tab, Modifiers { ctrl: false, shift: true }));
+        assert!(e.magnet && e.edit.is_none());
+        press(&mut e, Key::Char('G'));
+        press(&mut e, Key::Char('X'));
+        move_to(&mut e, (c.0 + 133, c.1));
+        frame(&mut e);
+        let x = position(&e).x;
+        assert!(x != 0.0 && x * 4.0 == (x * 4.0).round(), "{x}");
+        // Lo escrito vale tal cual, y con Ctrl se apaga mientras se pulsa.
+        e.event(Event::MouseMove { x: c.0 + 133, y: c.1, modifiers: Modifiers { ctrl: true, shift: false } });
+        frame(&mut e);
+        assert_ne!(position(&e).x * 4.0, (position(&e).x * 4.0).round());
+        write(&mut e, "0.1");
+        press(&mut e, Key::Enter);
+        assert_eq!(position(&e).x, 0.1);
+    }
+
+    #[test]
+    fn the_list_filters_by_name() {
+        let mut e = pair();
+        let id = e.document.scene.objects[1].id;
+        e.document.scene.get_mut(id).unwrap().name = "Árbol".into();
+        tap(&mut e, "Buscar un objeto", 0);
+        "arb".chars().for_each(|c| {
+            e.event(Event::Text(c));
+        });
+        edilpir_ui::watch();
+        frame(&mut e);
+        assert!(edilpir_ui::spot("objeto 1", 0).is_some() && edilpir_ui::spot("objeto 0", 0).is_none());
+        press(&mut e, Key::Escape);
+        edilpir_ui::watch();
+        frame(&mut e);
+        assert!(edilpir_ui::spot("objeto 0", 0).is_some());
+        assert_eq!(e.document.scene.objects.len(), 2, "las letras no son atajos mientras se busca");
+    }
+
     fn click_at(e: &mut Editor, x: i32, y: i32) {
         click(e, (x, y));
     }
@@ -4206,8 +4756,8 @@ mod tests {
         press(&mut e, Key::Char('I')); // abre la línea de tiempo
         frame(&mut e);
         let height = timeline::height(&e.font, 4, false, false, &e.document.scene.timeline);
-        let bottom = 800 - 24;
-        assert_eq!(e.area.y + e.area.h, bottom - height);
+        let bottom = 800 - 26;
+        assert_eq!(e.area.y + e.area.h, bottom - height - 4);
         // La regla empieza cuatro letras a la derecha de la barra de la izquierda.
         let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
         let at = |f: i32| left + (f as f32 / 100.0 * wide as f32).round() as i32;
@@ -4242,8 +4792,8 @@ mod tests {
         e.strip.panel.graph.open = true;
         frame(&mut e);
         frame(&mut e);
-        let bottom = 800 - 24;
-        assert_eq!(e.area.y + e.area.h, bottom - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline));
+        let bottom = 800 - 26;
+        assert_eq!(e.area.y + e.area.h, bottom - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline) - 4);
         // X va de 0 a 4, con un margen del 15 %.
         let (left, wide) = (e.area.x + 17 * 4, e.area.w - 17 * 4 - 12);
         let (top, tall) = (bottom - timeline::height(&e.font, 4, true, false, &e.document.scene.timeline) + timeline::height(&e.font, 4, false, false, &e.document.scene.timeline) + 25 + 4, 170);

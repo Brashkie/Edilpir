@@ -11,7 +11,7 @@ const tasks = @import("tasks.zig");
 const bvh = @import("bvh.zig");
 const nodes = @import("nodes.zig");
 const stage = @import("stage.zig");
-const air = @import("sky.zig");
+const Daylight = @import("daylight.zig").Daylight;
 const World = @import("scene.zig").World;
 const lenses = @import("lens.zig");
 const compose = @import("compose.zig");
@@ -105,14 +105,7 @@ const Render = struct {
     planes: [3][]align(64) f32 = @splat(&.{}),
     /// Siguiente baldosa de la pasada en curso.
     next_tile: usize = 0,
-    /// Tablas del cielo, con qué altura del sol y bruma se calcularon, y su resultado.
-    model: ?*air.Model = null,
-    key: [2]f32 = .{ 0, 0 },
-    air_colors: air.Colors = undefined,
-    air_sun: P = undefined,
-    /// El cielo con la intensidad de la escena.
-    sky: air.Colors = undefined,
-    has_sky: bool = false,
+    daylight: Daylight = .{},
     lens: lenses.Lens = .{},
     finish: lenses.Finish = .{},
     /// La composición, que va antes del acabado.
@@ -147,7 +140,7 @@ const Render = struct {
         r.instances = instances;
         r.place(shapes);
         r.spread(shapes);
-        r.illuminate(world);
+        r.shown.light = r.daylight.update(r.pool, world);
         r.lens = world.lens.clean();
         // Quien sepa de quién es cada objeto las volverá a pedir.
         r.outlines.clearRetainingCapacity();
@@ -360,41 +353,6 @@ const Render = struct {
         return low;
     }
 
-    fn illuminate(r: *Render, world: *const World) void {
-        const azimuth, const elevation, const power = world.sun;
-        const strength = @max(world.sky_strength, 0);
-        const light = &r.shown.light;
-        light.* = .{
-            .sun_direction = .{ @sin(azimuth) * @cos(elevation), @sin(elevation), @cos(azimuth) * @cos(elevation) },
-            .sun = V{ 1.0, 0.93, 0.82 } * splat(@max(power, 0)),
-            .zenith = V{ 0.28, 0.48, 0.95 } * splat(strength),
-            .horizon = V{ 0.85, 0.92, 1.0 } * splat(strength),
-            .ground = V{ 0.22, 0.21, 0.20 } * splat(strength),
-        };
-        r.has_sky = world.sky == 1;
-        if (!r.has_sky) return;
-        const key = [2]f32{ elevation, world.haze };
-        const known = r.model != null and r.key[1] == key[1];
-        if (!known or r.key[0] != key[0]) {
-            if (r.model == null) r.model = memory.create(air.Model);
-            air.compute(r.model.?, known, elevation, world.haze, r.pool, &r.air_colors, &r.air_sun);
-            r.key = key;
-        }
-        // Con el sol alto queda tan claro como el degradado.
-        const gain = splat(strength * 14.0);
-        var mean = splat(0);
-        for (&r.sky, &r.air_colors) |*color, own| {
-            const c = @as(V, own) * gain;
-            color.* = c;
-            mean += c * splat(1.0 / @as(f32, r.sky.len));
-        }
-        const sun = splat(@max(power, 0) * 1.25) * @as(V, r.air_sun);
-        light.sun = sun;
-        light.horizon = mean;
-        // El suelo que rodea la escena refleja una parte de lo que recibe.
-        light.ground = splat(0.25) * (mean + sun * splat(@max(light.sun_direction[1], 0) / std.math.pi));
-    }
-
     // -------------------------------------------------------------- imagen
 
     fn view(r: *Render, camera: *const Camera, width: u32, height: u32) void {
@@ -426,7 +384,7 @@ const Render = struct {
             .instances = r.instances.ptr,
             .lamps = r.lamps.items.ptr,
             .guide = r.guide.items.ptr,
-            .sky = if (r.has_sky) &r.sky else null,
+            .sky = r.daylight.table(),
             .eye = camera.eye,
             .forward = camera.forward,
             .right = @as(V, camera.right) * splat(camera.tangent * aspect),
@@ -602,7 +560,7 @@ const Render = struct {
         r.marks.deinit(a);
         r.covers.deinit(a);
         r.cover_pixels.deinit(a);
-        if (r.model) |model| a.destroy(model);
+        r.daylight.free();
         a.destroy(r);
     }
 };
@@ -723,6 +681,26 @@ export fn edilpir_render_resolve(shown: *Shown, denoise: bool, exposure: f32, ou
     Render.of(shown).resolve(denoise, exposure, out);
 }
 
+/// Suma una imagen más de la misma vista y deja en `image` la media de todas. `count` es
+/// cuántas van con esta.
+export fn edilpir_render_blend(sums: [*][4]u16, image: [*]u32, pixels: usize, count: u32) void {
+    const Context = struct { sums: [*][4]u16, image: [*]u32, count: u32 };
+    tasks.split(Pool.shared(), pixels, 1 << 15, Context{ .sums = sums, .image = image, .count = count }, struct {
+        fn part(c: Context, _: usize, from: usize, to: usize) void {
+            const Q = @Vector(4, u32);
+            const share: Q = @splat((65536 + c.count / 2) / c.count);
+            for (c.sums[from..to], c.image[from..to]) |*sum, *out| {
+                const own: [4]u8 = @bitCast(out.*);
+                var all: @Vector(4, u16) = own;
+                if (c.count > 1) all += sum.*;
+                sum.* = all;
+                const mean: [4]u8 = @as(@Vector(4, u8), @intCast(@min((@as(Q, all) * share + @as(Q, @splat(32768))) >> @splat(16), @as(Q, @splat(255)))));
+                out.* = @bitCast(mean);
+            }
+        }
+    }.part);
+}
+
 /// Amplía al doble una imagen, mezclando cada píxel con sus vecinos. La pequeña mide la
 /// mitad, redondeada hacia arriba.
 export fn edilpir_render_enlarge(small: [*]const [4]u8, out: [*][4]u8, width: usize, height: usize) void {
@@ -768,6 +746,174 @@ export fn edilpir_render_enlarge(small: [*]const [4]u8, out: [*][4]u8, width: us
 }
 
 // ------------------------------------------------------------------ pruebas
+
+/// Quita los dientes de sierra de una imagen sola: donde hay un borde, mezcla a lo largo de
+/// él (el método de FXAA, Lottes, 2009). Lo liso y lo que no llega a borde no cambia. A cambio
+/// el borde queda algo más ancho, por eso solo se usa mientras la imagen se mueve.
+export fn edilpir_render_polish(image: [*]const [4]u8, out: [*][4]u8, width: usize, height: usize) void {
+    const Context = struct { image: [*]const [4]u8, out: [*][4]u8, w: usize, h: usize };
+    const context: Context = .{ .image = image, .out = out, .w = width, .h = height };
+    tasks.split(Pool.shared(), height, 16, context, struct {
+        const Four = @Vector(4, f32);
+
+        inline fn light(p: [4]u8) i32 {
+            // Rojo y verde bastan, y el azul casi no se nota. El orden es azul, verde, rojo.
+            return @as(i32, p[1]) * 2 + p[2];
+        }
+
+        inline fn at(o: Context, x: f32, y: f32) Four {
+            const cx = std.math.clamp(x, 0, @as(f32, @floatFromInt(o.w - 1)));
+            const cy = std.math.clamp(y, 0, @as(f32, @floatFromInt(o.h - 1)));
+            const ix: usize = @intFromFloat(cx);
+            const iy: usize = @intFromFloat(cy);
+            const nx = @min(ix + 1, o.w - 1);
+            const ny = @min(iy + 1, o.h - 1);
+            const u: Four = @splat(cx - @as(f32, @floatFromInt(ix)));
+            const v: Four = @splat(cy - @as(f32, @floatFromInt(iy)));
+            const top = mixed(color(o.image[iy * o.w + ix]), color(o.image[iy * o.w + nx]), u);
+            const low = mixed(color(o.image[ny * o.w + ix]), color(o.image[ny * o.w + nx]), u);
+            return mixed(top, low, v);
+        }
+
+        inline fn color(p: [4]u8) Four {
+            return @floatFromInt(@as(@Vector(4, u8), p));
+        }
+
+        inline fn mixed(from: Four, other: Four, t: Four) Four {
+            return from + (other - from) * t;
+        }
+
+        fn part(o: Context, _: usize, from: usize, to: usize) void {
+            for (from..to) |y| {
+                const row = o.image[y * o.w ..][0..o.w];
+                const put = o.out[y * o.w ..][0..o.w];
+                @memcpy(put, row);
+                if (y == 0 or y + 1 >= o.h) continue;
+                const up = o.image[(y - 1) * o.w ..][0..o.w];
+                const down = o.image[(y + 1) * o.w ..][0..o.w];
+                var x: usize = 1;
+                while (x + 1 < o.w) : (x += 1) {
+                    const here = light(row[x]);
+                    const corners = [4]i32{ light(up[x - 1]), light(up[x + 1]), light(down[x - 1]), light(down[x + 1]) };
+                    const low = @min(here, @min(@min(corners[0], corners[1]), @min(corners[2], corners[3])));
+                    const high = @max(here, @max(@max(corners[0], corners[1]), @max(corners[2], corners[3])));
+                    // Con menos diferencia no se ve ningún diente.
+                    if (high - low < @max(36, @divTrunc(high, 7))) continue;
+                    var dx: f32 = @floatFromInt(corners[2] + corners[3] - corners[0] - corners[1]);
+                    var dy: f32 = @floatFromInt(corners[0] + corners[2] - corners[1] - corners[3]);
+                    // Se alarga lo que haga falta para que el lado corto mida un píxel.
+                    const sum: f32 = @floatFromInt(corners[0] + corners[1] + corners[2] + corners[3]);
+                    const scale = 1 / (@min(@abs(dx), @abs(dy)) + @max(sum * 0.03, 6));
+                    dx = std.math.clamp(dx * scale, -8, 8);
+                    dy = std.math.clamp(dy * scale, -8, 8);
+                    const fx: f32 = @floatFromInt(x);
+                    const fy: f32 = @floatFromInt(y);
+                    const near = (at(o, fx - dx / 6.0, fy - dy / 6.0) + at(o, fx + dx / 6.0, fy + dy / 6.0)) * @as(Four, @splat(0.5));
+                    const far = near * @as(Four, @splat(0.5)) + (at(o, fx - dx * 0.5, fy - dy * 0.5) + at(o, fx + dx * 0.5, fy + dy * 0.5)) * @as(Four, @splat(0.25));
+                    const seen = far[1] * 2 + far[2];
+                    // Si los puntos lejanos ya son de otra cosa, solo cuentan los cercanos.
+                    const best = if (seen < @as(f32, @floatFromInt(low)) or seen > @as(f32, @floatFromInt(high))) near else far;
+                    put[x] = @as(@Vector(4, u8), @intFromFloat(best + @as(Four, @splat(0.5))));
+                }
+            }
+        }
+    }.part);
+}
+
+test "los dientes de un borde inclinado se ablandan y lo liso no cambia" {
+    const w = 64;
+    const h = 40;
+    var image: [w * h][4]u8 = undefined;
+    var out: [w * h][4]u8 = undefined;
+    for (&image, 0..) |*p, i| p.* = if (i / w * 5 > i % w) .{ 200, 200, 200, 0 } else .{ 20, 20, 20, 0 };
+    edilpir_render_polish(&image, &out, w, h);
+    // El método ensancha un poco el borde, así que no se compara con el perfecto: se pide que
+    // no queden saltos, que el degradado no retroceda y que el borde no se mueva de sitio.
+    for (4..9) |y| {
+        const row = out[y * w ..][0..w];
+        var total: f32 = 0;
+        for (row[0 .. w - 1], row[1..], 0..) |p, q, x| {
+            try std.testing.expect(p[0] >= q[0] and p[0] - q[0] <= 60);
+            if (@abs(@as(i32, @intCast(x)) - @as(i32, @intCast(y * 5))) > 12) try std.testing.expectEqual(image[y * w + x], p);
+        }
+        for (row) |p| total += @floatFromInt(p[0]);
+        const edge = (total - 20 * w) / 180;
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(y * 5)), edge, 1);
+    }
+    // Tamaños mínimos.
+    for ([_][2]usize{ .{ 1, 1 }, .{ 2, 1 }, .{ 1, 3 }, .{ 2, 2 }, .{ 3, 3 } }) |size| edilpir_render_polish(&image, &out, size[0], size[1]);
+}
+
+/// Estira una imagen a otro tamaño, mayor. Primero a lo ancho, cada fila una vez, y luego a
+/// lo alto, mezclando dos filas ya estiradas.
+export fn edilpir_render_fit(small: [*]const [4]u8, from: *const [2]usize, out: [*][4]u8, size: *const [2]usize) void {
+    if (from[0] == 0 or from[1] == 0 or size[0] == 0) return;
+    const Context = struct { small: [*]const [4]u8, from: [2]usize, out: [*][4]u8, size: [2]usize };
+    const context: Context = .{ .small = small, .from = from.*, .out = out, .size = size.* };
+    tasks.split(Pool.shared(), size[1], 32, context, struct {
+        const Four = @Vector(4, u16);
+
+        fn part(o: Context, _: usize, start: usize, end: usize) void {
+            const w = o.size[0];
+            const room = memory.must(memory.a.alloc([4]u16, w * 2));
+            defer memory.a.free(room);
+            var rows = [2][*][4]u16{ room.ptr, room.ptr + w };
+            // Qué fila de la pequeña hay en cada una.
+            var held = [2]usize{ std.math.maxInt(usize), std.math.maxInt(usize) };
+            for (start..end) |y| {
+                const at = place(y, o.size[1], o.from[1]);
+                const wanted = [2]usize{ at.cell, @min(at.cell + 1, o.from[1] - 1) };
+                if (held[1] == wanted[0]) {
+                    std.mem.swap([*][4]u16, &rows[0], &rows[1]);
+                    std.mem.swap(usize, &held[0], &held[1]);
+                }
+                for (wanted, 0..) |row, i| {
+                    if (held[i] == row) continue;
+                    held[i] = row;
+                    const line = o.small[row * o.from[0] ..][0..o.from[0]];
+                    for (0..w) |x| {
+                        const p = place(x, w, o.from[0]);
+                        const near: Four = @as(@Vector(4, u8), line[p.cell]);
+                        const far: Four = @as(@Vector(4, u8), line[@min(p.cell + 1, o.from[0] - 1)]);
+                        rows[i][x] = near * @as(Four, @splat(256 - p.part)) + far * @as(Four, @splat(p.part));
+                    }
+                }
+                const Wide = @Vector(4, u32);
+                for (o.out[y * w ..][0..w], rows[0], rows[1]) |*to, top, low| {
+                    const sum = @as(Wide, @as(Four, top)) * @as(Wide, @splat(256 - at.part)) + @as(Wide, @as(Four, low)) * @as(Wide, @splat(at.part));
+                    to.* = @as(@Vector(4, u8), @truncate(sum >> @splat(16)));
+                }
+            }
+        }
+    }.part);
+}
+
+const Place = struct { cell: usize, part: u16 };
+
+/// Dónde cae el centro de un punto en una fila más corta: entre qué dos, y en qué parte.
+inline fn place(x: usize, all: usize, short: usize) Place {
+    const at = ((x * 2 + 1) * short * 128) / all;
+    const from = at -| 128;
+    return .{ .cell = @min(from >> 8, short - 1), .part = @intCast(from & 255) };
+}
+
+test "estirar conserva los colores lisos, los extremos y las rampas" {
+    const small = [_][4]u8{ .{ 0, 10, 255, 0 }, .{ 100, 10, 255, 0 }, .{ 200, 10, 255, 0 }, .{ 0, 10, 255, 0 }, .{ 100, 10, 255, 0 }, .{ 200, 10, 255, 0 } };
+    var out: [31 * 7][4]u8 = undefined;
+    edilpir_render_fit(&small, &.{ 3, 2 }, &out, &.{ 31, 7 });
+    for (0..7) |y| for (0..31) |x| {
+        const p = out[y * 31 + x];
+        try std.testing.expect(p[1] == 10 and p[2] == 255);
+        if (x > 0) try std.testing.expect(p[0] >= out[y * 31 + x - 1][0]);
+        try std.testing.expectEqual(p, out[x]);
+    };
+    try std.testing.expectEqual(0, out[0][0]);
+    try std.testing.expectEqual(100, out[15][0]);
+    try std.testing.expectEqual(200, out[30][0]);
+    // Del mismo tamaño no cambia nada.
+    edilpir_render_fit(&small, &.{ 3, 2 }, &out, &.{ 3, 2 });
+    try std.testing.expectEqualSlices([4]u8, &small, out[0..6]);
+}
 
 test "ampliar conserva lo liso y no se sale en tamaños impares" {
     for ([_][2]usize{ .{ 1, 1 }, .{ 7, 5 }, .{ 8, 6 }, .{ 2, 33 } }) |size| {

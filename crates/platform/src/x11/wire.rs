@@ -12,9 +12,11 @@ pub const WM_NAME: u32 = 39;
 pub const WM_CLASS: u32 = 67;
 
 pub const KEY_PRESS: u8 = 2;
+pub const KEY_RELEASE: u8 = 3;
 pub const BUTTON_PRESS: u8 = 4;
 pub const BUTTON_RELEASE: u8 = 5;
 pub const MOTION: u8 = 6;
+pub const FOCUS_OUT: u8 = 10;
 pub const EXPOSE: u8 = 12;
 pub const CONFIGURE: u8 = 22;
 pub const SELECTION: u8 = 31;
@@ -23,7 +25,7 @@ pub const MAPPING: u8 = 34;
 const GENERIC: u8 = 35;
 
 /// Lo que pide saber la ventana: teclas, botones, movimiento, tamaño y qué redibujar.
-const EVENTS: u32 = 0x1 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x2_0000;
+const EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x2_0000 | 0x20_0000;
 
 /// Más de esto no es un mensaje, sino una conversación que se ha perdido.
 const LONGEST: usize = 64 << 20;
@@ -274,6 +276,20 @@ impl Out {
     /// borde blanco.
     pub fn create_pointer(&mut self, id: u32, font: u32, shape: u16) {
         self.ask(94, 0, &[id, font, font, pair(shape, shape + 1), 0, 0xFFFF_0000, 0xFFFF_FFFF], &[]);
+    }
+
+    /// Uno en el que no se ve nada: un punto que tampoco se pinta.
+    pub fn create_empty_pointer(&mut self, id: u32, window: u32) {
+        let (dot, context) = (self.id(), self.id());
+        self.ask(53, 1, &[dot, window, pair(1, 1)], &[]);
+        self.create_context(context, dot);
+        self.ask(70, 0, &[dot, context, 0, pair(1, 1)], &[]);
+        self.ask(93, 0, &[id, dot, dot, 0, 0, 0, 0], &[]);
+    }
+
+    /// Lleva el puntero a un punto de la ventana.
+    pub fn move_pointer(&mut self, window: u32, x: i32, y: i32) {
+        self.ask(41, 0, &[0, window, 0, 0, pair(x as u16, y as u16)], &[]);
     }
 
     pub fn set_pointer(&mut self, window: u32, pointer: u32) {

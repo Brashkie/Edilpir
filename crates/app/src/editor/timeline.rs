@@ -185,7 +185,7 @@ pub(super) struct Strip {
     pub open: bool,
     rect: Rect,
     /// Cuándo se empezó a reproducir y desde qué fotograma.
-    playing: Option<(Instant, u32)>,
+    pub(super) playing: Option<(Instant, u32)>,
     pub panel: Panel,
 }
 

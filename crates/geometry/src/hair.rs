@@ -37,7 +37,7 @@ impl Mesh {
         trail: &Trail,
     ) -> Result<Mesh, String> {
         let normals = self.vertex_normals();
-        let normals = Vec3::arrays(&normals);
+        let normals = Vec3::arrays(normals);
         let (points, triangles, uvs) =
             hair::grow((hair, guides), (plan, stride), self.surface(), normals, rest.surface(), down.to_array(), trail);
         Mesh::grown(points, triangles, uvs)

@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 38, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 40, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -41,7 +41,22 @@ Edilpir es un **núcleo** de cálculo rodeado de piezas pequeñas. El núcleo co
 
 En la revisión 28 llegó la ventana para Linux, también sin bibliotecas. Edilpir habla directamente el protocolo X11 (con Wayland, a través de XWayland), dibuja la letra a partir de los archivos TrueType del sistema y tiene sus propios diálogos.
 
-En la revisión 38 llegan:
+En la revisión 40 llegan:
+
+- **Scripts** en C, Zig y ensamblador, con su editor dentro del programa: colores, ayuda de cada función y los errores en su línea. Corren aparte, así que un fallo no cierra nada.
+- **El personaje anda**: mueve piernas y brazos al ritmo de sus pasos, esté hecho de piezas o con huesos.
+- **Pisa las telas y nada en los líquidos**, y hay un papel nuevo, **Agua**.
+- **Más ligero**: el programa baja de 9,4 a 8,3 MB, la pantalla de inicio, de 81 a 46 MB, y el juego se ve más nítido con la misma fluidez.
+
+En la revisión 39 llegaron:
+
+- **Jugar.** Con F5 se anda por la escena con el teclado y el ratón, con la física en marcha. Con una página del panel, un objeto pasa a ser moneda, plataforma, trampolín, peligro o meta, sin programar.
+- **Vista de materiales**, con cielo, sombras, reflejos y cristal mientras se trabaja, y una **biblioteca** de 45 materiales más los propios.
+- **Grupos y jerarquías**, copiar y pegar entre proyectos, y un menú en círculo alrededor del ratón (W).
+- **Pantalla de inicio** con los últimos proyectos y ocho maneras de empezar, y **copias automáticas** que se ofrecen si el programa se cierra de golpe.
+- **Temas y preferencias.**
+
+En la revisión 38 llegaron:
 
 - **Vídeos AV1**, de 8 y de 10 bits, el formato que usan hoy muchas páginas de vídeo.
 - **H.264 entrelazado**, el de cámaras antiguas y televisión. Al mostrarlo se quitan los dientes de peine que deja lo que se mueve.
@@ -158,6 +173,13 @@ Se busca la comodidad de los programas profesionales, con diseño propio. Todo s
 - **Todo arrastre es un solo paso de deshacer**, también el de una flecha de la vista. Agarrarla sin arrastrar cuenta como un clic normal.
 - **Vista ortográfica: resuelto** en la revisión 17. Es un teleobjetivo: la misma cámara 256 veces más lejos, con los márgenes de profundidad ajustados. En la prueba, lo más cercano y lo más lejano de lo encuadrado se apartan menos de medio píxel de unas paralelas perfectas.
 - **Cuatro vistas: resuelto** en la revisión 18. El editor trabaja siempre con una, la que está bajo el ratón, y las otras esperan aparte: al pasar a otra se intercambian su cámara, su sitio y su imagen. Así ninguna herramienta tiene que saber que hay varias. Solo se vuelven a dibujar las que cambian.
+- **Cuatro maneras de ver la escena: resuelto** en la revisión 39. Alambre, sólido, materiales y render. Primero se averigua qué triángulo hay en cada píxel y luego se ilumina solo eso, así que lo tapado no cuesta. La vista de materiales pone cielo, sombra del sol que se ablanda con la distancia, reflejos de lo que ya está en pantalla, cristal, relieve y lámparas. No sustituye al render: lo que queda fuera de la imagen no se refleja.
+- **Suavizar en reposo: resuelto** en la revisión 39. Con todo quieto se promedian hasta 48 imágenes movidas una fracción de píxel. Al tocar algo se vuelve a una sola, para no perder fluidez.
+- **Mallas densas en modo edición: resuelto** en la revisión 39. El alambre se funde y los puntos menguan según lo juntas que caigan las aristas en la imagen; antes una malla fina quedaba negra.
+- **Biblioteca, temas y preferencias: resuelto** en la revisión 39. Los materiales se arrastran a un objeto y las formas se posan en lo que haya bajo el ratón. Las preferencias se guardan fuera de los proyectos.
+- **Jerarquías: resuelto** en la revisión 39. Cada objeto guarda dónde está en el mundo y, aparte, su sitio respecto al padre. Así casi nada del programa tiene que saber que hay padres.
+- **No perder nada: resuelto** en la revisión 39. Otro hilo guarda una copia como mucho una vez por minuto, y un archivo bloqueado dice si el programa sigue abierto: si no lo está y la copia sigue ahí, es que se cerró de golpe.
+- **Menú en círculo: resuelto** en la revisión 39. Cada acción está siempre en la misma dirección, para que la mano la aprenda.
 - **Falta** poder elegir otros repartos y sacar una vista a otra ventana.
 
 ### Sólidos
@@ -394,12 +416,12 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Preparar esos 5 obstáculos, una sola vez | Sin fijar | 520 ms | 330 ms |
 | Mover con inercia y viento 8000 pelos, por fotograma | < 33 ms | No existía | 4 ms; 39 con 100 000 |
 | 200 pasos de historial con 1000 objetos | Sin fijar | 23 MB | 1 MB |
-| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 30 MB; 94 MB con el render en vivo |
-| RAM con 1 M de triángulos | Sin fijar | Sin medir | 80 MB; 206 MB con el render en vivo |
-| RAM con 4 M de triángulos | Sin fijar | Sin medir | 200 MB; 519 MB con el render en vivo |
-| Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 70 a 95 ms; 400 ms la primera vez |
+| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 41 MB; 104 MB con el render en vivo |
+| RAM con 1 M de triángulos | Sin fijar | Sin medir | 92 MB; 216 MB con el render en vivo |
+| RAM con 4 M de triángulos | Sin fijar | Sin medir | 213 MB; 528 MB con el render en vivo |
+| Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 120 a 145 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 7,9 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 8,3 MB |
 
 Cómo leer estos datos:
 
@@ -542,14 +564,15 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Abrir vídeos VP9, `.webm` y `.mkv`, y H.264 de 10 bits
 - [x] Sonido Opus y Vorbis
 - [x] Abrir AV1 y H.264 entrelazado
+- [x] Vista de materiales, biblioteca, temas y preferencias
 
 ### Después
 
-El orden se decidirá según el uso real: el modo de juego y los scripts, el sonido Opus, macOS y ARM64 optimizado, y extensiones.
+El orden se decidirá según el uso real: el modo de juego y los scripts, macOS y ARM64 optimizado, y extensiones.
 
 ### Modo de juego y scripts
 
-Plan hablado en diciembre de 2026. Nada de esto está hecho todavía.
+Plan hablado en diciembre de 2026. Están hechos **Jugar**, exportar el juego y los scripts en C, Zig y ensamblador; faltan los de Fortran y los nodos.
 
 **La idea.** Un solo programa ligero que toma lo mejor de tres:
 
@@ -566,7 +589,7 @@ No se trata de copiarlos enteros. La ventaja está en no tener que exportar de u
 **Dos maneras de dar comportamiento:**
 
 - **Con nodos**, para quien no programa: «al pulsar espacio → saltar».
-- **Con scripts**, en C, Zig, ensamblador o Fortran, a elegir en cada script. Un mismo proyecto puede mezclarlos.
+- **Con scripts**, en C, Zig, ensamblador o Fortran, a elegir en cada script. Un mismo proyecto puede mezclarlos. Fortran aún no está.
 
 | Lenguaje | Para qué va mejor | Qué instala quien programa |
 |---|---|---|
@@ -577,21 +600,21 @@ No se trata de copiarlos enteros. La ventaja está en no tener que exportar de u
 
 El compilador no va dentro de Edilpir: solo lo instala quien escriba scripts. Quien reciba un juego exportado no instala nada.
 
-**Cómo se usará un script:**
+**Cómo se usa un script:**
 
-1. Se selecciona un objeto y se pulsa **Añadir script**.
-2. Se elige el lenguaje, y se crea un archivo con un ejemplo que ya funciona.
-3. Al guardarlo, Edilpir lo compila y lo carga sin cerrar la escena. Si hay un error, enseña la línea.
+1. Se selecciona un objeto y, en la página **Juego**, se elige el lenguaje y un ejemplo que ya funciona.
+2. El código se abre debajo de la escena (F4) y se guarda dentro del proyecto.
+3. Al dejar de escribir, Edilpir lo comprueba. Si hay un error, enseña la línea.
 4. Se pulsa **Jugar**.
 
-Los cuatro lenguajes tendrán las mismas órdenes (mover, saltar, sonar, crear, borrar, detectar choques), definidas una sola vez. Un ejemplo en C, con nombres aún por decidir:
+Los lenguajes tienen las mismas órdenes (mover, saltar, sonar, crear, borrar, detectar choques), definidas una sola vez. Un ejemplo en C:
 
 ```c
 #include "edilpir.h"
 
 void al_actualizar(Objeto yo, float segundos) {
     if (tecla(DERECHA)) mover(yo, 3 * segundos, 0, 0);
-    if (tecla_pulsada(ESPACIO) && en_suelo(yo)) saltar(yo, 5);
+    if (tecla_pulsada('E') && en_suelo()) saltar(2);
 }
 ```
 
@@ -600,14 +623,37 @@ void al_actualizar(Objeto yo, float segundos) {
 - Los scripts corren en un **proceso aparte**. Si uno falla o se queda colgado, se detiene ese proceso y la escena sigue abierta.
 - **Modo seguro**, activado de serie: comprueba lo que cada lenguaje permita. Zig detecta muchos errores al ejecutar; C, algunos; el ensamblador, casi ninguno.
 - **Modo rápido**, para exportar lo que ya funciona.
+- **Los scripts de otros** no corren hasta que se da permiso, y el permiso es para ese texto exacto: si cambia, se vuelve a preguntar.
+
+**Cómo funcionan los scripts:**
+
+- Todos los de una escena se compilan juntos en un programa pequeño, que se guarda para no repetirlo mientras no cambien.
+- En cada imagen, Edilpir le manda por una tubería dónde está cada objeto y qué teclas hay pulsadas, y él contesta con lo que quiere cambiar. No comparten memoria: un puntero perdido solo estropea al script.
+- Si no contesta en un tiempo razonable, se cierra y se dice en qué script estaba.
+- El texto se guarda en un bloque `GUIO` del archivo, que las versiones anteriores se saltan. El juego exportado lleva el programa ya compilado.
+
+**Cómo funciona lo que ya hay:**
+
+- Se juega con una copia de la escena, que se tira al salir. El documento no se entera.
+- Quien camina es una cápsula que choca con los triángulos de los objetos. Sube escalones de hasta un 22 % de su altura, y en una cuesta suave no resbala.
+- **Andar no necesita claves.** De cada pieza o hueso se mira dónde está, su forma y si tiene pareja al otro lado; con eso se sabe cuáles son piernas y brazos. El paso avanza con los metros recorridos, no con el tiempo, y por eso los pies no patinan.
+- **La tela sostiene por arriba, pero no hace de pared.** Quien la pisa empuja sus puntos hacia abajo, y la tela lo levanta a él.
+- **En el agua** se mide qué parte del cuerpo está dentro, contando las gotas de alrededor. De ahí salen el empuje, el freno y la corriente que lo arrastra.
+- La física calcula a su ritmo de siempre. Si el ordenador no da abasto, el tiempo pasa más despacio en vez de acumular retraso.
+- La imagen se dibuja más pequeña y se estira cuando hace falta. En un i5-10400, la escena de ejemplo del juego va a entre 50 y 65 imágenes por segundo a 1440 × 900 y a 1920 × 1080.
+- Mientras la imagen se mueve no hay varias que promediar, así que los bordes se suavizan en una sola pasada. Quedan sin dientes y algo más blandos.
+- Los papeles son un bloque `PAPL` del archivo, que las versiones anteriores se saltan.
+- El juego exportado es una copia del propio programa con la escena pegada al final. Al abrirse mira si lleva una y, si la lleva, juega en vez de editar. Como contiene el programa entero, se reparte con su misma licencia, la GPL.
 
 **Orden:**
 
-- [ ] **Jugar** básico: teclado y ratón con la física en marcha
-- [ ] Scripts en C y Zig, con proceso aparte y modo seguro
-- [ ] Scripts en ensamblador y Fortran
+- [x] **Jugar** básico: teclado y ratón con la física en marcha (revisión 39)
+- [x] Papeles sin programar: gira, va y viene, se recoge, trampolín, peligro, meta y se atraviesa (revisión 39)
+- [x] Scripts en C, Zig y ensamblador, con proceso aparte y modo seguro (revisión 40)
+- [x] El personaje anda, pisa telas y nada (revisión 40)
+- [ ] Scripts en Fortran
 - [ ] Comportamientos con nodos
-- [ ] Exportar el juego como un programa que se abre solo
+- [x] Exportar el juego como un programa que se abre solo
 
 **Idea para más adelante:** Ada/SPARK como lenguaje opcional, con un botón «Demostrar». Permite probar, antes de ejecutar, que no habrá errores como dividir por cero. Solo comprueba lo escrito en SPARK, así que no sirve para revisar scripts de otros lenguajes.
 

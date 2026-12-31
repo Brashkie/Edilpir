@@ -258,12 +258,12 @@ const Random = struct {
     }
 };
 
-const Frame = struct {
+pub const Frame = struct {
     t: V,
     b: V,
     n: V,
 
-    fn init(n: V) Frame {
+    pub fn init(n: V) Frame {
         const sign: f32 = if (n[2] >= 0) 1 else -1;
         const a = -1.0 / (sign + n[2]);
         const b = n[0] * n[1] * a;
@@ -273,10 +273,10 @@ const Frame = struct {
             .n = n,
         };
     }
-    fn toLocal(f: Frame, v: V) V {
+    pub fn toLocal(f: Frame, v: V) V {
         return .{ dot(v, f.t), dot(v, f.b), dot(v, f.n) };
     }
-    fn toWorld(f: Frame, v: V) V {
+    pub fn toWorld(f: Frame, v: V) V {
         return f.t * splat(v[0]) + f.b * splat(v[1]) + f.n * splat(v[2]);
     }
 };
@@ -314,21 +314,34 @@ inline fn plain(instance: *const Instance) shader.Shade {
     };
 }
 
+/// Un triángulo en el espacio de su objeto: una esquina y lo que hay hasta las otras.
+pub const Corners = struct {
+    v0: V,
+    e1: V,
+    e2: V,
+    uvs: ?*const [3][2]f32,
+
+    fn of(instance: *const Instance, hit: *const Hit) Corners {
+        const tri = &instance.blas.tris[hit.packet];
+        const l = hit.lane;
+        return .{
+            .v0 = .{ tri.v0[0][l], tri.v0[1][l], tri.v0[2][l] },
+            .e1 = .{ tri.e1[0][l], tri.e1[1][l], tri.e1[2][l] },
+            .e2 = .{ tri.e2[0][l], tri.e2[1][l], tri.e2[2][l] },
+            .uvs = if (instance.blas.uvs) |uvs| &uvs[tri.id[l]] else null,
+        };
+    }
+};
+
 /// Normal inclinada por el relieve de los nodos, en el objeto. La altura se mide en el
 /// punto y en otros dos a `step`.
-noinline fn raised(instance: *const Instance, hit: *const Hit, place: V, normal: V, at: Point, step: f32) V {
-    const look = &instance.look;
+pub noinline fn raised(look: *const Look, face: *const Corners, place: V, normal: V, at: Point, step: f32) V {
     const n = normalize(normal);
     const frame = Frame.init(n);
     var uv: ?[2][4]f32 = null;
-    if (look.mapped != 0) if (instance.blas.uvs) |uvs| {
-        const tri = &instance.blas.tris[hit.packet];
-        const l = hit.lane;
-        const v0: V = .{ tri.v0[0][l], tri.v0[1][l], tri.v0[2][l] };
-        const e1: V = .{ tri.e1[0][l], tri.e1[1][l], tri.e1[2][l] };
-        const e2: V = .{ tri.e2[0][l], tri.e2[1][l], tri.e2[2][l] };
+    if (look.mapped != 0) if (face.uvs) |uvs| {
         var plane: [2][4]f32 = undefined;
-        if (!uvPlane(&.{ v0, v0 + e1, v0 + e2 }, &uvs[tri.id[l]], &plane)) return n;
+        if (!uvPlane(&.{ face.v0, face.v0 + face.e1, face.v0 + face.e2 }, uvs, &plane)) return n;
         uv = plane;
     };
     const here = shader.height(look, at);
@@ -348,7 +361,7 @@ noinline fn raised(instance: *const Instance, hit: *const Hit, place: V, normal:
 // ------------------------------------------------------------------- mapas
 
 /// Sitio de una superficie en el que se leen sus mapas, en el objeto.
-const Spot = struct {
+pub const Spot = struct {
     look: *const Look,
     /// Punto, ya con las repeticiones, o sus UV si `mapped`.
     q: V,
@@ -358,31 +371,26 @@ const Spot = struct {
     tangents: [2]V = undefined,
     mapped: bool,
 
-    noinline fn init(instance: *const Instance, hit: *const Hit, p: V, n: V) Spot {
-        const look = &instance.look;
+    /// `u` y `v` son lo que pesan la segunda y la tercera esquina.
+    pub noinline fn init(look: *const Look, face: *const Corners, u: f32, v: f32, p: V, n: V) Spot {
         var spot = Spot{ .look = look, .q = p * splat(look.scale), .n = normalize(n), .mapped = false };
         if (look.mapped == 0) return spot;
-        const uvs = instance.blas.uvs orelse return spot;
-        const tri = &instance.blas.tris[hit.packet];
-        const l = hit.lane;
-        const c = uvs[tri.id[l]];
-        const w = 1.0 - hit.u - hit.v;
+        const c = (face.uvs orelse return spot).*;
+        const w = 1.0 - u - v;
         spot.q = splat(look.scale) * V{
-            c[0][0] * w + c[1][0] * hit.u + c[2][0] * hit.v,
-            c[0][1] * w + c[1][1] * hit.u + c[2][1] * hit.v,
+            c[0][0] * w + c[1][0] * u + c[2][0] * v,
+            c[0][1] * w + c[1][1] * u + c[2][1] * v,
             0,
         };
         spot.mapped = true;
-        const e1: V = .{ tri.e1[0][l], tri.e1[1][l], tri.e1[2][l] };
-        const e2: V = .{ tri.e2[0][l], tri.e2[1][l], tri.e2[2][l] };
         const du1 = c[1][0] - c[0][0];
         const dv1 = c[1][1] - c[0][1];
         const du2 = c[2][0] - c[0][0];
         const dv2 = c[2][1] - c[0][1];
         const sign: f32 = if (du1 * dv2 - du2 * dv1 < 0) -1 else 1;
         spot.tangents = .{
-            (e1 * splat(dv2) - e2 * splat(dv1)) * splat(sign),
-            (e2 * splat(du1) - e1 * splat(du2)) * splat(sign),
+            (face.e1 * splat(dv2) - face.e2 * splat(dv1)) * splat(sign),
+            (face.e2 * splat(du1) - face.e1 * splat(du2)) * splat(sign),
         };
         return spot;
     }
@@ -396,7 +404,7 @@ const Spot = struct {
         return shader.boxed(q, spot.n);
     }
 
-    fn read(spot: *const Spot, map: *const Map) V {
+    pub fn read(spot: *const Spot, map: *const Map) V {
         var sum = splat(0);
         for (spot.sides()) |side| {
             if (side.weight > 0.01)
@@ -406,7 +414,7 @@ const Spot = struct {
     }
 
     /// Normal inclinada por el mapa de relieve, en el objeto.
-    fn bent(spot: *const Spot, map: *const Map, strength: f32) V {
+    pub fn bent(spot: *const Spot, map: *const Map, strength: f32) V {
         var tilt = splat(0);
         for (spot.sides()) |side| {
             if (side.weight <= 0.01) continue;
@@ -446,7 +454,7 @@ const returned = [16][16]f32{
 };
 
 /// Capa especular GGX sobre base difusa. Vectores en el espacio de la normal.
-const Surface = struct {
+pub const Surface = struct {
     diffuse: V,
     f0: V,
     alpha: f32,
@@ -454,7 +462,7 @@ const Surface = struct {
     gain: V = splat(1),
 
     /// `up` es el coseno con el que se mira.
-    fn init(rough: f32, metallic: f32, color: V, up: f32) Surface {
+    pub fn init(rough: f32, metallic: f32, color: V, up: f32) Surface {
         const roughness = @max(rough, 0.08);
         const f0 = mix(splat(0.04), color, metallic);
         // La luz que falta sale teñida otra vez por el metal (Turquin, 2019).
@@ -506,7 +514,7 @@ const Surface = struct {
         return if (diffuse <= 0) 1.0 else std.math.clamp(specular / (specular + diffuse), 0.1, 0.9);
     }
 
-    inline fn eval(s: Surface, wo: V, wi: V) V {
+    pub inline fn eval(s: Surface, wo: V, wi: V) V {
         const l = s.lobes(wo, wi);
         return l.specular + l.diffuse;
     }
@@ -581,7 +589,7 @@ const Surface = struct {
 
 /// Parte de la luz que refleja un cristal, según Fresnel. `eta` es el cociente
 /// de índices al entrar y `cosine`, el del rayo con la normal.
-fn dielectric(cosine: f32, eta: f32) f32 {
+pub fn dielectric(cosine: f32, eta: f32) f32 {
     const sin2 = eta * eta * @max(1.0 - cosine * cosine, 0.0);
     if (sin2 >= 1.0) return 1.0; // reflexión total
     const inner = @sqrt(1.0 - sin2);
@@ -684,37 +692,13 @@ inline fn worldNormal(instance: *const Instance, n: V) V {
 
 // ------------------------------------------------------------------- camino
 
-/// Lado de la tabla del cielo; debe coincidir con `SKY_SIZE` en Rust.
-const sky_size = 64;
 /// Coseno de lo que se puede apartar una normal suave de la de su cara: unos 40 grados.
-const crease = 0.77;
+pub const crease = 0.77;
 /// Tamaño del sol en radianes.
 const sun_radius = 0.02;
 
-/// Tabla del cielo: en horizontal, el seno de medio giro desde el sol; en
-/// vertical, la raíz de la altura, para que haya detalle junto al horizonte.
-noinline fn air(scene: *const Scene, table: [*]const [3]f32, d: V) V {
-    const s: V = scene.light.sun_direction;
-    const flat = @sqrt(@max((d[0] * d[0] + d[2] * d[2]) * (s[0] * s[0] + s[2] * s[2]), 1e-12));
-    const turn = std.math.clamp((d[0] * s[0] + d[2] * s[2]) / flat, -1.0, 1.0);
-    const last: f32 = sky_size - 1;
-    const x = @sqrt((1.0 - turn) * 0.5) * last;
-    const y = @sqrt(std.math.clamp(d[1], 0.0, 1.0)) * last;
-    const x0: usize = @min(@as(usize, @intFromFloat(x)), sky_size - 2);
-    const y0: usize = @min(@as(usize, @intFromFloat(y)), sky_size - 2);
-    const fx = x - @as(f32, @floatFromInt(x0));
-    const row = table + y0 * sky_size + x0;
-    const above = mix(row[0], row[1], fx);
-    return mix(above, mix(row[sky_size], row[sky_size + 1], fx), y - @as(f32, @floatFromInt(y0)));
-}
-
 fn sky(scene: *const Scene, d: V) V {
-    if (scene.sky) |table| {
-        const color = air(scene, table, d);
-        return if (d[1] < 0) mix(color, scene.light.ground, @min(-d[1] * 4.0, 1.0)) else color;
-    }
-    if (d[1] < 0) return mix(scene.light.horizon, scene.light.ground, @min(-d[1] * 4.0, 1.0));
-    return mix(scene.light.horizon, scene.light.zenith, @sqrt(d[1]));
+    return stage.sky(&scene.light, scene.sky, d);
 }
 
 /// Limita la luz indirecta para evitar puntos sueltos muy brillantes, a costa
@@ -910,14 +894,14 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
             shade = shader.shade(&instance.look, point, shade);
             if (instance.look.masks.relief != 0) {
                 // Más lejos no se distinguen los detalles, y así tampoco bailan.
-                n = seen(worldNormal(instance, raised(instance, &hit, place, facing, point, @max(hit.t * 5e-4, 1e-4))), ng, d);
+                n = seen(worldNormal(instance, raised(&instance.look, &Corners.of(instance, &hit), place, facing, point, @max(hit.t * 5e-4, 1e-4))), ng, d);
             }
         }
         const color = shade.color;
         var roughness = shade.roughness;
         var metallic = shade.metallic;
         if (instance.relief.texels != null or instance.rough_map.texels != null or instance.metal_map.texels != null) {
-            const spot = Spot.init(instance, &hit, place, facing);
+            const spot = Spot.init(&instance.look, &Corners.of(instance, &hit), hit.u, hit.v, place, facing);
             if (instance.rough_map.texels != null) roughness *= spot.read(&instance.rough_map)[1];
             if (instance.metal_map.texels != null) metallic *= spot.read(&instance.metal_map)[2];
             if (instance.relief.texels != null) {
@@ -1103,4 +1087,5 @@ comptime {
     const wide = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
     @export(&trace, .{ .name = if (wide) "edilpir_trace_v3" else "edilpir_trace_base" });
     @export(&paint, .{ .name = if (wide) "edilpir_paint_v3" else "edilpir_paint_base" });
+    @export(&@import("lit.zig").draw, .{ .name = if (wide) "edilpir_lit_v3" else "edilpir_lit_base" });
 }

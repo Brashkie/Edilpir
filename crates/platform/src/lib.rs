@@ -6,14 +6,14 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Window, font_file, memory_use, rasterize_font, run};
+pub use windows::{Window, font_file, memory_use, rasterize_code, rasterize_font, clipboard, set_clipboard, run};
 
 // X11 también va por red: en Windows se prueba con un servidor de mentira.
 #[cfg(any(not(windows), test))]
 #[cfg_attr(windows, allow(dead_code))]
 mod x11;
 #[cfg(not(windows))]
-pub use x11::{Window, font_file, memory_use, rasterize_font, run};
+pub use x11::{Window, font_file, memory_use, rasterize_code, rasterize_font, clipboard, set_clipboard, run};
 
 mod audio;
 pub use audio::Player;
@@ -45,6 +45,11 @@ pub enum Event {
     Key(Key, Modifiers),
     /// Letra escrita, con sus mayúsculas y acentos. Llega después de su `Key`.
     Text(char),
+    KeyUp(Key),
+    /// Lo que se ha movido el ratón con el puntero escondido (`Pointer::Hidden`).
+    Turn { dx: i32, dy: i32 },
+    /// Se ha pasado a otra ventana: ya no llegará si se suelta una tecla.
+    Blur,
     FileDropped(PathBuf),
     /// El usuario quiere cerrar; la ventana sigue abierta hasta `Window::close`.
     CloseRequested,
@@ -55,18 +60,24 @@ pub enum Key {
     /// Letra mayúscula, cifra, `.` o `-`.
     Char(char),
     Home,
+    End,
+    PageUp,
+    PageDown,
     Escape,
     Enter,
     Delete,
     Backspace,
     Tab,
     Space,
+    Shift,
     Up,
     Down,
     Left,
     Right,
     F2,
     F3,
+    F4,
+    F5,
     F12,
     /// Cifra o punto del teclado numérico.
     Pad(char),
@@ -82,6 +93,8 @@ pub enum Pointer {
     Tall,
     /// Se escribe.
     Text,
+    /// No se ve ni sale de la ventana: el ratón solo dice cuánto se mueve.
+    Hidden,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

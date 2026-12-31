@@ -202,6 +202,63 @@ pub const Physics = extern struct { kind: u32, values: [8]f32 };
 /// deja lo común.
 pub const Link = extern struct { with: u32 = none, how: u32 = 0 };
 
+/// Posición, giro y escala.
+const Pose = [9]f32;
+
+/// De quién depende un objeto. `Object.transform` dice siempre dónde está en el mundo, y
+/// `Scene.follow` la pone al día cuando el padre se mueve. Las claves de un hijo guardan
+/// `own`, así que si el padre también está animado los dos movimientos se suman.
+pub const Family = extern struct {
+    parent: u32 = none,
+    /// Dónde estaba el padre al emparentarlo: mientras siga ahí, `own` es el sitio del mundo.
+    hold: Pose = @splat(0),
+    own: Pose = @splat(0),
+    /// Dónde lo dejó `follow` y dónde estaba entonces el padre. Si ya no está ahí, es que lo
+    /// ha movido alguien.
+    placed: Pose = @splat(0),
+    anchor: Pose = @splat(0),
+};
+
+/// Lo que hace un objeto cuando se juega. Coincide con `Role` en `crates/scene/src/role.rs`,
+/// que explica cada clase.
+pub const Role = extern struct {
+    kind: u32 = 0,
+    axis: u32 = 1,
+    amount: f32 = 0,
+    speed: f32 = 0,
+};
+
+/// Lleva algo del sitio de `from` al de `to`. No puede torcer: con una escala distinta en
+/// cada eje y un giro de por medio, la forma se conserva y solo cambian el sitio y el tamaño.
+fn carry(from: *const Pose, to: *const Pose, pose: *const Pose) Pose {
+    if (alike(from.*, to.*)) return pose.*;
+    const ratio = struct {
+        fn f(x: f32, y: f32) f32 {
+            return if (@abs(y) < 1e-12) 1 else x / y;
+        }
+    }.f;
+    var old: m.Affine = undefined;
+    var new: m.Affine = undefined;
+    var turn: m.Affine = undefined;
+    m.rotation(from[3..6], &old);
+    m.rotation(to[3..6], &new);
+    m.rotation(pose[3..6], &turn);
+    const away = @as(m.V, pose[0..3].*) - @as(m.V, from[0..3].*);
+    var inside: P = undefined;
+    for (&inside, 0..) |*x, i| x.* = m.dot(old[i], away) * ratio(to[6 + i], from[6 + i]);
+    var out: Pose = undefined;
+    out[0..3].* = @as(m.V, to[0..3].*) + m.vector(&new, inside);
+    for (turn[0..3]) |*axis| {
+        const v: m.V = axis.*;
+        axis.* = m.vector(&new, .{ m.dot(old[0], v), m.dot(old[1], v), m.dot(old[2], v) });
+    }
+    var angles: P = undefined;
+    m.euler(&turn, &angles);
+    m.nearestTurn(&angles, pose[3..6], out[3..6]);
+    for (out[6..], 0..) |*x, i| x.* = pose[6 + i] * ratio(to[6 + i], from[6 + i]);
+    return out;
+}
+
 var pool: memory.Pool(Object) = .{};
 
 pub const Object = extern struct {
@@ -253,6 +310,10 @@ pub const Object = extern struct {
     /// Claves del material: véase `Material.animated`.
     tints: Track,
     link: Link,
+    family: Family,
+    role: Role,
+    /// Lo que hace al jugar, programado: la letra del lenguaje y el texto.
+    script: Text,
 
     const tokens = .{
         .{ "mesh", Kind.mesh }, .{ "base", Kind.mesh },       .{ "texture", Kind.texture },
@@ -268,7 +329,7 @@ pub const Object = extern struct {
         if (!memory.release(&o.refs)) return;
         inline for (tokens) |t| hooks.drop(t[1], &@field(o, t[0]));
         for (&o.maps) |*map| hooks.drop(.texture, map);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints" }) |f| @field(o, f).release();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| @field(o, f).release();
         pool.destroy(o);
     }
 
@@ -278,18 +339,20 @@ pub const Object = extern struct {
         new.refs = .init(1);
         inline for (tokens) |t| @field(new, t[0]) = hooks.share(t[1], &@field(o, t[0]));
         for (&new.maps, &o.maps) |*map, *old| map.* = hooks.share(.texture, old);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints" }) |f| _ = @field(o, f).retain();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| _ = @field(o, f).retain();
         return new;
     }
 
     /// Si al guardarlos darían lo mismo, aunque estén en otra postura.
     fn savesLike(x: *const Object, y: *const Object) bool {
         if (x == y) return true;
-        inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics", "link" }) |f| {
+        inline for (.{ "id", "base", "texture", "maps", "painted", "transform", "material", "modifiers", "smooth", "hidden", "physics", "link", "role" }) |f| {
             if (!alike(@field(x, f), @field(y, f))) return false;
         }
+        if (x.family.parent != y.family.parent) return false;
+        if (x.family.parent != none and !alike(x.family.hold, y.family.hold)) return false;
         if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion) or !x.tints.equal(y.tints)) return false;
-        inline for (.{ "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots" }) |f| {
+        inline for (.{ "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "script" }) |f| {
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(x, f).slice()), std.mem.sliceAsBytes(@field(y, f).slice()))) return false;
         }
         if (x.bones.items == y.bones.items) return true;
@@ -335,7 +398,29 @@ pub const Object = extern struct {
 
     /// Pone una clave con la posición, el giro y la escala actuales.
     fn key(o: *Object, frame: u32) void {
-        o.motion.set(frame, &o.transform);
+        const f = &o.family;
+        if (f.parent == none) return o.motion.set(frame, &o.transform);
+        if (!alike(o.transform, f.placed)) o.settle(&f.anchor);
+        o.motion.set(frame, &f.own);
+    }
+
+    /// Lo han movido a mano: se apunta su sitio respecto al del padre.
+    fn settle(o: *Object, parent: *const Pose) void {
+        const f = &o.family;
+        f.own = carry(parent, &f.hold, &o.transform);
+        f.placed = o.transform;
+        f.anchor = parent.*;
+    }
+
+    /// Deja de depender de nadie, sin moverse. Sus claves pasan a ser sitios del mundo.
+    fn leave(o: *Object) void {
+        const f = o.family;
+        o.family = .{};
+        if (alike(f.hold, f.anchor) or f.parent == none) return;
+        if (o.motion.own()) |k| {
+            var i: usize = 0;
+            while (i < k.values.items.len) : (i += 9) k.values.items[i..][0..9].* = carry(&f.hold, &f.anchor, k.values.items[i..][0..9]);
+        }
     }
 
     /// Pone una clave con la postura actual de todos los huesos.
@@ -387,6 +472,11 @@ export fn edilpir_bones_release(b: *Bones) void {
 
 export fn edilpir_bones_own(b: *Bones) void {
     _ = b.own();
+}
+
+/// Si no tiene malla, como los grupos.
+pub fn isHollow(o: *const Object) bool {
+    return hooks.bytes(.mesh, &o.base, null) == 0;
 }
 
 /// Tamaños para comprobar que coinciden con los de quien llama.
@@ -752,17 +842,88 @@ const Scene = extern struct {
         return true;
     }
 
+    /// El padre de un objeto, si lo tiene y existe.
+    pub fn above(s: *const Scene, i: usize) ?usize {
+        const parent = s.objects.slice()[i].family.parent;
+        return if (parent == none) null else s.find(parent);
+    }
+
+    /// Lleva a los hijos detrás de sus padres. El que se haya movido por su cuenta se queda
+    /// donde está. Los que han perdido a su padre, o se muerden la cola, quedan sueltos.
+    fn follow(s: *Scene) void {
+        for (s.objects.slice()) |o| {
+            if (o.family.parent != none) break;
+        } else return;
+        const n = s.objects.len;
+        const state = must(a.alloc(enum(u8) { waiting, climbing, done }, n));
+        defer a.free(state);
+        @memset(state, .waiting);
+        const way = must(a.alloc(u32, n));
+        defer a.free(way);
+        for (0..n) |start| {
+            var depth: usize = 0;
+            var at = start;
+            while (state[at] == .waiting) {
+                state[at] = .climbing;
+                way[depth] = @intCast(at);
+                depth += 1;
+                if (s.objects.slice()[at].family.parent == none) break;
+                const up = s.above(at);
+                if (up == null or state[up.?] == .climbing) {
+                    edilpir_object_own(&s.objects.own()[at]).leave();
+                    break;
+                }
+                at = up.?;
+            }
+            while (depth > 0) {
+                depth -= 1;
+                s.settle(way[depth]);
+                state[way[depth]] = .done;
+            }
+        }
+    }
+
+    /// Coloca un hijo cuyo padre ya está en su sitio.
+    fn settle(s: *Scene, i: usize) void {
+        const o = s.objects.slice()[i];
+        const parent = s.objects.slice()[s.above(i) orelse return].transform;
+        if (!alike(o.transform, o.family.placed)) return edilpir_object_own(&s.objects.own()[i]).settle(&parent);
+        if (alike(parent, o.family.anchor)) return;
+        const new = edilpir_object_own(&s.objects.own()[i]);
+        new.transform = carry(&new.family.hold, &parent, &new.family.own);
+        new.family.placed = new.transform;
+        new.family.anchor = parent;
+    }
+
+    /// Dónde está un objeto en un instante, sin cambiar nada. Se llama tras `follow`.
+    fn poseAt(s: *const Scene, i: usize, frame: f32) Pose {
+        const o = s.objects.slice()[i];
+        const up = s.above(i);
+        var pose = if (up == null) o.transform else o.family.own;
+        _ = o.motion.sample(frame, &pose);
+        return if (up) |parent| carry(&o.family.hold, &s.poseAt(parent, frame), &pose) else pose;
+    }
+
     /// Coloca los objetos con claves, y sus huesos, donde les toca en un instante.
     fn place(s: *Scene, frame: f32) void {
+        // Antes de mover a los padres, para saber qué han movido a mano.
+        s.follow();
+        defer s.follow();
         var values: [animated_values]f32 = undefined;
         if (s.timeline.weather.sample(frame, &values)) {
             for (s.world.animated(), values) |to, x| to.* = x;
         }
         for (0..s.objects.len) |i| {
             const o = s.objects.slice()[i];
-            var transform: [9]f32 = undefined;
-            if (o.motion.sample(frame, &transform) and !alike(transform, o.transform)) {
-                edilpir_object_own(&s.objects.own()[i]).transform = transform;
+            var transform: Pose = undefined;
+            const child = o.family.parent != none;
+            if (o.motion.sample(frame, &transform) and !alike(transform, if (child) o.family.own else o.transform)) {
+                const new = edilpir_object_own(&s.objects.own()[i]);
+                if (child) {
+                    new.family.own = transform;
+                    // Con esto `follow` lo coloca aunque el padre no se mueva.
+                    new.family.anchor[0] = std.math.nan(f32);
+                } else new.transform = transform;
             }
             if (o.tints.sample(frame, &values)) {
                 var material = o.material;
@@ -844,6 +1005,64 @@ export fn edilpir_objects_keep(s: *Objects, keep: [*]const bool) void {
     s.len = n;
 }
 
+export fn edilpir_scene_follow(s: *Scene) void {
+    s.follow();
+}
+
+/// Hace a un objeto hijo de otro, o lo suelta con `none`, sin moverlo. Falso si alguno no
+/// existe o el padre depende de él.
+export fn edilpir_scene_parent(s: *Scene, id: u32, parent: u32) bool {
+    s.follow();
+    const i = s.find(id) orelse return false;
+    if (parent == none) {
+        if (s.objects.slice()[i].family.parent != none) edilpir_object_own(&s.objects.own()[i]).leave();
+        return true;
+    }
+    const top = s.find(parent) orelse return false;
+    var at: ?usize = top;
+    while (at) |up| : (at = s.above(up)) if (up == i) return false;
+    const o = edilpir_object_own(&s.objects.own()[i]);
+    if (o.family.parent == parent) return true;
+    o.leave();
+    const pose = s.objects.slice()[top].transform;
+    o.family = .{ .parent = parent, .hold = pose, .own = o.transform, .placed = o.transform, .anchor = pose };
+    // Sus claves son sitios del mundo, y lo siguen siendo con el padre donde está ahora.
+    return true;
+}
+
+/// Un padre ha cambiado de escala sin que se note, porque ha pasado a su malla: los hijos
+/// no deben notarlo tampoco.
+export fn edilpir_scene_rescaled(s: *Scene, id: u32, before: *const P) void {
+    const now = s.objects.slice()[s.find(id) orelse return].transform;
+    for (0..s.objects.len) |i| {
+        if (s.objects.slice()[i].family.parent != id) continue;
+        const o = edilpir_object_own(&s.objects.own()[i]);
+        for (o.family.hold[6..], before, now[6..]) |*x, old, new| x.* *= if (@abs(old) < 1e-12) 1 else new / old;
+        o.family.anchor = now;
+    }
+}
+
+/// Dónde está un objeto en varios instantes seguidos, contando con sus padres. Falso, sin
+/// escribir nada, si ni él ni ninguno de ellos tiene claves.
+export fn edilpir_scene_path(s: *Scene, id: u32, first: f32, step: f32, out: [*]Pose, count: usize) bool {
+    const i = s.find(id) orelse return false;
+    var at: ?usize = i;
+    var steps: usize = 0;
+    while (at) |up| : (at = s.above(up)) {
+        if (!s.objects.slice()[up].motion.isEmpty()) break;
+        steps += 1;
+        if (steps > s.objects.len) return false;
+    } else return false;
+    for (out[0..count], 0..) |*pose, k| {
+        pose.* = s.poseAt(i, first + step * @as(f32, @floatFromInt(k)));
+        if (k > 0) {
+            const turn: P = pose[3..6].*;
+            m.nearestTurn(&turn, out[k - 1][3..6], pose[3..6]);
+        }
+    }
+    return true;
+}
+
 const Chain = extern struct { target: u32, depth: u32 };
 
 /// Piezas seguidas, una cortando a otra, que se admiten.
@@ -895,6 +1114,8 @@ export fn edilpir_scene_adopt(s: *Scene, from: *const Object, plain: bool) u32 {
     o.name.release();
     o.name = name;
     o.id = s.number();
+    // De otra escena: aquí ese número sería el de cualquiera.
+    if (!plain) o.leave();
     s.objects.push(o);
     return o.id;
 }
@@ -1147,6 +1368,8 @@ fn sample(d: *Document, name: []const u8, mesh: Token) *Object {
     var o = std.mem.zeroes(Object);
     o.mesh = mesh;
     o.base = mesh;
+    o.family = .{};
+    o.transform[6..].* = .{ 1, 1, 1 };
     alive[mesh] += 2;
     edilpir_scene_add(&d.scene, &o, name.ptr, name.len);
     return d.scene.objects.slice()[d.scene.objects.len - 1];
@@ -1231,6 +1454,81 @@ test "se añade a una lista compartida que se quedó vacía" {
     d.scene.free();
     d.saved.free();
     try testing.expect(alive[1] == 0 and alive[2] == 0);
+}
+
+test "los hijos siguen a sus padres" {
+    edilpir_scene_hooks(&fake);
+    @memset(&alive, 0);
+    var d = std.mem.zeroes(Document);
+    d.most_bytes = 100000;
+    edilpir_document_open(&d);
+    for (0..3) |_| _ = sample(&d, "Cubo", 1);
+    const s = &d.scene;
+    const near = struct {
+        fn f(pose: Pose, at: P) !void {
+            for (at, pose[0..3]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
+        }
+    }.f;
+    const own = struct {
+        fn f(scene: *Scene, i: usize) *Object {
+            return edilpir_object_own(&scene.objects.own()[i]);
+        }
+    }.f;
+    own(s, 1).transform[0] = 2;
+    own(s, 2).transform[0] = 3;
+    try testing.expect(edilpir_scene_parent(s, 1, 0) and edilpir_scene_parent(s, 2, 1));
+    // Nadie desciende de sí mismo.
+    try testing.expect(!edilpir_scene_parent(s, 0, 2) and !edilpir_scene_parent(s, 1, 1));
+    edilpir_document_checkpoint(&d);
+    // Un cuarto de vuelta en Y lleva +X a -Z; el doble de tamaño, al doble de lejos.
+    own(s, 0).transform[4] = std.math.pi / 2.0;
+    own(s, 0).transform[6..].* = .{ 2, 2, 2 };
+    s.follow();
+    try near(s.objects.slice()[1].transform, .{ 0, 0, -4 });
+    try near(s.objects.slice()[2].transform, .{ 0, 0, -6 });
+    // El que se mueve a mano se queda donde lo dejan, y después sigue al padre desde ahí.
+    own(s, 1).transform[1] = 5;
+    s.follow();
+    try near(s.objects.slice()[2].transform, .{ 0, 5, -6 });
+    own(s, 0).transform[0] = 1;
+    s.follow();
+    try near(s.objects.slice()[1].transform, .{ 1, 5, -4 });
+    try testing.expect(edilpir_document_undo(&d));
+    s.follow();
+    try near(s.objects.slice()[2].transform, .{ 3, 0, 0 });
+    // Los movimientos de los dos se suman.
+    for ([_]u32{ 0, 10 }, [_]f32{ 0, 4 }) |frame, x| {
+        for (0..2) |i| {
+            d.scene.place(@floatFromInt(frame));
+            const o = own(s, i);
+            o.transform[@intCast(i)] = x;
+            if (i == 1) o.transform[0] = 2 + x;
+            o.key(frame);
+            s.follow();
+        }
+    }
+    s.place(10);
+    try near(s.objects.slice()[1].transform, .{ 6, 4, 0 });
+    try near(s.objects.slice()[2].transform, .{ 7, 4, 0 });
+    var path: [3]Pose = undefined;
+    try testing.expect(edilpir_scene_path(s, 2, 0, 5, &path, 3));
+    try near(path[0], .{ 3, 0, 0 });
+    try near(path[1], .{ 5, 2, 0 });
+    try near(path[2], .{ 7, 4, 0 });
+    s.place(0);
+    s.place(10);
+    try testing.expect(s.savesLike(s));
+    // Al borrar al padre, los hijos se quedan donde estaban.
+    edilpir_objects_keep(&s.objects, &[_]bool{ false, true, true });
+    s.follow();
+    try near(s.objects.slice()[0].transform, .{ 6, 4, 0 });
+    try testing.expect(s.objects.slice()[0].family.parent == none and s.objects.slice()[1].family.parent == 1);
+    s.place(10);
+    try near(s.objects.slice()[1].transform, .{ 7, 4, 0 });
+    edilpir_document_close(&d);
+    s.free();
+    d.saved.free();
+    try testing.expect(alive[1] == 0);
 }
 
 test "los nombres siguen la numeración" {

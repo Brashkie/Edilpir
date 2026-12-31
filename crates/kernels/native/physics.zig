@@ -2398,6 +2398,30 @@ export fn edilpir_world_drops(w: *const World, index: usize, out: [*]P, room: us
     return l.take(w.entries.items[index].liquid, out[0..room]);
 }
 
+/// Qué parte de alguien de pie está dentro de algún líquido, y a qué velocidad va.
+export fn edilpir_world_wet(w: *const World, feet: *const P, radius: f32, height: f32, flow: *P) f32 {
+    flow.* = m.zero;
+    const l = if (w.liquid) |*l| l else return 0;
+    const found = l.soak(feet.*, radius, height);
+    flow.* = found.flow;
+    return found.share;
+}
+
+/// Suma una velocidad a un cuerpo rígido, y lo despierta. Con `there`, además, lo lleva a
+/// otro sitio de golpe y lo deja quieto antes.
+export fn edilpir_world_kick(w: *World, index: usize, speed: *const P, there: ?*const P) void {
+    const c = &w.colliders.items[w.entries.items[index].collider];
+    c.wake();
+    if (there) |by| {
+        c.at += @as(V, by.*);
+        c.last_at = c.at;
+        c.safe.at = c.at;
+        c.speed = m.zero;
+        c.spin = m.zero;
+    }
+    c.speed += @as(V, speed.*);
+}
+
 /// Lo que se ha movido un cuerpo rígido desde el comienzo.
 export fn edilpir_world_place(w: *const World, index: usize, out: *m.Affine) void {
     const c = &w.colliders.items[w.entries.items[index].collider];
@@ -3017,4 +3041,22 @@ test "el agua que cae de alto no gana energía al chocar" {
             try testing.expect(dot(d.speed, d.speed) / 2 + 9.81 * d.at[1] < 9.81 * 3.8 * 1.06);
         }
     }
+}
+
+test "un golpe lo lanza y lo que se lleva a otro sitio cae allí" {
+    const w = open(.{ 0, 0, 0 });
+    defer edilpir_world_close(w);
+    try addFloor(w);
+    const corners = [_]P{ .{ -1, -1, -1 }, .{ 1, -1, -1 }, .{ 1, 1, -1 }, .{ -1, 1, -1 }, .{ -1, -1, 1 }, .{ 1, -1, 1 }, .{ 1, 1, 1 }, .{ -1, 1, 1 } };
+    const faces = [_][3]u32{ .{ 0, 2, 1 }, .{ 0, 3, 2 }, .{ 4, 5, 6 }, .{ 4, 6, 7 }, .{ 0, 1, 5 }, .{ 0, 5, 4 }, .{ 3, 6, 2 }, .{ 3, 7, 6 }, .{ 0, 4, 7 }, .{ 0, 7, 3 }, .{ 1, 2, 6 }, .{ 1, 6, 5 } };
+    try addMoved(w, plain, &corners, &faces, 0.25, .{ 0, 0.26, 0 }, .{ 0, 0, 0 }, &.{});
+    for (0..48) |_| try testing.expect(edilpir_world_run(w, null));
+    edilpir_world_kick(w, 1, &.{ 0, 5, 0 }, null);
+    for (0..10) |_| try testing.expect(edilpir_world_run(w, null));
+    // Media g por t al cuadrado: 0,25 + 5 · 0,417 - 0,85.
+    try testing.expectApproxEqAbs(1.48, placeOfBody(w, 1)[1], 0.08);
+    edilpir_world_kick(w, 1, &.{ 0, 0, 0 }, &.{ 3, 0, 0 });
+    for (0..60) |_| try testing.expect(edilpir_world_run(w, null));
+    const at = placeOfBody(w, 1);
+    try testing.expect(@abs(at[0] - 3) < 0.05 and @abs(at[1] - 0.25) < 0.02);
 }

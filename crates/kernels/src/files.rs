@@ -410,6 +410,15 @@ pub struct Object<'a> {
     pub pins: List<'a, [f32; 3]>,
     /// A qué objeto corta, o `u32::MAX`, y cómo: unir, restar o lo común.
     pub link: [u32; 2],
+    /// De quién depende, o `u32::MAX`, y dónde estaba al emparentarlo.
+    pub parent: u32,
+    pub hold: [f32; 9],
+    /// Lo que hace cuando se juega, en qué eje, cuánto y a qué velocidad.
+    pub role: u32,
+    pub role_axis: u32,
+    pub role_values: [f32; 2],
+    /// Su script: la letra del lenguaje y el texto.
+    pub script: List<'a, u8>,
     /// Los del material.
     pub nodes: List<'a, crate::shader::Node>,
     /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.

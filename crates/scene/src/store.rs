@@ -719,6 +719,17 @@ impl Scene {
         Some(id)
     }
 
+    /// El número que tendrá el próximo objeto.
+    pub fn next_id(&self) -> ObjectId {
+        ObjectId(self.next_id)
+    }
+
+    /// Se guarda un número, que no tendrá ningún objeto nuevo.
+    pub fn reserve(&mut self) -> ObjectId {
+        self.next_id += 1;
+        ObjectId(self.next_id - 1)
+    }
+
     /// Añade un objeto de otra escena.
     pub fn adopt(&mut self, object: &Shared) -> ObjectId {
         // SAFETY: como en `duplicate`.
@@ -726,7 +737,7 @@ impl Scene {
     }
 
     /// Si al guardarlas darían lo mismo.
-    pub(crate) fn saves_like(&self, o: &Scene) -> bool {
+    pub fn saves_like(&self, o: &Scene) -> bool {
         // SAFETY: véase `find`.
         unsafe { edilpir_scene_saves_like(self, o) }
     }

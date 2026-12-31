@@ -278,7 +278,13 @@ impl Swing {
             return Swing::default();
         }
         let (fps, wind) = (scene.timeline.fps.max(1) as f32, scene.world.wind_velocity());
-        let at = |i: usize| object.motion.at(frame - i as f32 * APART * fps).map(Transform::from_values);
+        let count = (MEMORY / APART) as usize;
+        // Al que depende de otro lo mueven también las claves de ese otro.
+        let path = scene.path(object, frame, -APART * fps, count);
+        let at = |i: usize| match &path {
+            Some(path) => Some(path[i]),
+            None => object.motion.at(frame - i as f32 * APART * fps).map(Transform::from_values),
+        };
         let now = crate::swarm::place(&object.transform);
         let like = |t: Transform| {
             let gap = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 1e-4 * (1.0 + a.abs()));
@@ -287,8 +293,8 @@ impl Swing {
         // Si no está donde dicen sus claves, lo lleva la física o la mano: de eso no se
         // sabe lo anterior.
         let mut places = vec![now];
-        if object.motion.keys().nth(1).is_some() && at(0).is_some_and(like) {
-            places.extend((1..(MEMORY / APART) as usize).filter_map(at).map(|t| crate::swarm::place(&t)));
+        if (path.is_some() || object.motion.keys().nth(1).is_some()) && at(0).is_some_and(like) {
+            places.extend((1..count).filter_map(at).map(|t| crate::swarm::place(&t)));
             if places.iter().all(|p| *p == places[1]) {
                 places.truncate(1);
             }

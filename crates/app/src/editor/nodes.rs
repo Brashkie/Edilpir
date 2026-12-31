@@ -97,6 +97,7 @@ impl Editor {
         if self.graph.open {
             // Comparten el sitio.
             self.strip.open = false;
+            self.close_code();
             self.strip.stop();
         }
     }

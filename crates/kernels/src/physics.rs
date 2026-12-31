@@ -123,6 +123,8 @@ unsafe extern "C" {
     fn edilpir_skin_read(skin: *const Skin, points: *mut Point, triangles: *mut [u32; 3]);
     fn edilpir_skin_close(skin: *const Skin);
     fn edilpir_world_place(world: *const Raw, index: usize, out: *mut [Point; 4]);
+    fn edilpir_world_wet(world: *const Raw, feet: *const Point, radius: f32, height: f32, flow: *mut Point) -> f32;
+    fn edilpir_world_kick(world: *mut Raw, index: usize, speed: *const Point, there: *const Point);
 }
 
 /// Una simulación en marcha. Todo está en el mundo, en metros, kilos y segundos.
@@ -219,6 +221,24 @@ impl World {
         // SAFETY: caben todas.
         unsafe { edilpir_world_drops(self.raw, index, out.as_mut_ptr(), count, &mut size) };
         (out, size)
+    }
+
+    /// Qué parte de alguien de pie está dentro de algún líquido, y a qué velocidad va.
+    pub fn wet(&self, feet: Point, radius: f32, height: f32) -> (f32, Point) {
+        let mut flow = [0.0; 3];
+        // SAFETY: solo lee el mundo, y escribe tres números en `flow`.
+        let share = unsafe { edilpir_world_wet(self.raw, &feet, radius, height, &mut flow) };
+        (share, flow)
+    }
+
+    /// Suma una velocidad a un cuerpo rígido. Con `there`, antes lo lleva de golpe a otro
+    /// sitio y lo para.
+    pub fn kick(&mut self, index: usize, speed: Point, there: Option<Point>) {
+        assert!(self.bodies[index].0.is_rigid());
+        if speed.iter().chain(there.iter().flatten()).all(|v| v.is_finite()) {
+            // SAFETY: es un cuerpo rígido, y lo segundo puede ser nulo.
+            unsafe { edilpir_world_kick(self.raw, index, &speed, there.as_ref().map_or(std::ptr::null(), |p| p)) };
+        }
     }
 
     /// Lo que se ha movido un cuerpo rígido desde el comienzo: tres ejes y un sitio.

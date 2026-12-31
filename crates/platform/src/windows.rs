@@ -65,7 +65,13 @@ struct BitmapInfoHeader {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GlobalAlloc(flags: u32, size: usize) -> Handle;
+    fn GlobalLock(block: Handle) -> Handle;
+    fn GlobalUnlock(block: Handle) -> i32;
+    fn GlobalSize(block: Handle) -> usize;
 }
+
+const UNICODE_TEXT: u32 = 13;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -92,6 +98,8 @@ unsafe extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn ShowWindow(window: Handle, command: i32) -> i32;
     fn SetCursor(cursor: Handle) -> Handle;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn ClientToScreen(window: Handle, point: *mut [i32; 2]) -> i32;
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn LoadImageW(instance: Handle, name: *const u16, kind: u32, w: i32, h: i32, flags: u32) -> Handle;
     fn GetSystemMetrics(index: i32) -> i32;
@@ -106,6 +114,12 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(context: isize) -> i32;
     fn GetDpiForWindow(window: Handle) -> u32;
     fn GetKeyState(key: i32) -> i16;
+    fn GetActiveWindow() -> Handle;
+    fn OpenClipboard(owner: Handle) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> Handle;
+    fn SetClipboardData(format: u32, block: Handle) -> Handle;
     fn MessageBoxW(window: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
     fn SetWindowPos(w: Handle, after: Handle, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
@@ -213,7 +227,9 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_CHAR: u32 = 0x0102;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -280,6 +296,9 @@ impl Window {
     pub fn set_pointer(&self, pointer: Pointer) {
         if POINTER.replace(pointer) != pointer {
             show_pointer();
+            if pointer == Pointer::Hidden {
+                recenter(self.handle);
+            }
         }
     }
 
@@ -394,6 +413,59 @@ pub fn font_file() -> Option<&'static [u8]> {
 
 /// Dibuja Segoe UI con GDI a la altura de línea indicada, en píxeles.
 pub fn rasterize_font(height: usize) -> Font {
+    rasterize("Segoe UI", height)
+}
+
+/// Lo mismo, con una letra en la que todas miden igual: para el código.
+pub fn rasterize_code(height: usize) -> Font {
+    rasterize("Consolas", height)
+}
+
+/// El texto del portapapeles, si lo hay.
+pub fn clipboard() -> Option<String> {
+    // SAFETY: el bloque es de Windows y no se libera; se lee mientras está bloqueado, y no
+    // más de lo que mide.
+    unsafe {
+        let window = GetActiveWindow();
+        if window.is_null() || OpenClipboard(window) == 0 {
+            return None;
+        }
+        let block = GetClipboardData(UNICODE_TEXT);
+        let start: *const u16 = if block.is_null() { null() } else { GlobalLock(block).cast() };
+        let text = (!start.is_null()).then(|| {
+            let all = std::slice::from_raw_parts(start, GlobalSize(block) / 2);
+            let text = String::from_utf16_lossy(&all[..all.iter().position(|&c| c == 0).unwrap_or(all.len())]);
+            GlobalUnlock(block);
+            text
+        });
+        CloseClipboard();
+        text
+    }
+}
+
+/// Sin una ventana propia delante, como en las pruebas, el de quien usa el ordenador no se toca.
+pub fn set_clipboard(text: &str) {
+    const MOVEABLE: u32 = 2;
+    let text = wide(&text.replace('\n', "\r\n"));
+    // SAFETY: el bloque mide lo que se copia en él, y al darlo pasa a ser de Windows.
+    unsafe {
+        let window = GetActiveWindow();
+        if window.is_null() || OpenClipboard(window) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let block = GlobalAlloc(MOVEABLE, text.len() * 2);
+        let to: *mut u16 = if block.is_null() { null_mut() } else { GlobalLock(block).cast() };
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+            GlobalUnlock(block);
+            SetClipboardData(UNICODE_TEXT, block);
+        }
+        CloseClipboard();
+    }
+}
+
+fn rasterize(face: &str, height: usize) -> Font {
     const ANTIALIASED: u32 = 4;
     let h = height as i32;
     let w = h * 2;
@@ -406,7 +478,7 @@ pub fn rasterize_font(height: usize) -> Font {
         (info.width, info.height, info.planes, info.bit_count) = (w, -h, 1, 32);
         let mut bits: *mut c_void = null_mut();
         let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
-        let face = wide("Segoe UI");
+        let face = wide(face);
         let font = CreateFontW(h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, ANTIALIASED, 0, face.as_ptr());
         if bitmap.is_null() || font.is_null() {
             DeleteObject(bitmap);
@@ -443,8 +515,59 @@ pub fn rasterize_font(height: usize) -> Font {
     }
 }
 
+/// Lleva el puntero al centro de la ventana.
+fn recenter(window: Handle) {
+    let mut rect = Rect::default();
+    // SAFETY: `rect` vive durante las llamadas.
+    unsafe {
+        GetClientRect(window, &mut rect);
+        let mut at = [rect.right / 2, rect.bottom / 2];
+        ClientToScreen(window, &mut at);
+        SetCursorPos(at[0], at[1]);
+    }
+}
+
+/// La tecla de un código de Windows.
+fn key(code: usize) -> Option<Key> {
+    Some(match code {
+        0x08 => Key::Backspace,
+        0x09 => Key::Tab,
+        0x0D => Key::Enter,
+        0x10 => Key::Shift,
+        0x1B => Key::Escape,
+        0x20 => Key::Space,
+        0x21 => Key::PageUp,
+        0x22 => Key::PageDown,
+        0x23 => Key::End,
+        0x24 => Key::Home,
+        0x25 => Key::Left,
+        0x26 => Key::Up,
+        0x27 => Key::Right,
+        0x28 => Key::Down,
+        0x2E => Key::Delete,
+        0x30..=0x39 | 0x41..=0x5A => Key::Char(code as u8 as char),
+        // Teclado numérico; la coma también separa decimales.
+        0x60..=0x69 => Key::Pad((b'0' + (code - 0x60) as u8) as char),
+        0x6E => Key::Pad('.'),
+        0xBC | 0xBE => Key::Char('.'),
+        0x6D | 0xBD => Key::Char('-'),
+        0x6B | 0xBB => Key::Char('+'),
+        0x71 => Key::F2,
+        0x72 => Key::F3,
+        0x73 => Key::F4,
+        0x74 => Key::F5,
+        0x7B => Key::F12,
+        _ => return None,
+    })
+}
+
 fn show_pointer() {
     let name = match POINTER.get() {
+        // SAFETY: sin puntero no se ve ninguno.
+        Pointer::Hidden => {
+            unsafe { SetCursor(null_mut()) };
+            return;
+        }
         Pointer::Arrow => 32512,
         Pointer::Text => 32513,
         Pointer::Wide => 32644,
@@ -598,6 +721,17 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = position(lparam);
+                if POINTER.get() == Pointer::Hidden {
+                    let mut rect = Rect::default();
+                    GetClientRect(window, &mut rect);
+                    let (dx, dy) = (x - rect.right / 2, y - rect.bottom / 2);
+                    // Volver al centro también avisa, con cero.
+                    if (dx, dy) != (0, 0) {
+                        recenter(window);
+                        emit(window, Event::Turn { dx, dy });
+                    }
+                    return 0;
+                }
                 let modifiers = mouse_modifiers(wparam);
                 emit(window, Event::MouseMove { x, y, modifiers });
             }
@@ -629,31 +763,7 @@ unsafe extern "system" fn wnd_proc(
                 emit(window, Event::Wheel(steps, mouse_modifiers(wparam)));
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let key = match wparam {
-                    0x08 => Some(Key::Backspace),
-                    0x09 => Some(Key::Tab),
-                    0x0D => Some(Key::Enter),
-                    0x1B => Some(Key::Escape),
-                    0x20 => Some(Key::Space),
-                    0x24 => Some(Key::Home),
-                    0x25 => Some(Key::Left),
-                    0x26 => Some(Key::Up),
-                    0x27 => Some(Key::Right),
-                    0x28 => Some(Key::Down),
-                    0x2E => Some(Key::Delete),
-                    0x30..=0x39 | 0x41..=0x5A => Some(Key::Char(wparam as u8 as char)),
-                    // Teclado numérico; la coma también separa decimales.
-                    0x60..=0x69 => Some(Key::Pad((b'0' + (wparam - 0x60) as u8) as char)),
-                    0x6E => Some(Key::Pad('.')),
-                    0xBC | 0xBE => Some(Key::Char('.')),
-                    0x6D | 0xBD => Some(Key::Char('-')),
-                    0x6B | 0xBB => Some(Key::Char('+')),
-                    0x71 => Some(Key::F2),
-                    0x72 => Some(Key::F3),
-                    0x7B => Some(Key::F12),
-                    _ => None,
-                };
-                match key {
+                match key(wparam) {
                     // Las combinaciones con Alt son del sistema.
                     Some(key) if message == WM_KEYDOWN => {
                         emit(window, Event::Key(key, key_modifiers()));
@@ -661,6 +771,12 @@ unsafe extern "system" fn wnd_proc(
                     _ => return DefWindowProcW(window, message, wparam, lparam),
                 }
             }
+            WM_KEYUP => {
+                if let Some(key) = key(wparam) {
+                    emit(window, Event::KeyUp(key));
+                }
+            }
+            WM_KILLFOCUS => emit(window, Event::Blur),
             WM_DROPFILES => {
                 let drop = wparam as Handle;
                 let length = DragQueryFileW(drop, 0, null_mut(), 0);

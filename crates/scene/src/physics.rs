@@ -11,6 +11,7 @@ use edilpir_kernels::physics::{Settings, World, skin};
 use edilpir_kernels::tasks::Pool;
 pub use edilpir_kernels::physics::{Body as Physics, Kind as PhysicsKind};
 use edilpir_math::{Affine, Vec3, nearest_turn, vec3};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -46,7 +47,8 @@ impl Object {
                 && self.modifiers == o.modifiers
                 && self.pins[..] == o.pins[..]
                 && self.motion == o.motion
-                && (self.transform == o.transform || !self.motion.is_empty())
+                && self.hangs_like(o)
+                && (self.transform == o.transform || !self.motion.is_empty() || self.hangs_at(o))
                 && self.bones() == o.bones()
                 && self.painted.as_ref().map(Arc::as_ptr) == o.painted.as_ref().map(Arc::as_ptr)
                 && self.is_crowd() == o.is_crowd()
@@ -71,16 +73,34 @@ impl Scene {
         bodies(self).any(|o| o.physics.kind != PhysicsKind::Wall)
     }
 
+    /// Si dos objetos se simularían igual, contando con lo que hacen sus padres.
+    fn moves_like(&self, a: &Object, other: &Scene, b: &Object) -> bool {
+        if !a.moves_like(b) {
+            return false;
+        }
+        let (mut a, mut b) = (a.parent(), b.parent());
+        // Los que se muerden la cola ya los ha soltado `follow`; el tope es por si acaso.
+        for _ in 0..self.objects.len() {
+            let (Some(p), Some(q)) = (a.and_then(|a| self.get(a)), b.and_then(|b| other.get(b))) else { break };
+            let still = p.transform == q.transform || p.hangs_at(q);
+            if p.motion != q.motion || !p.hangs_like(q) || p.motion.is_empty() && !still {
+                return false;
+            }
+            (a, b) = (p.parent(), q.parent());
+        }
+        true
+    }
+
     /// Si la simulación de las dos sería la misma.
     pub fn simulates_like(&self, o: &Scene) -> bool {
         let forces = |s: &Scene| (s.world.gravity, s.world.wind, s.world.wind_azimuth, s.timeline.fps, s.timeline.end);
         forces(self) == forces(o)
             && bodies(self).count() == bodies(o).count()
             && bodies(self).zip(bodies(o)).all(|(a, b)| {
-                a.moves_like(b)
+                self.moves_like(a, o, b)
                     && (!a.is_crowd()
                         || self.around(a).into_iter().zip(o.around(b)).all(|(x, y)| match (x, y) {
-                            (Some(x), Some(y)) => x.moves_like(y) && x.curve() == y.curve(),
+                            (Some(x), Some(y)) => self.moves_like(x, o, y) && x.curve() == y.curve(),
                             (x, y) => x.is_none() && y.is_none(),
                         }))
             })
@@ -162,15 +182,18 @@ impl Simulation {
         let mut world = World::new(&settings)?;
         let mut parts = Vec::new();
         let mut crowds: Vec<Crowd> = Vec::new();
+        // A los que mueven las claves de un padre les pasa como a los que las tienen.
+        let led: HashSet<ObjectId> = scene.objects.iter().filter(|o| scene.is_led(o)).map(|o| o.id).collect();
+        let animated = |o: &Object| o.is_animated() || led.contains(&o.id);
         for o in scene.objects.iter().filter(|o| o.is_crowd()) {
             let (kind, places) = (o.physics.kind, scene.crowd(o, 0.0));
             let known: usize = crowds.iter().map(|c| c.places.len()).sum();
             if known + places.len() > MOST_COPIES || places.len() * o.mesh.triangles().len() > MOST_TRIANGLES {
                 return Err(format!("«{}» tiene demasiadas copias para la física: caben {MOST_COPIES}, y 4 millones de triángulos", &*o.name));
             }
-            let moves = o.is_animated()
+            let moves = animated(o)
                 || o.clones().is_some_and(|c| edilpir_kernels::clones::Clones { from: 0.0, to: 0.0, ..*c }.is_alive())
-                || scene.around(o).into_iter().flatten().any(|o| o.is_animated());
+                || scene.around(o).into_iter().flatten().any(&animated);
             for (i, start) in places.iter().enumerate() {
                 let Some(index) = world.add(&o.physics, &set(&o.mesh, start), o.mesh.triangles(), &[])? else { continue };
                 parts.push(Part { id: o.id, index, kind, start: *start, turn: start.rotation, led: false, copy: Some((crowds.len(), i)) });
@@ -187,9 +210,9 @@ impl Simulation {
                 world.aim(index, o.transform.matrix().vector(vec3(0.0, -1.0, 0.0)).to_array());
             }
             let led = match o.physics.kind {
-                PhysicsKind::Wall => o.is_animated(),
-                PhysicsKind::Liquid => o.is_animated() && o.physics.pressure > 0.0,
-                PhysicsKind::Cloth => o.is_animated() && !pins.is_empty(),
+                PhysicsKind::Wall => animated(o),
+                PhysicsKind::Liquid => animated(o) && o.physics.pressure > 0.0,
+                PhysicsKind::Cloth => animated(o) && !pins.is_empty(),
                 _ => false,
             };
             let (kind, start) = (o.physics.kind, o.transform);
@@ -200,6 +223,31 @@ impl Simulation {
 
     pub fn frame(&self) -> u32 {
         self.frame
+    }
+
+    /// Dónde estará un obstáculo al acabar el próximo fotograma, sin mirar sus claves.
+    pub fn steer(&mut self, id: ObjectId, to: &Transform) {
+        let Some(o) = self.scene.get(id) else { return };
+        for part in self.parts.iter().filter(|p| p.id == id && p.kind == PhysicsKind::Wall) {
+            self.world.move_to(part.index, &set(&o.mesh, to));
+        }
+    }
+
+    /// Lanza un cuerpo rígido, o lo lleva de golpe `there` metros más allá y lo para. Devuelve
+    /// si lo era.
+    pub fn kick(&mut self, id: ObjectId, speed: Vec3, there: Option<Vec3>) -> bool {
+        let mut any = false;
+        for part in self.parts.iter().filter(|p| p.id == id && p.copy.is_none() && p.kind.is_rigid()) {
+            self.world.kick(part.index, speed.to_array(), there.map(Vec3::to_array));
+            any = true;
+        }
+        any
+    }
+
+    /// Qué parte de alguien de pie está dentro de algún líquido, y a qué velocidad va.
+    pub fn wet(&self, feet: Vec3, radius: f32, height: f32) -> (f32, Vec3) {
+        let (share, flow) = self.world.wet(feet.to_array(), radius, height);
+        (share, Vec3::from_array(flow))
     }
 
     /// Calcula el siguiente fotograma.
@@ -277,6 +325,12 @@ impl Simulation {
 }
 
 fn show(frame: &Frame, scene: &mut Scene) {
+    put(frame, scene);
+    // Lo que cuelga de algo que se cae, cae con ello.
+    scene.follow();
+}
+
+fn put(frame: &Frame, scene: &mut Scene) {
     for (id, result) in frame {
         if let Outcome::Crowd(places) = result {
             scene.put_placed(*id, places);

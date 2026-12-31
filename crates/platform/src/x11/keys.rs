@@ -43,6 +43,14 @@ impl Keyboard {
         self.symbols.get(row * self.each + column).copied().unwrap_or(0)
     }
 
+    /// Su tecla al soltarla, sin tocar la tilde que espera.
+    pub fn release(&mut self, code: u8, state: u16) -> Option<Key> {
+        let accent = self.accent.take();
+        let key = self.press(code, state & !(ALT | SUPER | ALT_GR)).key;
+        self.accent = accent;
+        key
+    }
+
     pub fn press(&mut self, code: u8, state: u16) -> Typed {
         // Con dos idiomas de teclado, las columnas 3 y 4 son del segundo.
         let group = (state >> 13 & 3) as usize;
@@ -132,7 +140,11 @@ fn named(symbol: u32) -> Option<Key> {
         0xFF0D | 0xFF8D => Key::Enter,
         0xFF1B => Key::Escape,
         0x20 | 0xA0 => Key::Space,
+        0xFFE1 | 0xFFE2 => Key::Shift,
         0xFF50 | 0xFF95 => Key::Home,
+        0xFF55 | 0xFF9A => Key::PageUp,
+        0xFF56 | 0xFF9B => Key::PageDown,
+        0xFF57 | 0xFF9C => Key::End,
         0xFF51 | 0xFF96 => Key::Left,
         0xFF52 | 0xFF97 => Key::Up,
         0xFF53 | 0xFF98 => Key::Right,
@@ -140,6 +152,8 @@ fn named(symbol: u32) -> Option<Key> {
         0xFFFF | 0xFF9F => Key::Delete,
         0xFFBF => Key::F2,
         0xFFC0 => Key::F3,
+        0xFFC1 => Key::F4,
+        0xFFC2 => Key::F5,
         0xFFC9 => Key::F12,
         0xFFAB => Key::Char('+'),
         0xFFAD => Key::Char('-'),

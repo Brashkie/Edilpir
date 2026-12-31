@@ -12,7 +12,7 @@ use edilpir_kernels::render::{self, MOST_OUTLINES, Outline, Render, Shape, Steps
 use edilpir_kernels::{self as kernels, Kernels, bvh::Bvh, tasks::Pool};
 use edilpir_math::Vec3;
 use edilpir_raster::{Camera, Image, Look, Paint};
-use edilpir_scene::{Lens, Object, ObjectId, Pattern, Scene, Sky, Texture};
+use edilpir_scene::{Lens, Object, ObjectId, Pattern, Scene, Sky};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -41,11 +41,25 @@ pub fn look(object: &Object) -> Look<'_> {
     }
 }
 
+/// El sol y el cielo de una escena, para el núcleo.
+pub fn world(scene: &Scene) -> render::World {
+    let w = scene.world;
+    render::World {
+        sun_azimuth: w.sun_azimuth,
+        sun_elevation: w.sun_elevation,
+        sun_strength: w.sun_strength,
+        sky_strength: w.sky_strength,
+        sky: (w.sky == Sky::Air) as u32,
+        haze: w.haze,
+        rest: [0.0; 3],
+        lens: w.lens,
+    }
+}
+
 /// Datos de una malla. `ffi` apunta a lo demás, que nunca se modifica.
 struct MeshData {
     mesh: Arc<Mesh>,
     _bvh: Bvh,
-    _normals: Vec<Vec3>,
     ffi: Box<kernels::Blas>,
 }
 
@@ -60,7 +74,7 @@ impl MeshData {
             normals: normals.as_ptr().cast(), // Vec3 es repr(C) con tres f32
             uvs: mesh.uvs().map_or(std::ptr::null(), <[_]>::as_ptr),
         });
-        MeshData { mesh, _bvh: bvh, _normals: normals, ffi }
+        MeshData { mesh, _bvh: bvh, ffi }
     }
 }
 
@@ -205,17 +219,7 @@ impl PathTracer {
             instance(&objects[i], known.unwrap_or_else(|| &meshes[&at].ffi))
         });
         self.pool.collect_into(&mut shapes, objects.len(), |i| shape(&objects[i]));
-        let w = scene.world;
-        let world = render::World {
-            sun_azimuth: w.sun_azimuth,
-            sun_elevation: w.sun_elevation,
-            sun_strength: w.sun_strength,
-            sky_strength: w.sky_strength,
-            sky: (w.sky == Sky::Air) as u32,
-            haze: w.haze,
-            rest: [0.0; 3],
-            lens: w.lens,
-        };
+        let world = world(scene);
         // SAFETY: `meshes` y `scene` mantienen vivo lo que señalan hasta la próxima escena,
         // y las mallas, sus árboles y las imágenes no cambian una vez hechos.
         unsafe { self.render.set_scene(instances, &shapes, &world) };
@@ -283,17 +287,21 @@ fn address(mesh: &Arc<Mesh>) -> usize {
     Arc::as_ptr(mesh).addr()
 }
 
-/// Lo que ve el trazador de un objeto. El sitio y la luz los completa el núcleo.
-fn instance(object: &Object, blas: &kernels::Blas) -> kernels::Instance {
-    let m = &object.material;
-    let map = |texture: &Option<Arc<Texture>>| {
+/// Las imágenes de normales, rugosidad y metal de un objeto. Solo valen mientras no cambie.
+pub fn maps(object: &Object) -> [kernels::Map; 3] {
+    object.maps.all().map(|texture| {
         texture.as_ref().map_or(kernels::Map::NONE, |texture| {
             let (width, height, pixels) = &texture.levels[0];
             kernels::Map { texels: pixels.as_ptr(), width: *width as u32, height: *height as u32 }
         })
-    };
+    })
+}
+
+/// Lo que ve el trazador de un objeto. El sitio y la luz los completa el núcleo.
+fn instance(object: &Object, blas: &kernels::Blas) -> kernels::Instance {
+    let m = &object.material;
     let average = object.average();
-    let [relief, rough_map, metal_map] = object.maps.all().map(map);
+    let [relief, rough_map, metal_map] = maps(object);
     kernels::Instance {
         blas,
         look: object.look(),
@@ -337,6 +345,7 @@ fn luminance([r, g, b]: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edilpir_scene::Texture;
     use edilpir_kernels::render::Light;
     use edilpir_kernels::shader::Node;
     use edilpir_geometry::{cube, sphere, torus};
@@ -991,6 +1000,8 @@ mod tests {
                 look: Some(look(object)),
                 selected: false,
                 highlighted: &[],
+                smooth: false,
+                stuff: Default::default(),
             };
             let options = edilpir_raster::Options::default();
             edilpir_raster::Renderer::new(Arc::new(Pool::new(4)))

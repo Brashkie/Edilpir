@@ -4,6 +4,7 @@ How to use the editor, from the first click to exporting. For what Edilpir is an
 
 The interface is currently in Spanish only. In this guide, the names of buttons and panels appear as they do on screen, with their meaning in parentheses where it isn't obvious.
 
+- [Starting](#starting)
 - [The window](#the-window)
 - [Controls](#controls)
 - [Animation](#animation)
@@ -20,20 +21,61 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 - [Camera lens and finish](#camera-lens-and-finish)
 - [Exchanging files with other programs](#exchanging-files-with-other-programs)
 - [Modifiers](#modifiers)
+- [Hair](#hair)
+- [Particles](#particles)
+- [Play mode](#play-mode)
+- [Scripts](#scripts)
 - [Command line](#command-line)
 - [Current limitations](#current-limitations)
+
+## Starting
+
+![The start screen, with new scenes on the left and the last projects on the right](imagenes/inicio.png)
+
+The start screen offers eight beginnings: **General** (a cube in daylight), **Vacía** (empty), **Estudio** (studio: a curved backdrop with three lamps, ready for a product shot), **Escultura** (a ball of clay, already in sculpt mode), **Animación** (with the timeline open), **Montaje de vídeo** (video editing), **Juego** (a small [game](#play-mode) that already works) and **Ejemplo** (the sample scene). On the right are your last projects, with a picture of each one.
+
+Click outside or on **Seguir** (continue) to go straight to the editor. Turn off **Enseñar al empezar** (show on startup) if you don't want to see it, and bring it back with **Archivo > Pantalla de inicio**.
+
+**Automatic copies.** While there are unsaved changes, Edilpir keeps a copy of your work, renewed at most once a minute, without slowing you down. If the program or the computer stops unexpectedly, the start screen offers to **Recuperar** (recover) it or **Descartar** (discard) it. Your own file never changes until you save.
+
+The list, the copies and your preferences are in the `Edilpir` folder inside `%APPDATA%` on Windows, or `~/.config` on Linux. Nothing leaves your computer.
 
 ## The window
 
 ![The window, with an object selected and the arrows that move it](imagenes/editor.png)
 
-- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt, skeleton or combing. On the right: undo, redo, four views, material nodes, animation, denoise and live render.
+- **Top**: the menus, which show the shortcut for each action, and the current mode: object, edit, sculpt, skeleton or combing. On the right: undo, redo, animation, library, material nodes, four views and denoise.
 - **Left**: the tools for the current mode. Hover over one to see what it does and its key.
-- **Viewport**: the arrows, rings or cubes of the selection. Drag them to move, rotate or scale along one axis, or drag the center (or the outer ring) to do it freely. Drag the axis ball in the corner to orbit the view; click one of its tips to look straight down that axis.
-- **Right**: the objects in the scene and the properties of the selected one, in collapsible sections. The eye hides an object, in the render too. Double-click to rename. Drag the edges of the panel and of the list to resize them.
+- **Viewport**: the arrows, rings or cubes of the selection. Drag them to move, rotate or scale along one axis, or drag the center (or the outer ring) to do it freely. Drag the axis ball in the corner to orbit the view; click one of its tips to look straight down that axis. The four buttons in the top corner choose [how the scene is drawn](#view-styles).
+- **Right**: the objects in the scene and the properties of the selected one, in collapsible sections. Type in the field at the top of the list to find an object by name. The eye hides an object, in the render too. Double-click to rename. Drag the edges of the panel and of the list to resize them.
 - **Bottom**: what each key does right now.
 
 If you can't remember where something is, press F3 and type its name.
+
+### View styles
+
+![The material view: reflections, glass, shadows and a lamp that lights the floor, while you work](imagenes/vista-materiales.png)
+
+The buttons in the top corner of the viewport, or Z to go through the first three:
+
+- **Alambre** (wireframe): only the edges.
+- **Sólido** (solid): quick studio lighting with soft shading in corners. It is the best one for modeling.
+- **Materiales** (materials): the scene with its sky, sun shadows, reflections, glass, relief, maps and glowing lamps, without waiting for a render. It is an approximation: reflections only show what is already on screen.
+- **Render** (V): the real image, computed light path by light path.
+
+When you stop moving, the first three smooth their edges by themselves.
+
+### Library
+
+Shift + M opens the library at the bottom, with 45 ready-made materials (metals, plastics, glass, natural ones and lights), the ones already in the scene, basic shapes, and your own.
+
+- **Click** a material to put it on the selection, or **drag** it onto any object.
+- **Click** a shape to add it, or drag it to the place where you want it: it rests on whatever is under the pointer.
+- **Míos** (mine) keeps your materials for every project, with their nodes and images. **Guardar el del elegido** adds the one on the selected object, and the bin on each one removes it.
+
+### Preferences
+
+Ctrl + comma opens them: four themes (three dark and one light), the highlight color, the size of the interface from 80 to 150 %, and what the view shows, including the figures of the scene (**Cifras**): objects, vertices, faces and triangles. They are kept for the next time.
 
 You can drag files onto the window: `.edil` projects; `.glb`, `.gltf` or `.obj` models, which are added to the scene; and, with objects selected, `.png` or `.jpg` images.
 
@@ -56,13 +98,20 @@ On Linux, Edilpir draws its own dialogs to open and save. Pick a file with the m
 | F or Home | Frame the selection or the whole scene |
 | G, R, S | Move, rotate, scale |
 | X, Y, Z while transforming | Constrain to an axis |
+| Ctrl while transforming | Exact steps: 0.25 units, 15 degrees or 0.1 of scale |
+| Shift + Tab, or the magnet | Always use exact steps; Ctrl then turns them off |
 | Digits while transforming | Exact value: distance, degrees or factor. For example, G X 2.5 Enter |
 | Click or Enter / right-click or Esc | Confirm / cancel |
 | F3 | Search for an action by name |
+| W | Ring menu around the pointer, with what you use most: move toward an option and click |
+| F5 | [Play](#play-mode): walk around the scene |
 | Shift + A | Add an object |
 | F2 | Rename |
 | Shift + H / Ctrl + H | Hide the selection / show everything |
 | Shift + D | Duplicate |
+| Ctrl + C / Ctrl + X / Ctrl + V | Copy, cut and paste objects, also between projects and windows |
+| Ctrl + G | Group the selection under a new empty object |
+| Ctrl + P / Ctrl + Shift + P | Make the selection children of the last one selected / release it |
 | Ctrl + A | Apply the scale to the mesh, leaving the object at scale 1 |
 | Ctrl + plus / Ctrl + minus | Join the selected objects into the last one, or subtract them from it |
 | X or Del | Delete |
@@ -73,8 +122,11 @@ On Linux, Edilpir draws its own dialogs to open and save. Pick a file with the m
 | I | Insert an animation key for the selection or, with nothing selected, for the camera |
 | Space | Play or stop the animation |
 | Left and right arrows | Previous or next frame |
+| Z | Change how the scene is drawn: solid, materials or wireframe |
 | V | Live render |
 | N | Material nodes |
+| Shift + M | Library of materials and shapes |
+| Ctrl + , | Preferences |
 | Shift + N | Compositing: nodes over the finished picture |
 | F12 | Export the view as PNG |
 | Ctrl + Z / Ctrl + Y | Undo / redo |
@@ -119,6 +171,15 @@ Exported models have the result already applied.
 ### Several objects
 
 With several objects selected, transformations happen around their center. The right panel shows the last one selected, and what you change in it changes in all of them: only that value, so each object keeps everything else as it was. Position, rotation and scale only change in the last one.
+
+#### Groups and hierarchies
+
+An object can depend on another one, its parent, and follow it when it moves, turns, changes size or is animated. A child can still be moved and animated on its own, and have children of its own.
+
+- **Ctrl + G** groups the selection under an empty object, drawn as three small axes.
+- **Ctrl + P** makes the selected objects children of the last one selected. **Ctrl + Shift + P** releases them where they are.
+- In the list of objects, children appear indented under their parent. The arrow folds them. Drag a row onto another one to make it its child, or onto the empty space below to release it.
+- Deleting, duplicating or hiding a parent does the same to what depends on it. **Elegir también los hijos**, in the **Objeto** menu, adds the children to the selection.
 
 To change a value in the panel, drag on it (with Shift, more slowly) or click it and type. Tab moves to the next one.
 
@@ -390,14 +451,14 @@ The **Material** page of the right panel controls color, metal, roughness, emiss
 - **Por ejes** (by axes) projects it from the three axes, with no preparation needed.
 - **Por UV** (by UV) follows the coordinates of each face. The buttons that appear below lay them out again: as a box, in non-overlapping pieces, as a cylinder or as a sphere.
 
-Patterns and images are also visible in the working view; glass and real lighting appear only in the render (V).
+Patterns and images are visible in the solid view too. The [material view](#view-styles) also shows glass, reflections and shadows; exact lighting appears only in the render (V).
 
 **Mapas** (maps) loads images that change something other than the color:
 
 - **Relieve** (relief) simulates bumps and cracks. It accepts a normal map or a grayscale image where lighter means higher. **Fuerza del relieve** (relief strength) adjusts it; negative values push it in.
 - **Rugosidad** (roughness) and **Metal** multiply the slider's value, which is set to 1 when they are loaded. Lighter means rougher or more metallic.
 
-Maps are placed the same way as the pattern and are only visible in the render.
+Maps are placed the same way as the pattern, and are visible in the material view and in the render.
 
 Any object with emission is a lamp. The smaller it is, the more emission it needs to give the same light.
 
@@ -586,6 +647,103 @@ Particles that glow light up the scene in the render. A moving emitter leaves a 
 
 To make particles hit an object, select it and choose **Fijo** (fixed) on the physics page. It can be animated: it pushes the particles it meets.
 
+## Play mode
+
+![A small robot next to a pile of crates, with the score at the top](imagenes/juego.png)
+
+Press **F5**, or the play button at the right end of the top bar, to walk around your scene. With an object selected, that object is the character and you see it from behind. With nothing selected, you see through its eyes.
+
+| Key | Action |
+|---|---|
+| W, A, S, D or the arrows | Walk |
+| Mouse | Look around |
+| Space | Jump; in the water, swim up |
+| Shift | Run |
+| Wheel | Move the camera closer or farther |
+| R | Start again |
+| Esc or F5 | Back to the editor |
+
+The character climbs steps and slopes, bumps into everything visible and pushes the rigid objects of the [physics](#physics). Keyed animation runs too. Nothing that happens while you play changes your scene: when you leave, everything is where you left it.
+
+**Walking.** The character moves its legs and arms by itself, at the pace it walks. Three kinds of character work without preparing anything:
+
+- **Made of pieces**, with the legs and arms as [children](#controls) of the body. Edilpir finds them by their shape and place. Names such as "Pierna izquierda" or "Left arm" help.
+- **With bones.** It finds the chains of bones that make the legs and arms.
+- **With your own animation.** If the object has bones and keys, those keys are the walk: they repeat at the speed of the steps and pause when it stops.
+
+**Cloth and water.** The character stands on cloth, which sags under its feet, and pushes aside a sheet that hangs in its way. In a [liquid](#liquids) it floats, moves more slowly and splashes when it falls in. Hold Space to swim up and climb out.
+
+**Make a game without programming.** The **Juego** (game) page of the right-hand panel says what each object does during play:
+
+| Option | What it does |
+|---|---|
+| **Gira** (spins) | Turns around an axis, in degrees per second |
+| **Va y viene** (back and forth) | Moves along an axis and returns. Whoever stands on it rides along |
+| **Se recoge** (pick up) | Floats and spins; disappears when touched and gives points |
+| **Trampolín** (springboard) | Throws whoever steps on it to the height you choose |
+| **Peligro** (danger) | Sends whoever touches it back to the start |
+| **Meta** (goal) | Reaching it wins. Without a goal, picking up everything wins |
+| **Se atraviesa** (walk through) | Visible, but nothing bumps into it |
+| **Agua** (water) | You swim inside it. A plane works as a sea: everything below it is water |
+
+Children go along with their parent, so a coin can be made of several pieces. To see it all working, open the **Juego** scene on the start screen: pick up the eight coins and reach the ring.
+
+**Share your game.** Select the character, or nothing for a first-person game, and choose **Archivo ▸ Exportar juego...** You get a single program that opens straight into the game, with nothing to install; Esc closes it. It takes the size of Edilpir plus your scene. Because it contains Edilpir, it is distributed under the same license, the GPL: whoever receives it must be able to get the source code of the program.
+
+The picture is drawn at a lower resolution when the computer can't keep up, and sharpens again when it can. If you switch to another window, the game pauses.
+
+## Scripts
+
+![The code panel under the scene, with a script that makes a coin spin and pulse](imagenes/codigo.png)
+
+When the options of the **Juego** page aren't enough, write what an object does. Each script can be in C, in Zig or in assembly, and one project can mix them.
+
+To run scripts while you create, you need [Zig 0.14](https://ziglang.org/download), which also compiles C and assembly. Put it in your `PATH`, or its full path in the `EDILPIR_ZIG` variable. Whoever plays an exported game doesn't need it.
+
+1. Select an object. On the **Juego** page, under **Script**, choose the language and a starting point: **En blanco** (blank), **Girar y latir** (spin and pulse), **Perseguir al jugador** (chase the player), **Puerta que se abre** (door that opens) or **Disparar** (shoot). Assembly has one, which spins.
+2. The code opens below the scene. F4 opens and closes it.
+3. Write. When you pause, Edilpir checks the script. If something is wrong, the message appears below; click it to go to the line.
+4. Press F5 to play.
+
+Undo works as in the rest of the program, and the script is saved inside the project.
+
+This one, in C, moves an object with the arrow keys and makes the player jump:
+
+```c
+#include "edilpir.h"
+
+void al_actualizar(Objeto yo, float segundos) {
+    if (tecla(DERECHA)) mover(yo, 3 * segundos, 0, 0);
+    if (tecla_pulsada('E') && en_suelo()) saltar(2);
+}
+```
+
+A script writes the functions it needs out of these three:
+
+| Function | When it runs |
+|---|---|
+| `al_empezar(yo)` | Once, when play starts or when the copy is created |
+| `al_actualizar(yo, segundos)` | On every image. `segundos` is the time since the last one |
+| `al_tocar(yo, jugador)` | When the player starts touching the object |
+
+`yo` is the object that carries the script. Distances are in meters, angles in degrees, and Y points up. These are the functions they can call; the names are the same in the three languages, and the code panel explains the one at the cursor:
+
+| For | Functions |
+|---|---|
+| Place, turn and size | `posicion`, `giro`, `tamano`, `poner`, `poner_giro`, `poner_tamano`, `mover`, `girar`, `avanzar`, `mirar_a` |
+| Objects | `jugador`, `buscar`, `nombre`, `existe`, `visible`, `mostrar`, `colorear`, `brillar`, `copiar`, `borrar`, `memoria` |
+| Measuring | `distancia`, `se_tocan`, `hay_paso`, `tiempo`, `azar` |
+| Keyboard and mouse | `tecla`, `tecla_pulsada`, `raton_x`, `raton_y` |
+| The game | `saltar`, `en_suelo`, `empujar`, `puntos`, `puntos_total`, `ganar`, `perder`, `sonar`, `mensaje`, `escribir` |
+
+Several objects can share a script. Global variables are shared between them; to give each object its own, use `memoria(yo)`, which returns 16 numbers.
+
+**If a script fails**, only the script stops. Scripts run in a separate program, so an error, or a loop that never ends, closes that program and Edilpir tells you which script it was.
+
+**Scripts written by others.** A script can do anything a program can do on your computer. The first time you play a project with scripts that you didn't write here, Edilpir asks before running them. Say yes only if you trust where the project came from.
+
+Exported games carry their scripts already compiled.
+
 ## Command line
 
 ```
@@ -604,12 +762,17 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 ## Current limitations
 
 - Linux support is an early preview: it is tested automatically on a virtual display, but not yet on a real desktop. Sound there uses the `aplay` program and has not been tested; without it, playback is silent.
+- Play mode has one character with the shape of a capsule. The objects of the **Juego** page act on the character, not on each other. An exported game runs only on the system it was exported from, and on Linux it has only been tested with a simulated display.
+- Walking animation expects a body that stands along Y, with two or four legs. Other shapes only sway a little.
+- Scripts: with `poner` or `mover`, an object with physics changes place without gaining speed; use `empujar` for that. Objects created with `copiar` don't take part in physics, and the scripts of their children don't run. The assembly ones are for Intel and AMD processors. On Linux, the clipboard of the code panel only works inside Edilpir.
 - Letters outside Western European languages appear as `?` in the interface.
 - Edit mode supports meshes of up to 1,000,000 faces. With a million selected, moving them runs at about 25 frames per second.
 - Sculpting is fluid with hundreds of thousands of triangles. With a million, it runs at about 60 frames per second, or 40 with dynamic detail.
 - Objects, the camera, bones, materials, light and the camera lens can be animated. Wind, gravity, images and the values of material nodes cannot.
 - The blur is only seen in the render, and an orthographic view has no blur.
 - A curve has a single line of up to 2,000 points. What travels along it follows the shape it had when you pressed the button.
+- A child follows the position, rotation and scale of its parent but doesn't slant: with a parent stretched along a single axis, a turned child keeps its right angles. `.glb` and `.obj` files get every object in its final place, without the hierarchy.
+- In a simulation, a rigid object falls on its own even if it depends on another one. A child set as an obstacle moves with its parent.
 - Breaking needs a closed object and makes up to 500 pieces. They are separate objects without a common parent, and the cut uses the same material as the outside.
 - With automatic weights, small dents may appear at armpits and groins; painting weights fixes them. Very large rotations make the joint narrower.
 - A skeleton can have up to 255 bones and belongs to a single object. If several objects share one in a glTF file, each gets its own copy.
@@ -635,7 +798,7 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - With active modifiers, faces selected in edit mode are only marked by their edges.
 - The result of the modifiers can't exceed 4 million triangles.
 - Cameras, lights, morph targets and compressed meshes are not read from glTF. Emission and ambient occlusion images are ignored. Files that require an unknown extension are rejected with a message.
-- A material can have up to 48 nodes, and their values can't be animated. The working view shows only their color; roughness, metal, glass and relief appear in the render. Other formats don't have these nodes: `.glb` and `.obj` get the average color and values.
+- A material can have up to 48 nodes, and their values can't be animated. The solid view shows only their color; roughness, metal and relief appear in the material view and in the render. Other formats don't have these nodes: `.glb` and `.obj` get the average color and values.
 - In the render, the outline of an object follows depth of field and what is seen through clear glass; in the working view it has hard edges. What a **Montaje** or **Un objeto** node shows can't be animated, and the keys of nodes always change smoothly and have no curves. Up to 48 nodes. At 1080p, each object outline adds about 30 ms, or 50 when exporting. At 1080p, the ready-made looks add from 20 to 120 ms to each image. In the working view the light is estimated from the colors on screen, so the glow is weaker than in the render.
 - Hair sways with the keys of its object and with the wind, but not with its bones or with a physics simulation until you convert it to keys. It doesn't collide. An object can have up to 200,000 hairs, or 4 million triangles of hair. A scene with 42,000 hairs renders about three times slower than one without.
 - With unapplied solids, hair limited to some faces may lose part of its area where the cut goes through.

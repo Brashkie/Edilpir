@@ -29,6 +29,8 @@ const Look = extern struct {
     mouse: [2]i32,
     /// Si tiene la bola de ejes.
     turns: bool = true,
+    /// Cómo se ve la escena: una posición de `menus.styles`.
+    style: u32 = 1,
 
     fn size(l: *const Look) F2 {
         return .{ @floatFromInt(l.area.w), @floatFromInt(l.area.h) };
@@ -155,6 +157,39 @@ const Look = extern struct {
         } else circle(c, center, l.text * 0.5, w * 0.9, if (hot == 4) lit else grey);
     }
 
+    // ---- cómo se ve
+
+    /// Los botones de `menus.styles`, en la esquina.
+    fn pill(l: *const Look) ?Rect {
+        const side: i32 = @intFromFloat(l.text * 1.55);
+        const w = side * @as(i32, @intCast(menus.styles.len));
+        const away: i32 = @intFromFloat(l.text * 0.5);
+        if (!l.turns or l.area.w < w * 3 or l.area.h < side * 4) return null;
+        return .{ .x = l.area.x + l.area.w - w - away, .y = l.area.y + away, .w = w, .h = side };
+    }
+
+    /// Cuál hay bajo el ratón, desde 1.
+    fn pillHit(l: *const Look) u32 {
+        const r = l.pill() orelse return 0;
+        return if (r.contains(l.mouse)) @intCast(@divTrunc(l.mouse[0] - r.x, r.h) + 1) else 0;
+    }
+
+    fn styles(l: *const Look, u: *interface.Ui, shell: *menus.Shell) void {
+        const r = l.pill() orelse return;
+        const radius = u.corner() + 1;
+        u.canvas.round(r.inset(-1), radius + 1, interface.outline);
+        u.canvas.round(r, radius, interface.panel);
+        const hot = l.pillHit();
+        for (menus.styles, 0..) |c, i| {
+            const own: Rect = .{ .x = r.x + r.h * @as(i32, @intCast(i)), .y = r.y, .w = r.h, .h = r.h };
+            const on = l.style == i;
+            u.note(c.name, own);
+            if (hot == i + 1) shell.explain(u, own, c.name, c.keys, true);
+            if (on or hot == i + 1) u.canvas.round(own, radius, if (on) interface.accent else interface.hovered);
+            u.canvas.icon(c.icon, own.inset(@intFromFloat(l.text * 0.27)), if (on) interface.on_accent else interface.text_color);
+        }
+    }
+
     // ---- la bola de ejes
 
     fn ball(l: *const Look) ?struct { F2, f32 } {
@@ -164,7 +199,7 @@ const Look = extern struct {
         if (s[0] < radius * 5 or s[1] < radius * 4) return null;
         const x: f32 = @floatFromInt(l.area.x + l.area.w);
         const y: f32 = @floatFromInt(l.area.y);
-        return .{ .{ x - radius * 1.25, y + radius * 1.25 }, radius };
+        return .{ .{ x - radius * 1.25, y + radius * 1.25 + l.text * 2.1 }, radius };
     }
 
     const Tip = struct { at: F2, depth: f32, which: u32 };
@@ -257,27 +292,128 @@ export fn edilpir_gizmo_hit(l: *const Look) u32 {
     return l.hit();
 }
 
+/// Qué manera de ver la escena hay bajo el ratón, desde 1.
+export fn edilpir_style_hit(l: *const Look) u32 {
+    return l.pillHit();
+}
+
 export fn edilpir_ball_hit(l: *const Look) u32 {
     return l.ballHit();
 }
 
 /// `name` es lo elegido y `what`, lo que se está haciendo, si es algo.
-export fn edilpir_view_overlay(u: *interface.Ui, l: *const Look, name: *const bars.Text, what: *const bars.Text) void {
+export fn edilpir_view_overlay(u: *interface.Ui, l: *const Look, shell: *menus.Shell, name: *const bars.Text, figures: *const bars.Text, what: *const bars.Text) void {
     const whole = u.canvas.clip;
     defer u.canvas.clip = whole;
     u.canvas.clip = whole.cut(l.area);
     if (l.handle != .none) l.handles(u.canvas);
     l.compass(u);
+    l.styles(u, shell);
     const text: i32 = @intCast(u.font.height);
-    var r: Rect = .{ .x = l.area.x + @divTrunc(text * 2, 3), .y = l.area.y + @divTrunc(text, 2), .w = l.area.w, .h = text + 2 };
+    var r: Rect = .{ .x = l.area.x + @divTrunc(text * 2, 3), .y = l.area.y + @divTrunc(text, 2), .w = l.area.w, .h = text + 4 };
     var room: [64]u8 = undefined;
     const side = standpoint(l.camera.forward);
     const flat = m.isFlat(l.camera.tan_half_fov);
     const seen = if (side.len == 0) (if (flat) "Ortográfica" else "Perspectiva") else std.fmt.bufPrint(&room, "{s} · {s}", .{ side, if (flat) "ortográfica" else "perspectiva" }) catch side;
-    for ([_][]const u8{ seen, name.slice(), what.slice() }, [_]u32{ 0xE4E6EA, 0xC9CCD3, lit }) |words, color| {
-        u.label(.{ .x = r.x + 1, .y = r.y + 1, .w = r.w, .h = r.h }, words, 0x101113);
-        u.label(r, words, color);
-        r.y += r.h;
+    for ([_][]const u8{ seen, name.slice(), figures.slice(), what.slice() }, [_]u32{ 0xE4E6EA, 0xC9CCD3, 0xA9AEB8, lit }) |words, color| {
+        if (words.len == 0) continue;
+        const pad = @divTrunc(text, 3);
+        u.canvas.veil(.{ .x = r.x, .y = r.y, .w = u.font.width(words) + pad * 2, .h = r.h }, u.corner(), 0x101216, 130);
+        u.label(.{ .x = r.x + pad, .y = r.y, .w = r.w - pad, .h = r.h }, words, color);
+        r.y += r.h + 2;
+    }
+}
+
+/// Cómo va la partida. Coincide con `Board` en `crates/app/src/editor/play.rs`.
+const Board = extern struct {
+    /// Lo que se ve aún de la explicación de las teclas, y del último daño, de 0 a 1.
+    seen: f32,
+    hurt: f32,
+    paused: bool,
+    won: bool,
+    found: u32,
+    total: u32,
+    points: f32,
+    seconds: f32,
+    falls: u32,
+    /// Es un juego exportado: no hay editor al que volver.
+    alone: bool,
+    /// Lo que dice un script, y los segundos que le quedan.
+    said: bars.Text,
+    left: f32,
+};
+
+/// Lo que se lee mientras se juega: cómo se maneja, que se va quitando, el marcador, la
+/// pausa y el final.
+export fn edilpir_play_overlay(u: *interface.Ui, r: *const Rect, b: *const Board, figures: *const bars.Text) void {
+    const seen = b.seen;
+    const text: i32 = @intCast(u.font.height);
+    const c = u.canvas;
+    if (figures.slice().len > 0) {
+        const w = u.font.width(figures.slice()) + text;
+        c.veil(.{ .x = r.x + text, .y = r.y + text, .w = w, .h = text + 8 }, u.corner(), 0x101216, 130);
+        u.label(.{ .x = r.x + text + @divTrunc(text, 2), .y = r.y + text, .w = w, .h = text + 8 }, figures.slice(), 0xC9CCD3);
+    }
+    const Hint = struct { []const u8, []const u8 };
+    const hints = [_]Hint{ .{ "W A S D", "andar" }, .{ "Ratón", "mirar" }, .{ "Espacio", "saltar" }, .{ "Mayús", "correr" }, .{ "Rueda", "distancia" }, .{ "Esc", "salir" } };
+    var wide: i32 = text;
+    for (hints) |h| wide += u.font.width(h[0]) + u.font.width(h[1]) + text * 2 + 8;
+    if (seen > 0 and wide <= r.w) {
+        const h = text + 18;
+        // En el último segundo se va por abajo.
+        const gone: i32 = @intFromFloat(@as(f32, @floatFromInt(h + text)) * (1 - @min(seen, 1)));
+        var at: Rect = .{ .x = r.x + @divTrunc(r.w - wide, 2), .y = r.y + r.h - h - text + gone, .w = wide, .h = h };
+        c.veil(at, u.corner() * 2, 0x101216, 170);
+        at.x += text;
+        for (hints) |hint| {
+            const w = u.font.width(hint[0]) + 12;
+            const key: Rect = .{ .x = at.x, .y = at.y + 6, .w = w, .h = h - 12 };
+            c.round(key, u.corner(), 0x3A3F4A);
+            u.label(.{ .x = key.x + 6, .y = key.y, .w = w, .h = key.h }, hint[0], 0xF2F3F5);
+            u.label(.{ .x = key.x + w + 6, .y = key.y, .w = r.w, .h = key.h }, hint[1], 0xC9CCD3);
+            at.x += w + 6 + u.font.width(hint[1]) + text;
+        }
+    }
+    if (b.left > 0 and b.said.slice().len > 0) {
+        // En el último medio segundo se apaga.
+        const words = b.said.slice();
+        const w = @min(u.font.width(words) + text * 2, r.w);
+        const box: Rect = .{ .x = r.x + @divTrunc(r.w - w, 2), .y = r.y + text * 4, .w = w, .h = text + 16 };
+        const part = @min(b.left * 2, 1);
+        c.veil(box, u.corner() * 2, 0x101216, @intFromFloat(200 * part));
+        if (part > 0.4) u.label(.{ .x = box.x + text, .y = box.y, .w = w - text, .h = box.h }, words, 0xFFFFFF);
+    }
+    if (b.hurt > 0) c.shade(r.*, 0xC01818, @intFromFloat(130 * @min(b.hurt, 1)));
+    var rooms: [3][96]u8 = undefined;
+    const whole: u32 = std.math.lossyCast(u32, b.seconds);
+    const clock = bars.print(&rooms[0], "{d}:{d:0>2}", .{ whole / 60, whole % 60 });
+    const points: u32 = std.math.lossyCast(u32, b.points);
+    // Con un punto por cosa, contarlo dos veces sobra.
+    const score = if (points == b.found) "" else bars.print(&rooms[1], " · {d} puntos", .{points});
+    if (b.total > 0 or b.won) {
+        const count = bars.print(&rooms[2], "{d} de {d}{s}", .{ b.found, b.total, score });
+        const h = text + 16;
+        const w = u.font.width(count) + u.font.width(clock) + text * 5;
+        const box: Rect = .{ .x = r.x + @divTrunc(r.w - w, 2), .y = r.y + text, .w = w, .h = h };
+        c.veil(box, h, 0x101216, 170);
+        c.icon(.star, .{ .x = box.x + text, .y = box.y + 8, .w = text, .h = text }, 0xFFC83C);
+        u.label(.{ .x = box.x + text * 2 + 8, .y = box.y, .w = w, .h = h }, count, 0xFFFFFF);
+        u.label(.{ .x = box.x + w - text - u.font.width(clock), .y = box.y, .w = w, .h = h }, clock, 0xC9CCD3);
+    }
+    if (b.paused or b.won) {
+        if (b.paused) c.shade(r.*, 0x000000, 110);
+        const falls = if (b.falls == 0) "sin caer ni una vez" else if (b.falls == 1) "con una caída" else bars.print(&rooms[1], "con {d} caídas", .{b.falls});
+        const words = [_][]const u8{
+            if (b.paused) "En pausa" else bars.print(&rooms[2], "¡Conseguido en {s}, {s}!", .{ clock, falls }),
+            if (b.paused) (if (b.alone) "Pulsa con el ratón para seguir, o Esc para salir" else "Pulsa con el ratón para seguir, o Esc para volver al editor") else if (b.alone) "R para jugar otra vez, Esc para salir" else "R para jugar otra vez, Esc para volver al editor",
+        };
+        const w = @min(@max(u.font.width(words[0]), u.font.width(words[1])) + text * 3, r.w);
+        const box: Rect = .{ .x = r.x + @divTrunc(r.w - w, 2), .y = r.y + @divTrunc(r.h - text * 5, 2), .w = w, .h = text * 5 };
+        c.veil(box, u.corner() * 2, 0x101216, 225);
+        for (words, 0..) |line, i| {
+            const own = u.font.width(line);
+            u.label(.{ .x = box.x + @divTrunc(w - own, 2), .y = box.y + text + @as(i32, @intCast(i)) * text * 2 - 4, .w = own + 2, .h = text + 8 }, line, if (i == 0) 0xFFFFFF else 0xC9CCD3);
+        }
     }
 }
 

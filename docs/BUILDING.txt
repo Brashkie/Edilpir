@@ -15,6 +15,10 @@ Nothing else: Edilpir uses no external libraries, and the build downloads none.
 
 The program ends up in target/release. It is a single file that you can move anywhere.
 
+The same Zig is what the editor uses to compile the scripts of a scene (see "Scripts" in
+GUIDE.md). The program looks for it in the EDILPIR_ZIG variable, in the PATH and in the usual
+folders. Without it, everything else works.
+
 
 TESTS
 

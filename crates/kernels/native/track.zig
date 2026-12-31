@@ -152,7 +152,7 @@ pub const Track = extern struct {
     }
 
     /// Las claves, para cambiarlas sin que lo noten los demás dueños.
-    fn own(t: *Track) ?*Keys {
+    pub fn own(t: *Track) ?*Keys {
         const k = t.keys orelse return null;
         if (memory.single(&k.refs)) return k;
         const new = k.copy();

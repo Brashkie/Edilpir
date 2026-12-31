@@ -164,6 +164,9 @@ const Drop = struct {
     owner: u32,
 };
 
+/// Qué parte de un cuerpo está dentro, y a qué velocidad va lo que lo rodea.
+const Soak = struct { share: f32 = 0, flow: V = m.zero };
+
 pub const Liquid = struct {
     a: Allocator,
     sources: List(Source) = .{},
@@ -561,6 +564,33 @@ pub const Liquid = struct {
             n += 1;
         };
         return n;
+    }
+
+    /// Qué parte de alguien de pie está en el líquido, y a qué velocidad va lo que lo rodea.
+    /// Donde está él no hay gotas: se cuentan las de alrededor, por alturas.
+    pub fn soak(l: *const Liquid, feet: V, radius: f32, height: f32) Soak {
+        if (!(l.size > 0) or !m.finite(feet) or !(radius > 0 and height > 0)) return .{};
+        const from = radius + l.size * 0.5;
+        const to = from + @max(radius, l.size * 2);
+        const slices = @min(16, @max(1, height / (l.size * 1.5)));
+        const whole = @floor(slices);
+        var counts: [16]f32 = @splat(0);
+        var flow = m.zero;
+        var all: f32 = 0;
+        for (l.drops.items) |d| {
+            const p = d.at - feet;
+            const far = p[0] * p[0] + p[2] * p[2];
+            if (!(far >= from * from and far <= to * to and p[1] >= 0 and p[1] < height)) continue;
+            counts[@intFromFloat(@min(p[1] / height * whole, whole - 1))] += 1;
+            flow += d.speed;
+            all += 1;
+        }
+        if (all == 0) return .{};
+        // Junto a una pared falta un lado: con medio anillo lleno ya cuenta entero.
+        const full = std.math.pi * (to * to - from * from) * (height / whole) / (l.size * l.size * l.size);
+        var share: f32 = 0;
+        for (counts) |n| share += @min(n / (full * 0.5), 1);
+        return .{ .share = share / whole, .flow = flow / m.splat(all) };
     }
 };
 
