@@ -268,8 +268,7 @@ pub const Places = struct {
     /// La clase es 0 para las medias de la luz, 1 para el resto de ese caso, 2 luz de 4x4, 3
     /// medias del color, 4 su resto y 5 luz de 8x8.
     pub fn of(comptime kind: usize) Places {
-        const real = codes.low - codes.high;
-        if (kind == 5) return .{ .most = 64, .seen = 402 + real, .end = 417 + real, .size = 426 + real };
+        if (kind == 5) return .{ .most = 64, .seen = 402, .end = 417, .size = 426 };
         const by = ([5]usize{ 0, 15, 29, 44, 47 })[kind];
         return .{ .most = ([5]usize{ 16, 15, 16, 4, 15 })[kind], .seen = 105 + by, .end = 166 + by, .size = 227 + ([5]usize{ 0, 10, 20, 30, 39 })[kind] };
     }
@@ -353,17 +352,19 @@ pub const Counter = struct {
         return c.at > c.data.len + 16;
     }
 
-    /// Los valores de un bloque de la clase `kind`, como en `Places`.
-    pub fn block(c: *Counter, comptime kind: usize, out: *Values) Damaged!void {
+    /// Los valores de un bloque de la clase `kind`, como en `Places`. Si solo lleva filas
+    /// alternas (`field`), dónde hay valores se cuenta aparte.
+    pub fn block(c: *Counter, comptime kind: usize, field: bool, out: *Values) Damaged!void {
         const p = comptime Places.of(kind);
         const most = p.most;
-        const seen = p.seen;
-        const end = p.end;
+        const seen: usize = p.seen + if (field) (if (kind == 5) 34 else 172) else @as(usize, 0);
+        const end: usize = p.end + if (field) (if (kind == 5) 34 else 172) else @as(usize, 0);
+        const eights = &seen8[@intFromBool(field)];
         const size = p.size;
         var n: usize = 0;
         var i: usize = 0;
         while (i < most - 1) : (i += 1) {
-            const by: usize = if (kind == 5) seen8[i] else if (kind == 3) @min(i, 2) else i;
+            const by: usize = if (kind == 5) eights[i] else if (kind == 3) @min(i, 2) else i;
             if (c.bit(seen + by) == 0) continue;
             out.at[n] = @intCast(i);
             n += 1;
@@ -405,11 +406,15 @@ pub const Counter = struct {
     }
 };
 
-const seen8 = [63]u8{
+const seen8 = [2][63]u8{ .{
     0,  1, 2, 3,  4,  5,  5,  4, 4, 3, 3, 4,  4,  4, 5, 5, 4,  4,  4,  4,  3, 3, 6,  7,  7, 7,  8,  9,  10, 9,  8,
     7,  7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11, 12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10,
     12,
-};
+}, .{
+    0,  1, 1, 2,  2,  3, 3,  4,  5,  6, 7, 7,  7,  8, 4,  5,  6, 9, 10, 10, 8, 11, 12, 11, 9, 9,  10, 10, 8,  11, 12,
+    11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9,  9, 10, 10, 14, 14, 14, 14,
+    14,
+} };
 const end8 = [63]u8{
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8,

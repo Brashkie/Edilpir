@@ -27,7 +27,7 @@ pub fn is_project(path: &Path) -> bool {
 }
 
 /// Los sonidos que se leen.
-pub const SOUNDS: &[&str] = &["wav", "mp3", "flac", "m4a"];
+pub const SOUNDS: &[&str] = &["wav", "mp3", "flac", "m4a", "ogg", "opus"];
 
 pub fn is_sound(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| SOUNDS.iter().any(|k| e.eq_ignore_ascii_case(k)))

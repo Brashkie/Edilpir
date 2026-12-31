@@ -11,6 +11,7 @@ const mp4 = @import("mp4.zig");
 const h264 = @import("h264.zig");
 const h265 = @import("h265.zig");
 const vp9 = @import("vp9.zig");
+const av1 = @import("far1.zig");
 const crew = @import("crew.zig");
 const reel = @import("reel.zig");
 const Allocator = std.mem.Allocator;
@@ -31,9 +32,10 @@ const Decoder = union(enum) {
     first: h264.Decoder,
     second: h265.Decoder,
     third: vp9.Decoder,
+    fourth: av1.Decoder,
 
     fn init(code: [4]u8) Decoder {
-        return if (std.mem.eql(u8, &code, "vp09")) .{ .third = .{ .keep = 17 } } else if (isNew(code)) .{ .second = .{ .keep = 17 } } else .{ .first = .{ .keep = 17 } };
+        return if (std.mem.eql(u8, &code, "vp09")) .{ .third = .{ .keep = 17 } } else if (std.mem.eql(u8, &code, "av01")) .{ .fourth = .{ .keep = 17 } } else if (isNew(code)) .{ .second = .{ .keep = 17 } } else .{ .first = .{ .keep = 17 } };
     }
     fn deinit(d: *Decoder) void {
         switch (d.*) {
@@ -64,7 +66,7 @@ const Decoder = union(enum) {
             inline else => |*own, which| {
                 own.wanted = tag;
                 (switch (which) {
-                    .first, .third => own.decode(data[all[0].from..][0..all[0].len], all[0].tag),
+                    .first, .third, .fourth => own.decode(data[all[0].from..][0..all[0].len], all[0].tag),
                     // De paso, va leyendo las que vienen detrás.
                     .second => blk: {
                         while (own.frames.items.len <= @min(h265.ahead, all.len - 1)) {
@@ -88,7 +90,7 @@ const Decoder = union(enum) {
             .first => |*own| {
                 const p = own.find(tag) orelse own.last orelse return null;
                 const s = &(own.current orelse return null);
-                var out: View = .{ .width = own.wide * 16, .height = own.tall * 16, .crop = s.crop, .full = s.full, .matrix = s.matrix, .ten = s.ten, .transfer = s.transfer, .planes = undefined };
+                var out: View = .{ .width = own.wide * 16, .height = own.tall * 16, .crop = s.crop, .full = s.full, .matrix = s.matrix, .ten = s.ten, .transfer = s.transfer, .fields = !s.whole, .planes = undefined };
                 for (&out.planes, &p.planes) |*o, *plane| o.* = .{ .data = plane.data, .stride = plane.stride };
                 return out;
             },
@@ -112,6 +114,14 @@ const Decoder = union(enum) {
                 for (&out.planes, p.from, p.stride) |*o, from, stride| o.* = .{ .data = p.data[from * grain ..], .stride = stride * grain };
                 return out;
             },
+            .fourth => |*own| {
+                const p = own.look(tag, true) orelse return null;
+                const width = std.mem.alignForward(usize, p.width, 2);
+                const height = std.mem.alignForward(usize, p.height, 2);
+                var out: View = .{ .width = width, .height = height, .crop = .{ 0, width - p.width, 0, height - p.height }, .full = p.full, .matrix = p.matrix, .ten = p.ten, .transfer = p.transfer, .planes = undefined };
+                for (&out.planes, &p.planes) |*o, *plane| o.* = .{ .data = plane.data[0..plane.size], .stride = plane.stride };
+                return out;
+            },
         }
     }
 };
@@ -133,6 +143,28 @@ const View = struct {
     /// Diez bits por punto, en dos bytes.
     ten: bool = false,
     transfer: u32 = 2,
+    /// Las filas pares y las impares pueden ser de momentos distintos.
+    fields: bool = false,
+
+    /// Una fila sin los dientes que deja lo que se mueve cuando la imagen viene en dos campos:
+    /// donde los hay, el segundo se cambia por la media de las filas del primero.
+    fn calm(v: *const View, k: usize, y: usize, room: []u8) []const u8 {
+        const tall = if (k == 0) v.height else v.height / 2;
+        const own = v.row(k, y, room);
+        if (!v.fields or y & 1 == 0 or y < 2 or y + 2 >= tall or own.len > widest) return own;
+        var rooms: [4][widest]u8 = undefined;
+        var near: [4][]const u8 = undefined;
+        for (&near, &rooms, [4]usize{ y - 2, y - 1, y + 1, y + 2 }) |*o, *r, at| o.* = v.row(k, at, r);
+        for (room[0..own.len], own, near[0], near[1], near[2], near[3]) |*o, x, far, up, down, low| {
+            const a_ = @as(i32, up) - x;
+            const b = @as(i32, down) - x;
+            // Las dos del otro campo se apartan hacia el mismo lado, y las del suyo se parecen.
+            const teeth = a_ * b > 64 and @abs(@as(i32, far) - x) + @abs(@as(i32, low) - x) < @abs(a_) + @abs(b);
+            o.* = if (teeth) @intCast((@as(u32, up) + down + 1) >> 1) else x;
+        }
+        return room[0..own.len];
+    }
+    const widest = 4096;
 
     /// Una fila de un plano a ocho bits. `room` es para cuando hay que pasarla.
     fn row(v: *const View, k: usize, y: usize, room: []u8) []const u8 {
@@ -331,8 +363,8 @@ const Rows = struct {
             // El color de cada fila cae entre dos de las suyas.
             const near = at / 2;
             const other = if (at & 1 == 0) near -| 1 else @min(near + 1, p.height / 2 - 1);
-            for (0..2) |k| widen(p.row(1 + k, near, bytes[0..each]), p.row(1 + k, other, bytes[each..][0..each]), p.crop[0] / 2, colors[k * (w + 32) ..][0..w]);
-            row(p.row(0, at, bytes[0..each])[p.crop[0]..][0..w], colors[0..w], colors[w + 32 ..][0..w], &r.by, out);
+            for (0..2) |k| widen(p.calm(1 + k, near, bytes[0..each]), p.calm(1 + k, other, bytes[each..][0..each]), p.crop[0] / 2, colors[k * (w + 32) ..][0..w]);
+            row(p.calm(0, at, bytes[0..each])[p.crop[0]..][0..w], colors[0..w], colors[w + 32 ..][0..w], &r.by, out);
         }
     }
 };
@@ -620,10 +652,10 @@ test "los colores salen como dice la fórmula" {
 }
 
 /// Vídeos de 90 x 54 y doce imágenes: uno con imágenes que dependen de las de después y
-/// sonido, otro grabado de lado, dos de H.265, uno de H.264 con diez bits y dos de VP9. Los de
-/// H.265 y VP9 van con ocho y con diez bits. Los números son los de sus puntos, sacados con
+/// sonido, otro grabado de lado, dos de H.265, uno de H.264 con diez bits, dos de VP9, dos de AV1 y uno entrelazado. Los de
+/// H.265, VP9 y AV1 van con ocho y con diez bits. Los números son los de sus puntos, sacados con
 /// otro programa.
-const small = [_]struct { data: []const u8, sums: [12]u32 }{
+const small = [_]struct { data: []const u8, tall: u32 = 54, sums: [12]u32 }{
     .{ .data = @embedFile("woven.mp4"), .sums = .{ 0xe4fd86c5, 0x34886006, 0x613ff644, 0x4932525e, 0xd5bf303a, 0xf6b3bcc4, 0x57e604a7, 0x7f8a92d3, 0x22720090, 0x8f478bda, 0x8605bcb9, 0x34c4d488 } },
     .{ .data = @embedFile("turned.mp4"), .sums = .{
         0x826da418,
@@ -644,6 +676,9 @@ const small = [_]struct { data: []const u8, sums: [12]u32 }{
     .{ .data = @embedFile("inked.mp4"), .sums = .{ 0x8dabc4b, 0xf8316c1c, 0x286f7e27, 0x167a2b6b, 0x3a5fc97e, 0xe3f8564c, 0x9f2babf0, 0x55cc40ee, 0x2b70d21a, 0x136efd1f, 0x8b23f33d, 0x24a02591 } },
     .{ .data = @embedFile("light.webm"), .sums = .{ 0x7a0aebae, 0xc2cb6de9, 0xe45550b8, 0xe3a93232, 0x8c610d19, 0xfbbc7d9e, 0x85eb9690, 0xd705091f, 0x20b43fb0, 0xf7b3de0, 0xb24990fa, 0x64f7d7ce } },
     .{ .data = @embedFile("lightdeep.webm"), .sums = .{ 0x536a89cf, 0x919b49ad, 0xcc08b46, 0x3a88da16, 0x2beb8311, 0x8606371a, 0xb1f192bc, 0x2f19c9b5, 0xbbb8625e, 0x3a535f86, 0x7987f552, 0xd962b4fa } },
+    .{ .data = @embedFile("bright.mp4"), .sums = .{ 0x93874707, 0x4283abde, 0x275b6a5d, 0x2504ab7, 0x87cd9bd3, 0x41c08558, 0xfbc997c4, 0xcdb7e322, 0xa0a4fd36, 0x29de3b11, 0x41cb8d62, 0x8b28dc9e } },
+    .{ .data = @embedFile("brightdeep.webm"), .sums = .{ 0x7325fca6, 0xe604fdfc, 0xca24ea2c, 0x532665fd, 0x591c3118, 0xc51e1057, 0x52acef8e, 0x8449b4ff, 0xb3021f5f, 0x537d18f6, 0x1f14c50d, 0xd41844aa } },
+    .{ .data = @embedFile("lined.mp4"), .tall = 56, .sums = .{ 0xce07c642, 0xcee7aae5, 0xbaf892, 0x9f74ea0f, 0x78f55ca5, 0x4fab232, 0xd8a5363a, 0xc68543f9, 0x44a65275, 0x2c0c75e5, 0xf59af96f, 0x6186281f } },
 };
 
 test "cada imagen sale exacta, en cualquier orden" {
@@ -671,7 +706,25 @@ test "cada imagen sale exacta, en cualquier orden" {
         var out: picture.Opened = undefined;
         out.count = 0;
         try f.frame(arena.allocator(), one.data, 3, 0, &out, &report);
-        try testing.expectEqual([2]u32{ if (k != 1) 90 else 54, if (k != 1) 54 else 90 }, [2]u32{ out.levels[0].width, out.levels[0].height });
+        try testing.expectEqual([2]u32{ if (k != 1) 90 else 54, if (k != 1) one.tall else 90 }, [2]u32{ out.levels[0].width, out.levels[0].height });
+    }
+}
+
+test "lo que se mueve entre dos campos no deja dientes, y lo quieto no cambia" {
+    var data: [16][16]u8 = undefined;
+    // Un borde de pie que en las filas impares ya se ha movido cuatro puntos, y una raya fina.
+    for (&data, 0..) |*line, y| for (line, 0..) |*o, x| {
+        o.* = if (x >= 12) (if (y == 9) 200 else 50) else if (x < 4 + 4 * (y & 1)) 20 else 180;
+    };
+    const plane = std.mem.asBytes(&data);
+    var v: View = .{ .planes = @splat(.{ .data = plane, .stride = 16 }), .width = 16, .height = 16, .crop = @splat(0), .full = false, .matrix = 2 };
+    var room: [16]u8 = undefined;
+    for (0..16) |y| try testing.expectEqualSlices(u8, &data[y], v.calm(0, y, &room));
+    v.fields = true;
+    for (3..13) |y| {
+        const line = v.calm(0, y, &room);
+        try testing.expectEqualSlices(u8, data[2][0..12], line[0..12]);
+        try testing.expectEqualSlices(u8, data[y][12..], line[12..]);
     }
 }
 

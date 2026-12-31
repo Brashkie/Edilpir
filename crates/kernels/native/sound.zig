@@ -5,7 +5,8 @@ const memory = @import("memory.zig");
 const mp3 = @import("mp3.zig");
 const flac = @import("flac.zig");
 const mp4 = @import("mp4.zig");
-const aac = @import("aac.zig");
+const listen = @import("listen.zig");
+const ogg = @import("ogg.zig");
 
 /// Muestras por segundo de la mezcla, que siempre tiene dos canales.
 pub const rate = 44_100;
@@ -72,7 +73,7 @@ fn look(data: []const u8, out: *Layout) Result {
     return .broken;
 }
 
-/// Lee un WAV, un MP3, un FLAC o el sonido de un `.mp4`, de hasta `most` muestras entre todos los canales. Las deja
+/// Lee un WAV, un MP3, un FLAC, un OGG o el sonido de un vídeo, de hasta `most` muestras entre todos los canales. Las deja
 /// en `samples`, que hay que soltar con `edilpir_sound_free`.
 export fn edilpir_sound_read(data: [*]const u8, size: usize, most: usize, out: *Layout, samples: *?[*]i16) Result {
     const all = data[0..size];
@@ -80,7 +81,8 @@ export fn edilpir_sound_read(data: [*]const u8, size: usize, most: usize, out: *
     const own = all[mp3.tags(all)..];
     const packed_ = flac.isOne(own);
     const boxed = mp4.isOne(all);
-    if (!packed_ and !boxed and (size >= 4 and std.mem.eql(u8, all[0..4], "RIFF") or !mp3.isOne(all))) {
+    const paged = ogg.isOne(all);
+    if (!packed_ and !boxed and !paged and (size >= 4 and std.mem.eql(u8, all[0..4], "RIFF") or !mp3.isOne(all))) {
         const result = look(all, out);
         if (result != .ok) return result;
         out.channels = @min(out.channels, 2);
@@ -93,7 +95,7 @@ export fn edilpir_sound_read(data: [*]const u8, size: usize, most: usize, out: *
         return .ok;
     }
     // Una más de las que caben, para saber si se pasa.
-    var clip = if (packed_) flac.read(own, most) else if (boxed) fromFilm(all, most) else mp3.read(all, most);
+    var clip = if (packed_) flac.read(own, most) else if (boxed) fromFilm(all, most) else if (paged) ogg.read(all, most) else mp3.read(all, most);
     const list = memory.must(clip.samples.toOwnedSlice(memory.a));
     if (list.len == 0 or list.len > most) {
         memory.a.free(list);
@@ -104,12 +106,12 @@ export fn edilpir_sound_read(data: [*]const u8, size: usize, most: usize, out: *
     return .ok;
 }
 
-/// El sonido de un vídeo, o de un `.m4a`.
+/// El sonido de un vídeo, o de un archivo que por dentro es como un vídeo.
 fn fromFilm(data: []const u8, most: usize) mp3.Clip {
     var arena = std.heap.ArenaAllocator.init(memory.a);
     defer arena.deinit();
     var all = memory.must(mp4.read(arena.allocator(), data));
-    return if (all.first(.sound)) |t| aac.read(data, t, most) else .{};
+    return if (all.first(.sound)) |t| listen.read(data, t, most) else .{};
 }
 
 export fn edilpir_sound_free(samples: [*]i16, count: usize) void {
@@ -237,7 +239,7 @@ test "se sabe qué es cada archivo" {
     try testing.expectEqualSlices(i16, &([2]i16{ 1, 2 } ** 4), samples.?[0 .. out.count * out.channels]);
     edilpir_sound_free(samples.?, out.count * out.channels);
     try testing.expectEqual(Result.long, edilpir_sound_read(&file, file.len, 7, &out, &samples));
-    try testing.expectEqual(Result.not_wav, edilpir_sound_read("OggS" ** 9, 36, 100, &out, &samples));
+    try testing.expectEqual(Result.not_wav, edilpir_sound_read("AIFF" ** 9, 36, 100, &out, &samples));
     try testing.expectEqual(Result.broken, edilpir_sound_read("fLaC" ** 9, 36, 100, &out, &samples));
 }
 

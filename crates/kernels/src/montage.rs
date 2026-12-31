@@ -5,6 +5,8 @@ use crate::files::{Arena, Level, Opened, list};
 use crate::tasks::{Pool, Raw};
 use std::ffi::c_void;
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 #[repr(C)]
 struct Placed {
@@ -136,10 +138,27 @@ impl Drop for Film {
     }
 }
 
+impl Film {
+    fn frame(&self, data: &[u8], at: usize, key: f32) -> Result<Layer, String> {
+        // SAFETY: solo se leen `data.len()` bytes, y quien llama es el único que lo tiene.
+        Layer::open(|out| unsafe { edilpir_film_frame(self.0, data.as_ptr(), data.len(), at, key, out) })
+    }
+}
+
+/// Un fotograma que se prepara mientras se enseña el anterior.
+struct Ahead {
+    at: usize,
+    key: f32,
+    worker: JoinHandle<Result<Layer, String>>,
+}
+
 /// Dónde están los fotogramas y el sonido dentro de un vídeo.
 pub struct Reel {
     pub frames: Vec<Range<usize>>,
-    film: Option<Film>,
+    film: Option<Arc<Mutex<Film>>>,
+    ahead: Option<Ahead>,
+    /// El último que se pidió.
+    last: usize,
     /// Fotogramas por segundo.
     pub rate: f32,
     /// El sonido de un AVI, como un WAV.
@@ -180,11 +199,11 @@ impl Reel {
         let film = if out.woven {
             // SAFETY: como arriba.
             let film = unsafe { edilpir_film_open(data.as_ptr(), data.len()) };
-            (!film.is_null()).then_some(Film(film)).ok_or("el vídeo está vacío o dañado")?.into()
+            Some(Arc::new(Mutex::new((!film.is_null()).then_some(Film(film)).ok_or("el vídeo está vacío o dañado")?)))
         } else {
             None
         };
-        Ok(Reel { frames: frames.iter().map(range).collect(), film, rate: out.rate, sound })
+        Ok(Reel { frames: frames.iter().map(range).collect(), film, ahead: None, last: usize::MAX, rate: out.rate, sound })
     }
 
     /// Un fotograma, listo para ponerlo. `data` es el vídeo con el que se abrió. Con `key`,
@@ -192,10 +211,33 @@ impl Reel {
     pub fn frame(&mut self, data: &[u8], at: usize, key: f32) -> Result<Layer, String> {
         let at = at.min(self.frames.len() - 1);
         match &self.film {
-            // SAFETY: solo se leen `data.len()` bytes, y nadie más usa el vídeo a la vez.
-            Some(film) => Layer::open(|out| unsafe { edilpir_film_frame(film.0, data.as_ptr(), data.len(), at, key, out) }),
+            Some(film) => film.lock().map_err(|_| "el vídeo está dañado")?.frame(data, at, key),
             None => Layer::picture(data.get(self.frames[at].clone()).ok_or("no es el mismo vídeo")?, key),
         }
+    }
+
+    /// Como `frame`, para cuando se va hacia delante: mientras se enseña este ya se prepara el
+    /// siguiente, y así lo que tarda no se suma a lo que tarda la escena.
+    pub fn play(&mut self, data: impl AsRef<[u8]> + Send + 'static, at: usize, key: f32) -> Result<Layer, String> {
+        let at = at.min(self.frames.len() - 1);
+        let ready = self.ahead.take().and_then(|a| {
+            let layer = a.worker.join();
+            (a.at == at && a.key == key).then_some(layer)
+        });
+        let layer = match ready {
+            Some(layer) => layer.map_err(|_| "el vídeo está dañado")?,
+            None => self.frame(data.as_ref(), at, key),
+        };
+        let step = at.wrapping_sub(self.last);
+        self.last = at;
+        let next = at.saturating_add(step);
+        if let (Some(film), 1..=4, true) = (&self.film, step, next < self.frames.len()) {
+            let (film, at) = (film.clone(), next);
+            let work = move || film.lock().map_err(|_| "el vídeo está dañado")?.frame(data.as_ref(), at, key);
+            // Si no se puede, se hará cuando toque.
+            self.ahead = std::thread::Builder::new().stack_size(4 << 20).spawn(work).ok().map(|worker| Ahead { at, key, worker });
+        }
+        layer
     }
 
     /// Lo que se oye, si se oye algo.
@@ -208,6 +250,31 @@ impl Reel {
                 Err(error) if !error.contains("largo") => None,
                 heard => Some(heard),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixels(layer: &Layer) -> Vec<u32> {
+        let (w, h) = layer.size();
+        // SAFETY: ese es su tamaño.
+        unsafe { list(layer.levels[0].pixels, w * h) }.to_vec()
+    }
+
+    #[test]
+    fn preparing_the_next_frame_changes_nothing() {
+        for data in [&include_bytes!("../native/bright.mp4")[..], include_bytes!("../native/lined.mp4"), include_bytes!("../native/folded.mp4")] {
+            let mut one = Reel::open(data).unwrap();
+            let mut two = Reel::open(data).unwrap();
+            // Seguidos, de dos en dos, quieto, hacia atrás y a saltos.
+            for at in [0, 1, 2, 3, 5, 7, 9, 9, 8, 7, 0, 1, 2, 11, 12, 4] {
+                let want = pixels(&one.frame(data, at, 0.0).unwrap());
+                assert!(pixels(&two.play(data.to_vec(), at, 0.0).unwrap()) == want, "{at}");
+            }
+            assert!(pixels(&one.frame(data, 4, 0.3).unwrap()) == pixels(&two.play(data.to_vec(), 4, 0.3).unwrap()));
         }
     }
 }

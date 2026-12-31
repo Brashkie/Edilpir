@@ -43,14 +43,14 @@ pub struct Clip {
 /// Diez minutos en estéreo.
 pub const LONGEST: usize = 60 * 10 * 48_000 * 2;
 
-/// Lee un WAV, un MP3, un FLAC o el sonido de un `.mp4` o un `.m4a`.
+/// Lee un WAV, un MP3, un FLAC, un OGG o el sonido de un vídeo o un `.m4a`.
 pub fn read(data: &[u8]) -> Result<Clip, String> {
     let mut l = Layout::default();
     let mut found = std::ptr::null_mut();
     // SAFETY: solo se lee `data`.
     match unsafe { edilpir_sound_read(data.as_ptr(), data.len(), LONGEST, &mut l, &mut found) } {
         0 => {}
-        1 => return Err("no es un sonido WAV, MP3, FLAC ni M4A".into()),
+        1 => return Err("no es un sonido WAV, MP3, FLAC, M4A, OGG ni OPUS".into()),
         4 => return Err("el sonido es demasiado largo: como mucho, diez minutos".into()),
         2 => return Err("el WAV está comprimido: guárdalo sin comprimir (PCM)".into()),
         _ => return Err("el sonido está vacío o dañado".into()),

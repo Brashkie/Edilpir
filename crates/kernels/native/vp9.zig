@@ -55,11 +55,11 @@ pub const Picture = struct {
 
 // ------------------------------------------------------------ bits sueltos
 
-const Bits = struct {
+pub const Bits = struct {
     data: []const u8,
     at: usize = 0,
 
-    fn get(b: *Bits, n: usize) u32 {
+    pub fn get(b: *Bits, n: usize) u32 {
         var out: u32 = 0;
         for (0..n) |_| {
             const i = b.at >> 3;
@@ -69,7 +69,7 @@ const Bits = struct {
         }
         return out;
     }
-    fn flag(b: *Bits) bool {
+    pub fn flag(b: *Bits) bool {
         return b.get(1) == 1;
     }
     /// El signo va detrás.

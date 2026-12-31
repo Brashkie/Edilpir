@@ -32,6 +32,8 @@ pub const Track = struct {
     start: i64 = 0,
     end: i64 = std.math.maxInt(i64),
     wait: f64 = 0,
+    /// Lo que sobra al final, en esas partes.
+    spare: u32 = 0,
     /// Cuartos de vuelta a la derecha con los que se grabó.
     turns: u2 = 0,
     channels: u32 = 0,
@@ -192,7 +194,7 @@ fn readKind(t: *Track, body: []const u8) void {
     const own = all.next() orelse return;
     t.code = own.name;
     if (t.kind == .image) {
-        if (own.body.len > 78) t.head = find(own.body[78..], "avcC") orelse find(own.body[78..], "hvcC") orelse find(own.body[78..], "vpcC") orelse &.{};
+        if (own.body.len > 78) t.head = find(own.body[78..], "avcC") orelse find(own.body[78..], "hvcC") orelse find(own.body[78..], "vpcC") orelse find(own.body[78..], "av1C") orelse &.{};
         return;
     }
     if (t.kind != .sound or own.body.len < 28) return;
@@ -213,7 +215,7 @@ fn readKind(t: *Track, body: []const u8) void {
     }
     skip = @min(skip, own.body.len);
     const inside = own.body[skip..];
-    t.head = find(inside, "esds") orelse if (find(inside, "wave")) |w| find(w, "esds") orelse &.{} else &.{};
+    t.head = find(inside, "esds") orelse find(inside, "dOps") orelse if (find(inside, "wave")) |w| find(w, "esds") orelse &.{} else &.{};
 }
 
 /// Lo que se recortó sin borrar del archivo.

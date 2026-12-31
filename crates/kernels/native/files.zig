@@ -19,9 +19,16 @@ test {
     _ = @import("sound.zig");
     _ = @import("mp3.zig");
     _ = @import("aac.zig");
+    _ = @import("listen.zig");
+    _ = @import("tones.zig");
+    _ = @import("celt.zig");
+    _ = @import("opus.zig");
+    _ = @import("vorbis.zig");
+    _ = @import("ogg.zig");
     _ = @import("mp4.zig");
     _ = @import("h264.zig");
     _ = @import("vp9.zig");
+    _ = @import("av1.zig");
     _ = @import("webm.zig");
     _ = @import("print264.zig");
     _ = @import("pack.zig");

@@ -116,6 +116,11 @@ impl Clip {
         &self.data
     }
 
+    /// Los mismos datos, para usarlos en otro hilo sin copiarlos.
+    pub fn share(&self) -> impl AsRef<[u8]> + Send + 'static {
+        self.data.clone()
+    }
+
     /// Lo que vale en un fotograma lo que se puede animar.
     pub fn look(&self, frame: u32) -> Look {
         let mut out = Look::default();

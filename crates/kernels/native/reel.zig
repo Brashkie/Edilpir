@@ -208,8 +208,8 @@ fn openBoxes(a: Allocator, data: []const u8, out: *Reel, report: *Report) Failur
             return false;
         }
     }.is;
-    out.woven = is(t.code, &.{ "avc1", "avc3" }) or film.isNew(t.code) or is(t.code, &.{"vp09"});
-    if (is(t.code, &.{ "av01", "vp08" })) return report.say("este vídeo es AV1 o VP8, que aún no se admiten: guárdalo como H.264 o VP9");
+    out.woven = is(t.code, &.{ "avc1", "avc3" }) or film.isNew(t.code) or is(t.code, &.{ "vp09", "av01" });
+    if (is(t.code, &.{"vp08"})) return report.say("este vídeo es VP8, que aún no se admite: guárdalo como H.264, VP9 o AV1");
     if (!out.woven and !is(t.code, &.{ "jpeg", "mjpa", "mjpg", "MJPG" })) {
         for (&t.code) |*c| if (!std.ascii.isAlphanumeric(c.*)) {
             c.* = '?';

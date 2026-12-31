@@ -235,6 +235,12 @@ impl<T: Copy> Deref for Plain<T> {
     }
 }
 
+impl<T: Copy> AsRef<[T]> for Plain<T> {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
 impl<T: Copy> Clone for Plain<T> {
     fn clone(&self) -> Plain<T> {
         // SAFETY: es una lista viva.

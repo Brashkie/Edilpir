@@ -169,7 +169,7 @@ impl Montage {
         }
         let layer = match &key {
             Key::Picture(at, key) => {
-                if clip.kind() == ClipKind::Film { self.reel(clip)?.frame(clip.data(), *at, *key)? } else { Layer::picture(clip.data(), *key)? }
+                if clip.kind() == ClipKind::Film { self.reel(clip)?.play(clip.share(), *at, *key)? } else { Layer::picture(clip.data(), *key)? }
             }
             Key::Title(text, height, color) => {
                 let font = edilpir_platform::font_file().ok_or("no hay ninguna letra TrueType instalada")?;

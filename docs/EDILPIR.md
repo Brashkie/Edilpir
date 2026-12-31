@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 36, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 38, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -41,7 +41,15 @@ Edilpir es un **núcleo** de cálculo rodeado de piezas pequeñas. El núcleo co
 
 En la revisión 28 llegó la ventana para Linux, también sin bibliotecas. Edilpir habla directamente el protocolo X11 (con Wayland, a través de XWayland), dibuja la letra a partir de los archivos TrueType del sistema y tiene sus propios diálogos.
 
-En la revisión 36 llegan:
+En la revisión 38 llegan:
+
+- **Vídeos AV1**, de 8 y de 10 bits, el formato que usan hoy muchas páginas de vídeo.
+- **H.264 entrelazado**, el de cámaras antiguas y televisión. Al mostrarlo se quitan los dientes de peine que deja lo que se mueve.
+- **El fotograma siguiente se prepara por adelantado** al reproducir, mientras se dibuja el actual, para que el 4K tenga más margen.
+
+En la revisión 37 llegó el **sonido Opus y Vorbis**: los vídeos `.webm` ya no entran mudos, y se abren archivos `.ogg` y `.opus`.
+
+En la revisión 36 llegaron:
 
 - **Vídeos VP9**, de 8 y de 10 bits, y los archivos `.webm` y `.mkv`.
 - **H.264 de 10 bits y sin pérdida.**
@@ -265,7 +273,7 @@ Cualquier objeto puede repetirse: en reja, en corona, en espiral o repartido sob
 
 ### Sonido
 
-- Se leen WAV, MP3, FLAC y AAC (en `.m4a` y en los vídeos). El MP3 coincide con los archivos de prueba de la norma, y se le quita el silencio que añade el formato al principio y al final, para que no se retrase. El FLAC sale exacto.
+- Se leen WAV, MP3, FLAC, AAC (en `.m4a` y en los vídeos), Opus y Vorbis (en `.ogg`, `.opus` y en los vídeos). El MP3 coincide con los archivos de prueba de la norma, y se le quita el silencio que añade el formato al principio y al final, para que no se retrase. El FLAC sale exacto. Opus lee enteros los doce archivos de prueba de la norma, y al menos el 99,97 % de las muestras son idénticas; el resto difiere en el redondeo. De más de dos canales se hace una mezcla en estéreo.
 - Cada sonido se guarda ya descomprimido, en 16 bits, dentro del proyecto (bloque `SONI`). Recortarlo no lo cambia: se guarda qué parte suena y cómo se funde (bloque `SONC`). Se mezclan todos al empezar a reproducir o a exportar, a 44 100 muestras por segundo.
 - En el MP4 el sonido va comprimido. En el AVI, detrás de cada fotograma va su trozo de sonido, así no se desacompasan. Con imágenes sueltas se guarda un WAV en la misma carpeta.
 
@@ -275,11 +283,12 @@ Cualquier objeto puede repetirse: en reja, en corona, en espiral o repartido sob
 - En la vista se pone sobre una copia, así que mover un título no obliga a calcular la escena de nuevo. Al exportar, si algo la tapa entera, ni se calcula.
 - Las claves de cada cosa van en un bloque `CLAV`, y se mueven con ella. Las pendientes puestas a mano de cualquier curva van en `PEND`.
 - Al partir algo que crece o se funde, las dos mitades se ven igual que antes: cada una se queda con su trozo del cambio.
-- Se leen vídeos Motion JPEG, en los que cada fotograma vale por sí mismo, y H.264, H.265 y VP9 progresivos, de 8 y de 10 bits, en `.mp4`, `.mov`, `.m4v`, `.webm` y `.mkv`. No se leen AV1, VP8 ni los entrelazados, y se avisa. Tampoco el sonido Opus ni Vorbis, los habituales en `.webm`: esos vídeos entran mudos.
-- En H.264, H.265 y VP9 cada fotograma depende de otros. Para saltar a uno se empieza en el fotograma completo anterior, y se guardan unos 40 MB de los ya vistos para poder ir hacia atrás.
-- El lector de H.264 se ha comparado con otro en una veintena de vídeos de tres codificadores, con ajustes distintos: ningún punto de ningún fotograma sale diferente. Con más de 23 000 archivos dañados, nunca se ha cerrado.
+- Se leen vídeos Motion JPEG, en los que cada fotograma vale por sí mismo, y H.264, H.265, VP9 y AV1, de 8 y de 10 bits, en `.mp4`, `.mov`, `.m4v`, `.webm` y `.mkv`. El entrelazado se lee en H.264. No se leen VP8, H.265 entrelazado, 12 bits ni color distinto de 4:2:0, y se avisa.
+- En H.264, H.265, VP9 y AV1 cada fotograma depende de otros. Para saltar a uno se empieza en el fotograma completo anterior, y se guardan unos 40 MB de los ya vistos para poder ir hacia atrás.
+- El lector de H.264 se ha comparado con otro en una veintena de vídeos de tres codificadores, con ajustes distintos: ningún punto de ningún fotograma sale diferente. Con más de 23 000 archivos dañados, nunca se ha cerrado. De los 195 vídeos oficiales de prueba de la norma, 176 salen exactos, con todos los entrelazados que le tocan (72); los otros 19 usan clases de color o modos poco corrientes, y se rechazan con un aviso.
 - El de H.265 acierta 146 de los 147 vídeos oficiales de prueba de la norma que le tocan. El otro lleva la luz y el color con distintos bits, y se rechaza con un aviso. Con más de 9000 vídeos dañados, tampoco se ha cerrado.
 - El de VP9 se ha pasado por 225 vídeos oficiales de prueba: 215 salen exactos y los otros 10 llevan una clase de color que se rechaza con un aviso. Con unos 2100 vídeos dañados, nunca se ha cerrado.
+- El de AV1 saca exactos 104 vídeos de prueba, oficiales y propios. Se rechazan con un aviso los que llevan varios tamaños de imagen dentro. Con más de 8000 vídeos dañados, nunca se ha cerrado.
 - Lo que en un vídeo HDR brilla más que la pantalla se aprieta poco a poco; lo corriente no cambia.
 - Se abre solo el fotograma que hace falta, y se conserva mientras se vea.
 
@@ -390,7 +399,7 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | RAM con 4 M de triángulos | Sin fijar | Sin medir | 200 MB; 519 MB con el render en vivo |
 | Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 70 a 95 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 6,0 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 7,9 MB |
 
 Cómo leer estos datos:
 
@@ -417,7 +426,7 @@ Límites conocidos:
 - Pintar pesos con un millón de triángulos se queda en el límite de la meta de 33 ms por fotograma.
 - La física va entre 3,5 y 4 veces más rápido con 12 hilos que con uno, y casi no gana de 6 a 12. A 24 fotogramas por segundo alcanza el tiempo real con telas de 10 000 vértices o 200 cuerpos, no con escenas mucho mayores.
 - Con 4096 cubos amontonados, cada fotograma de física tarda unos 75 ms de media y 110 en el peor momento. Con 4000 bolas, unos 0,04 s.
-- Un fotograma de vídeo H.264 a 1080p está listo en unos 25 ms al reproducir, 40 al saltar y 90 de media hacia atrás. Descifrar uno de H.265 lleva unos 9 ms a 1080p y unos 30 a 4K con 10 bits; uno de VP9, 8 y 15. El 4K a 24 fotogramas por segundo cabe, pero con poco margen si la escena también pide trabajo. La silueta de un objeto a 1080p cuesta 28 ms, y 50 al exportar.
+- Un fotograma de vídeo H.264 a 1080p está listo en unos 25 ms al reproducir, 40 al saltar y 90 de media hacia atrás. Descifrar uno de H.265 lleva unos 9 ms a 1080p y unos 30 a 4K con 10 bits; uno de VP9, 8 y 15; uno de AV1, unos 14 a 1080p. El 4K a 24 fotogramas por segundo cabe, y el fotograma siguiente se prepara por adelantado, pero con una escena pesada aún se puede perder alguno. La silueta de un objeto a 1080p cuesta 28 ms, y 50 al exportar.
 - Una lona de 1600 cuadros con unas 12 000 gotas encima tarda unos 58 ms por fotograma.
 - La reducción de ruido solo va entre 4 y 5 veces más rápido con 12 hilos que con uno. Lo más probable es que la limite el ancho de banda de memoria.
 
@@ -531,7 +540,8 @@ Completa en su primera versión. Falta el uso real para pulirla.
 - [x] Exportar en `.mp4`
 - [x] Abrir vídeos H.265
 - [x] Abrir vídeos VP9, `.webm` y `.mkv`, y H.264 de 10 bits
-- [ ] Abrir AV1, entrelazados y sonido Opus
+- [x] Sonido Opus y Vorbis
+- [x] Abrir AV1 y H.264 entrelazado
 
 ### Después
 

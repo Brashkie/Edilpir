@@ -47,7 +47,7 @@ fn main() {
     // En las pruebas el núcleo comprueba cada índice y se detiene si algo falla. Los
     // archivos lo hacen siempre, porque leen datos de fuera.
     let mode = if var("PROFILE") == "debug" { "ReleaseSafe" } else { "ReleaseFast" };
-    for (name, mode) in [("core", mode), ("files", "ReleaseSafe")] {
+    for (name, mode) in [("files", "ReleaseSafe"), ("av1", "ReleaseSafe"), ("core", mode)] {
         let object = out.join(format!("{name}.o")).display().to_string();
         let (source, emit) = (format!("native/{name}.zig"), format!("-femit-bin={object}"));
         let mcpu = format!("-mcpu={}", levels[0].1);

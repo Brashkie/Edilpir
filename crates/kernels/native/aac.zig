@@ -10,6 +10,8 @@ const std = @import("std");
 const memory = @import("memory.zig");
 const codes = @import("codesaac.zig");
 const mp4 = @import("mp4.zig");
+const listen = @import("listen.zig");
+const Tones = @import("tones.zig").Tones;
 const Clip = @import("mp3.zig").Clip;
 const a = memory.a;
 const must = memory.must;
@@ -138,51 +140,21 @@ fn rise(out: anytype, sharp: f64) void {
 fn Turn(comptime n: usize) type {
     const half = n / 2;
     return struct {
-        twist: [half][2]f32,
-        roots: [half / 2][2]f32,
+        tones: Tones,
+        room: [n][2]f32,
 
+        /// No se puede mover después: apunta a su propio sitio.
         fn init(t: *@This()) void {
-            for (&t.twist, 0..) |*w, i| {
-                const angle = -std.math.pi * (8 * @as(f64, @floatFromInt(i)) + 1) / (8 * @as(f64, @floatFromInt(n)));
-                w.* = .{ @floatCast(@cos(angle)), @floatCast(@sin(angle)) };
-            }
-            for (&t.roots, 0..) |*w, i| {
-                const angle = -2 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(half));
-                w.* = .{ @floatCast(@cos(angle)), @floatCast(@sin(angle)) };
-            }
-        }
-
-        fn by(x: [2]f32, y: [2]f32) [2]f32 {
-            return .{ x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0] };
+            t.tones = .over(&t.room);
         }
 
         /// De `n` puntos a `n` líneas o al revés: es la misma, y dos veces multiplica por
         /// `n / 2`.
         fn cross(t: *const @This(), x: *const [n]f32) [n]f32 {
             @setRuntimeSafety(false);
-            var z: [half][2]f32 = undefined;
-            const bits = @ctz(@as(usize, half));
-            for (0..half) |i| {
-                const to = @bitReverse(i) >> @intCast(@bitSizeOf(usize) - bits);
-                z[to] = by(.{ x[2 * i], x[n - 1 - 2 * i] }, t.twist[i]);
-            }
-            var size: usize = 1;
-            while (size < half) : (size *= 2) {
-                const step = half / (2 * size);
-                var at: usize = 0;
-                while (at < half) : (at += 2 * size) for (0..size) |i| {
-                    const u = z[at + i];
-                    const v = by(z[at + size + i], t.roots[i * step]);
-                    z[at + i] = .{ u[0] + v[0], u[1] + v[1] };
-                    z[at + size + i] = .{ u[0] - v[0], u[1] - v[1] };
-                };
-            }
             var u: [n]f32 = undefined;
-            for (0..half) |i| {
-                const v = by(z[i], t.twist[i]);
-                u[2 * i] = v[0];
-                u[n - 1 - 2 * i] = -v[1];
-            }
+            var work: [2 * n]f32 = undefined;
+            t.tones.run(x, 1, &u, &work);
             return u;
         }
 
@@ -657,7 +629,7 @@ fn head(data: []const u8) ?codes.Pace {
 }
 
 /// Lo que va detrás de cada seña de la cabecera de sonido (`esds`): la clase y sus datos.
-fn describe(data: []const u8) struct { u8, []const u8 } {
+pub fn describe(data: []const u8) struct { u8, []const u8 } {
     var at: usize = 4;
     var kind: u8 = 0x40;
     while (at + 2 <= data.len) {
@@ -683,12 +655,8 @@ fn describe(data: []const u8) struct { u8, []const u8 } {
     return .{ kind, &.{} };
 }
 
-/// El sonido de una pista, hasta `most` muestras por canal. Vacío si no se puede leer.
-pub fn read(data: []const u8, t: *const mp4.Track, most: usize) Clip {
-    if (mp4.isPlain(t.code)) return plain(data, t, most);
-    if (!std.mem.eql(u8, &t.code, "mp4a")) return .{};
-    const kind, const own = describe(t.head);
-    if (kind == 0x69 or kind == 0x6B) return layerThree(data, t, most);
+/// Los trozos de una pista, hasta `most` muestras por canal. Vacío si no se puede leer.
+pub fn read(packets: []const []const u8, own: []const u8, most: usize) Clip {
     const pace = head(own) orelse return .{};
     const d = memory.create(Decoder);
     defer a.destroy(d);
@@ -697,115 +665,43 @@ pub fn read(data: []const u8, t: *const mp4.Track, most: usize) Clip {
     d.seed = 1;
     d.all = @splat(.{});
     var clip: Clip = .{ .rate = pace.rate };
-    const limit = most +| cut(t, pace.rate)[0];
-    for (t.samples.items) |s| {
+    for (packets) |packet| {
         var roles: [8]Role = undefined;
-        const n = d.block(data[s.from..][0..s.len], &roles) catch 0;
+        const n = d.block(packet, &roles) catch 0;
         if (clip.channels == 0) {
             if (n == 0) continue;
             clip.channels = if (n == 1) 1 else 2;
         }
-        must(clip.samples.ensureUnusedCapacity(a, 1024 * clip.channels));
-        const to = clip.samples.addManyAsSliceAssumeCapacity(1024 * clip.channels);
+        const to = must(clip.samples.addManyAsSlice(a, 1024 * clip.channels));
         if (n == 0) {
             // El trozo está dañado: silencio.
             @memset(to, 0);
             for (&d.all) |*c| c.tail = @splat(0);
-        } else mix(d.all[0..n], roles[0..n], clip.channels, to);
-        if (clip.samples.items.len / clip.channels > limit) break;
+        } else {
+            var all: [8][]const f32 = undefined;
+            for (all[0..n], d.all[0..n]) |*o, *c| o.* = &c.out;
+            listen.blend(all[0..n], &spread(roles[0..n]), 1, clip.channels, to);
+        }
+        if (clip.samples.items.len / clip.channels > most) break;
     }
-    if (clip.channels != 0) trim(&clip, t);
     return clip;
 }
 
-/// Pasa a uno o dos canales los que haya.
-fn mix(all: []const Channel, roles: []const Role, channels: u32, out: []i16) void {
-    const whole = struct {
-        fn whole(x: f32) i16 {
-            return if (x != x) 0 else @intFromFloat(@round(std.math.clamp(x, -32768, 32767)));
-        }
-    }.whole;
-    if (channels == 1 or all.len == 2 and roles[0] == .left) {
-        for (0..1024) |i| for (0..channels) |c| {
-            out[i * channels + c] = whole(all[@min(c, all.len - 1)].out[i]);
-        };
-        return;
-    }
-    // Los de delante enteros y los demás a media fuerza, sin pasarse del total.
-    var parts: [8][2]f32 = @splat(.{ 0, 0 });
-    var total: f32 = 0;
+/// Lo que va de cada canal a cada lado.
+fn spread(roles: []const Role) [8]listen.Side {
+    var out: [8]listen.Side = @splat(.{ 0, 0 });
     var first = true;
     for (roles, 0..) |r, i| switch (r) {
-        .middle => {
-            const by: f32 = if (all.len == 1) 1 else 0.7071;
-            parts[i] = .{ by, by };
-            total += by;
-        },
+        .middle => out[i] = if (roles.len == 1) .{ 1, 1 } else .{ listen.less, listen.less },
         .left => {
-            const by: f32 = if (first) 1 else 0.7071;
+            const by: f32 = if (first) 1 else listen.less;
             first = false;
-            parts[i][0] = by;
-            parts[i + 1][1] = by;
-            total += by;
+            out[i][0] = by;
+            out[i + 1][1] = by;
         },
         .right, .deep => {},
     };
-    for (0..1024) |i| {
-        var sum = [2]f32{ 0, 0 };
-        for (all, parts[0..all.len]) |*c, p| {
-            sum[0] += c.out[i] * p[0];
-            sum[1] += c.out[i] * p[1];
-        }
-        out[i * 2] = whole(sum[0] / @max(total, 1));
-        out[i * 2 + 1] = whole(sum[1] / @max(total, 1));
-    }
-}
-
-/// Lo que sobra delante y hasta dónde se llega, en muestras.
-fn cut(t: *const mp4.Track, rate: u32) [2]usize {
-    const by = @as(f64, @floatFromInt(rate)) / @as(f64, @floatFromInt(@max(t.scale, 1)));
-    const start = std.math.clamp(@as(f64, @floatFromInt(t.start)) * by, 0, 1e9);
-    const end = std.math.clamp(@as(f64, @floatFromInt(t.end)) * by, 0, 1e12);
-    return .{ @intFromFloat(@round(start)), @intFromFloat(@round(end)) };
-}
-
-fn trim(clip: *Clip, t: *const mp4.Track) void {
-    const n = clip.samples.items.len / clip.channels;
-    const start, const end = cut(t, clip.rate);
-    const from = @min(start, n);
-    const to = @max(from, @min(end, n));
-    const wait: usize = @intFromFloat(@round(@min(t.wait, 600) * @as(f64, @floatFromInt(clip.rate))));
-    const c = clip.channels;
-    std.mem.copyForwards(i16, clip.samples.items, clip.samples.items[from * c .. to * c]);
-    clip.samples.shrinkRetainingCapacity((to - from) * c);
-    if (wait > 0) @memset(must(clip.samples.addManyAt(a, 0, wait * c)), 0);
-}
-
-/// Muestras sin comprimir, como las guardan algunas cámaras.
-fn plain(data: []const u8, t: *const mp4.Track, most: usize) Clip {
-    var clip: Clip = .{ .rate = t.rate, .channels = @min(t.channels, 2) };
-    if (t.bits != 16 or clip.channels == 0 or t.rate == 0) return .{};
-    const big = std.mem.eql(u8, &t.code, "twos");
-    const frame = t.channels * 2;
-    for (t.samples.items) |s| {
-        const own = data[s.from..][0..s.len];
-        for (0..own.len / frame) |i| {
-            if (clip.samples.items.len / clip.channels > most) break;
-            for (0..clip.channels) |c| must(clip.samples.append(a, std.mem.readInt(i16, own[i * frame + c * 2 ..][0..2], if (big) .big else .little)));
-        }
-    }
-    trim(&clip, t);
-    return clip;
-}
-
-/// Un MP3 dentro del vídeo: se juntan sus trozos.
-fn layerThree(data: []const u8, t: *const mp4.Track, most: usize) Clip {
-    var all: std.ArrayListUnmanaged(u8) = .empty;
-    defer all.deinit(a);
-    for (t.samples.items) |s| must(all.appendSlice(a, data[s.from..][0..s.len]));
-    var clip = @import("mp3.zig").read(all.items, most);
-    if (clip.channels != 0) trim(&clip, t);
-    return clip;
+    return out;
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -844,7 +740,7 @@ test "el sonido de un vídeo es el que se grabó, y dañado no se sale" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var film = try mp4.read(arena.allocator(), data);
-    var clip = read(data, film.first(.sound).?, 1 << 20);
+    var clip = listen.read(data, film.first(.sound).?, 1 << 20);
     defer clip.samples.deinit(a);
     try testing.expectEqual(.{ 1, 22050, 10584 }, .{ clip.channels, clip.rate, clip.samples.items.len });
     // Una nota de 440: cruza por cero dos veces cada vez.
@@ -865,7 +761,7 @@ test "el sonido de un vídeo es el que se grabó, y dañado no se sale" {
         _ = arena.reset(.retain_capacity);
         film = try mp4.read(arena.allocator(), bad);
         const t = film.first(.sound) orelse continue;
-        var other = read(bad, t, 1 << 20);
+        var other = listen.read(bad, t, 1 << 20);
         other.samples.deinit(a);
     }
 }

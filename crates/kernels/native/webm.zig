@@ -94,18 +94,20 @@ const Reader = struct {
                 };
             },
             0xE7 => r.now = @bitCast(whole(p.body) & std.math.maxInt(i64)),
-            0xA3 => try r.block(p.body, null),
+            0xA3 => try r.block(p.body, null, 0),
             0xA0 => {
                 // Aquí lo que es suelto se sabe porque no dice de quién depende.
                 var in: Parts = .{ .data = p.body };
                 var own: ?[]const u8 = null;
                 var key = true;
+                var spare: u64 = 0;
                 while (in.next()) |q| switch (q.id) {
                     0xA1 => own = q.body,
                     0xFB => key = false,
+                    0x75A2 => spare = whole(q.body),
                     else => {},
                 };
-                if (own) |o| try r.block(o, key);
+                if (own) |o| try r.block(o, key, spare);
             },
             else => {},
         };
@@ -178,7 +180,7 @@ const Reader = struct {
     }
 
     /// Un trozo de una pista, que puede ser de varios pegados.
-    fn block(r: *Reader, body: []const u8, key: ?bool) Allocator.Error!void {
+    fn block(r: *Reader, body: []const u8, key: ?bool, spare: u64) Allocator.Error!void {
         var at: usize = 0;
         const id = number(body, &at) orelse return;
         if (at + 3 > body.len) return;
@@ -186,6 +188,7 @@ const Reader = struct {
             if (t.id == id) break t;
         } else return;
         if (t.kind == .other or t.samples.items.len >= most) return;
+        t.spare = @intCast(@min(spare / 1000, 1_000_000));
         const later: i64 = std.mem.readInt(i16, body[at..][0..2], .big);
         const flags = body[at + 2];
         at += 3;

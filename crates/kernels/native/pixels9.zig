@@ -147,7 +147,7 @@ fn Turns(comptime M: type, comptime lanes: comptime_int) type {
     };
 }
 
-fn cross(comptime n: usize, comptime T: type, r: [n]@Vector(n, T)) [n]@Vector(n, T) {
+pub fn cross(comptime n: usize, comptime T: type, r: [n]@Vector(n, T)) [n]@Vector(n, T) {
     var rows = r;
     comptime var step = n / 2;
     inline while (step > 0) : (step /= 2) {

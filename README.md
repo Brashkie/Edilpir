@@ -16,7 +16,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/imagenes/cifras-oscuro.svg">
-  <img src="docs/imagenes/cifras-claro.svg" alt="6.0 MB program, 30 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
+  <img src="docs/imagenes/cifras-claro.svg" alt="7.9 MB program, 30 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
 </picture>
 
 </div>
@@ -32,7 +32,7 @@ Add a cube, repeat it in a wave, type a text, press V. Everything stays editable
 Most 3D software expects a powerful graphics card. Edilpir is designed for the computer you already have.
 
 - **Runs on modest hardware.** Everything is computed by the processor, using all its cores. An office PC with integrated graphics is enough.
-- **Light.** One 6.0 MB file, with nothing to install. It uses 30 MB of RAM with the sample scene open and practically no processor time when idle.
+- **Light.** One 7.9 MB file, with nothing to install. It uses 30 MB of RAM with the sample scene open and practically no processor time when idle.
 - **Complete in one place.** Model, sculpt, pose, simulate, animate and render without switching programs.
 - **Its own work, end to end.** The renderer, the physics, the interface, the icons, the file readers and even the video encoder are written from scratch.
 - **Free.** Open source under the GPL.
@@ -124,9 +124,9 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | `.png` image | ✓ | ✓ |
 | `.jpg` image | ✓ | |
 | `.wav` sound | ✓ | ✓ |
-| `.mp3`, `.flac`, `.m4a` sound | ✓ | |
-| `.mp4`, `.mov`, `.m4v` video | ✓ (H.264, H.265 and VP9, with sound) | `.mp4` (H.264, with sound) |
-| `.webm`, `.mkv` video | ✓ (VP9, H.264 and H.265; no Opus or Vorbis sound) | |
+| `.mp3`, `.flac`, `.m4a`, `.ogg`, `.opus` sound | ✓ | |
+| `.mp4`, `.mov`, `.m4v` video | ✓ (H.264, H.265, VP9 and AV1, with sound) | `.mp4` (H.264, with sound) |
+| `.webm`, `.mkv` video | ✓ (VP9, AV1, H.264 and H.265, with sound) | |
 | `.avi` video | ✓ (Motion JPEG) | ✓ |
 | `.gif` video | | ✓ |
 
@@ -256,7 +256,8 @@ Version 0.2, in development. It already covers the whole path from an empty scen
 - [x] Exporting to `.mp4`
 - [x] Opening H.265 (HEVC) videos, including 10-bit and HDR
 - [x] Opening VP9 and 10-bit H.264 videos, and `.webm` and `.mkv` files
-- [ ] Opening AV1 and interlaced videos, and Opus sound
+- [x] Opus and Vorbis sound, in videos and in `.ogg` and `.opus` files
+- [x] Opening AV1 videos, and interlaced ones from older cameras and TV
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
 

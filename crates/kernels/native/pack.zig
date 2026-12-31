@@ -362,7 +362,7 @@ fn build(w: usize, h: usize, fps: u32, count: usize, sound: []const [2]i16) !Lis
 
 test "el archivo dice dónde está cada cosa, y lo que se oye es lo que era" {
     const mp4 = @import("mp4.zig");
-    const aac = @import("aac.zig");
+    const heard = @import("listen.zig");
     const sound = try a.alloc([2]i16, 60000);
     defer a.free(sound);
     var random = std.Random.DefaultPrng.init(5);
@@ -394,7 +394,7 @@ test "el archivo dice dónde está cada cosa, y lo que se oye es lo que era" {
             continue;
         }
         const track = film.first(.sound).?;
-        var clip = aac.read(file.items, track, 1 << 20);
+        var clip = heard.read(file.items, track, 1 << 20);
         defer clip.samples.deinit(a);
         const all = @min(n, 30 * 44100 / 24);
         try testing.expectEqual(.{ 2, 44100 }, .{ clip.channels, clip.rate });

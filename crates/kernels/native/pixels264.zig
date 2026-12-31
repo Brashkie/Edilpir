@@ -22,7 +22,14 @@ pub fn Plane(comptime T: type) type {
 }
 
 /// Los vecinos que ya están hechos.
-pub const Around = struct { left: bool, up: bool, corner: bool, right: bool };
+pub const Around = struct {
+    left: bool,
+    up: bool,
+    corner: bool,
+    right: bool,
+    /// Si a la izquierda solo se puede mirar media, cuál.
+    halves: ?[2]bool = null,
+};
 
 /// Hacia dónde se copiaron los vecinos.
 pub const Way = enum {
@@ -352,15 +359,16 @@ pub fn Pixels(comptime depth: comptime_int) type {
                 else => {
                     var up: [2]u32 = @splat(0);
                     var left: [2]u32 = @splat(0);
+                    const beside: [2]bool = has.halves orelse @splat(has.left);
                     for (0..8) |i| {
                         if (has.up) up[i / 4] += (out - stride + i)[0];
-                        if (has.left) left[i / 4] += (out + i * stride - 1)[0];
+                        if (beside[i / 4]) left[i / 4] += (out + i * stride - 1)[0];
                     }
                     for (0..2) |y| for (0..2) |x| {
                         // En las esquinas de fuera se prefiere un lado.
-                        const both = has.up and has.left and x == y;
-                        const above = if (x > y) has.up else has.up and !has.left;
-                        const mean: u32 = if (both) (up[x] + left[y] + 4) >> 3 else if (above or (x == y and has.up)) (up[x] + 2) >> 2 else if (has.left) (left[y] + 2) >> 2 else if (has.up) (up[x] + 2) >> 2 else half;
+                        const both = has.up and beside[y] and x == y;
+                        const above = if (x > y) has.up else has.up and !beside[y];
+                        const mean: u32 = if (both) (up[x] + left[y] + 4) >> 3 else if (above or (x == y and has.up)) (up[x] + 2) >> 2 else if (beside[y]) (left[y] + 2) >> 2 else if (has.up) (up[x] + 2) >> 2 else half;
                         for (0..4) |k| @memset(out[(y * 4 + k) * stride + x * 4 ..][0..4], @intCast(mean));
                     };
                 },

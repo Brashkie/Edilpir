@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 const PROJECT: FileKind = FileKind { name: "Proyecto de Edilpir", extensions: &["edil"] };
 const OPENABLE: FileKind =
-    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj", "wav", "mp3", "flac", "m4a", "mp4", "mov", "m4v", "webm", "mkv", "avi"] };
-const SOUND: FileKind = FileKind { name: "Sonido WAV, MP3, FLAC o M4A", extensions: SOUNDS };
+    FileKind { name: "Proyecto o modelo", extensions: &["edil", "glb", "gltf", "obj", "wav", "mp3", "flac", "m4a", "ogg", "opus", "mp4", "mov", "m4v", "webm", "mkv", "avi"] };
+const SOUND: FileKind = FileKind { name: "Sonido WAV, MP3, FLAC, M4A, OGG u OPUS", extensions: SOUNDS };
 const CLIP: FileKind = FileKind { name: "Imagen o vídeo", extensions: &["png", "jpg", "jpeg", "mp4", "mov", "m4v", "webm", "mkv", "avi"] };
 const MODEL: FileKind = FileKind { name: "Modelo glTF (.glb) u OBJ", extensions: &["glb", "obj"] };
 const PNG: FileKind = FileKind { name: "Imagen PNG", extensions: &["png"] };
