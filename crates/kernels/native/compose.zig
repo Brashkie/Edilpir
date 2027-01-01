@@ -25,7 +25,7 @@ pub const value_count = wiring.value_count;
 
 pub const Op = enum(u32) { output, image, depth, color, shape, grade, balance, ramp, mix, math, key, flat, grain, blur, glow, edges, mosaic, lens, move, clip, object, mask, _ };
 pub const op_count = @typeInfo(Op).@"enum".fields.len;
-pub const Node = wiring.Node(Op, &kinds);
+pub const Node = wiring.Node(Op, &kinds, true);
 
 const Input = wiring.Input;
 const part = [2]f32{ 0, 1 };

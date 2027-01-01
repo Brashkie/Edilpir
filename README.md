@@ -16,7 +16,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/imagenes/cifras-oscuro.svg">
-  <img src="docs/imagenes/cifras-claro.svg" alt="8.3 MB program, 41 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
+  <img src="docs/imagenes/cifras-claro.svg" alt="8.6 MB program, 41 MB of RAM to open and edit, 0.1 seconds from launch to window, 0 external libraries" width="100%">
 </picture>
 
 </div>
@@ -32,7 +32,7 @@ Add a cube, repeat it in a wave, type a text, press V. Everything stays editable
 Most 3D software expects a powerful graphics card. Edilpir is designed for the computer you already have.
 
 - **Runs on modest hardware.** Everything is computed by the processor, using all its cores. An office PC with integrated graphics is enough.
-- **Light.** One 8.3 MB file, with nothing to install. It uses 41 MB of RAM with the sample scene open and practically no processor time when idle.
+- **Light.** One 8.6 MB file, with nothing to install. It uses 41 MB of RAM with the sample scene open and practically no processor time when idle.
 - **Complete in one place.** Model, sculpt, pose, simulate, animate and render without switching programs.
 - **Its own work, end to end.** The renderer, the physics, the interface, the icons, the file readers and even the video encoder are written from scratch.
 - **Free.** Open source under the GPL.
@@ -93,12 +93,23 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 <td><img src="docs/imagenes/video-juego.gif" alt="Video: a small white robot walks, pushes balls, knocks crates over, walks up a ramp and picks up coins"><br><b>Press F5 and play</b><br>Walk around what you build. Turn objects into coins, platforms or dangers with one click each, and export the game as one program.</td>
 </tr>
 <tr>
+<td><img src="docs/imagenes/comportamientos.png" alt="The node panel under the game scene: a ball chases the player when it sees them, and sends them back to the start on touch"><br><b>Behaviors without programming</b><br>Connect "when this happens" to "do that". Six ready-made ones: enemy, door, lift, lamp, coin and shooter.</td>
 <td><img src="docs/imagenes/codigo.png" alt="The code panel open under the game scene, with a script in C"><br><b>Program anything else</b><br>Give an object a script, press F5 and it runs. Errors point at their line, and a script that fails never takes your scene with it.</td>
-<td><img src="docs/imagenes/buscador.png" alt="Search box with matching actions"><br><b>Find any action</b><br>Press F3 and type what you want to do.</td>
 </tr>
 <tr>
+<td><img src="docs/imagenes/buscador.png" alt="Search box with matching actions"><br><b>Find any action</b><br>Press F3 and type what you want to do.</td>
 <td><img src="docs/imagenes/inicio.png" alt="The start screen, with eight kinds of scene and the last projects"><br><b>Start with something</b><br>A studio, a ball of clay, a video timeline or a small game that already works.</td>
-<td><img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset"><br><b>Realistic light</b><br>Area lamps, metal, glass and a physical sky. Rendered at 1920×860 in about two minutes.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/formas.png" alt="A capsule, a metal spring, a gear, a hollow tube, a staircase and a green hill in the material view"><br><b>Shapes to start from</b><br>Capsules, springs, gears, stairs and hills with one click, besides the usual ones.</td>
+<td><img src="docs/imagenes/mallas.png" alt="The same solid three times: dense, with forty times fewer triangles, and rebuilt with even squares"><br><b>Lighter and cleaner meshes</b><br>Reduce a million triangles to what you need in under a second, or rebuild a mesh with even squares.</td>
+</tr>
+<tr>
+<td><img src="docs/imagenes/influencia.png" alt="A ring pulled from a single vertex, with a circle that shows how far the pull reaches"><br><b>Soft influence</b><br>Pull one point and the surface follows. The wheel sets how far.</td>
+<td><img src="docs/imagenes/bucles.png" alt="A ring in edit mode with a whole loop of edges selected in orange"><br><b>Select the way you model</b><br>Double-click for a loop, Ctrl for a ring; then grow, shrink or invert.</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/imagenes/portada.png" alt="Drilled block lit from inside, twisted tower, gold and glass spheres, a metal ring and blue cubes at sunset" width="100%"><br><b>Realistic light</b><br>Area lamps, metal, glass and a physical sky. Rendered at 1920×860 in about two minutes.</td>
 </tr>
 </table>
 
@@ -106,12 +117,12 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 
 | Area | What you can do |
 |---|---|
-| **Modeling** | Vertices, edges and faces; extrude, inset, bevel, loop cut, knife; join, subtract and intersect solids, for good or keeping every piece movable |
+| **Modeling** | Vertices, edges and faces; loops, rings and soft influence; extrude, inset, bevel, loop cut, bridge, knife; relax, separate and fix face directions; drop objects onto others or wrap one around another; reduce triangles or rebuild the mesh with even squares; join, subtract and intersect solids, for good or keeping every piece movable |
 | **Modifiers** | Mirror, round corners, smooth, thickness, twist, taper and bend, noise relief, array, ring |
 | **Clones** | Up to 20,000 copies of any object in a grid, a ring, a spiral, along a curve or over another object; step, random, wave, appearance and field effects, all animated without keys; every copy can fall and collide on its own |
 | **Curves** | Tubes, ribbons, lathed vases and thick profiles from points you drag; send any object, the camera or a row of clones along them |
 | **3D text** | Solid letters from a font in your system, with thickness, bevel and spacing; the text stays editable |
-| **Sculpting** | Inflate, smooth, grab, flatten, pinch, add layers and carve creases, with symmetry and dynamic detail |
+| **Sculpting** | Inflate, smooth, grab, flatten, pinch, scrape, twist, add layers and carve creases, with symmetry and dynamic detail |
 | **Animation** | Keys for objects, camera, bones, materials, light and focus; editable curves for all of them; sound you can trim, split and fade on the timeline; export as video with sound (`.mp4` or `.avi`), animated `.gif` or an image sequence |
 | **Video editing** | Images, videos, titles and plain colors over the scene: move, trim, split and stack them on the timeline; fades, slow zoom, four blend modes and background removal; keys for position, size, opacity and color, with curves |
 | **Compositing** | Nodes that change the whole image after it is computed: blur, glow, star rays, color balance, outlines, mosaic, lens distortion, grain, masks by color, shape, distance or object; any image, video or title as an ingredient; keys for every value; nine ready-made looks |
@@ -119,12 +130,13 @@ Most 3D software expects a powerful graphics card. Edilpir is designed for the c
 | **Materials** | Color, metal, roughness, glass, emission; images, relief, roughness and metal maps; nodes, with ready-made wood, marble, rust, brick, stone and leather; UV editor |
 | **Hair** | Up to 200,000 hairs per object, on all of it or on chosen faces; weight, clumps, curls, sway and wind, root and tip colors; brushes to comb, cut, lengthen and lift |
 | **Particles** | Fire, smoke, sparks, rain, snow, confetti or copies of any object; wind, swirl, bounce, collisions with still or moving objects, glow that lights the scene |
-| **Rendering** | Path tracing with area lights, a physically based sky and noise removal; depth of field, and image finish with exposure, contrast, glow and vignette |
+| **Rendering** | Path tracing with area lights, a physically based sky and noise removal that leaves sharp reflections alone; depth of field, and image finish with exposure, contrast, glow and vignette |
 | **Working view** | Four ways to see the scene: wireframe, solid, materials (sky, shadows, reflections, glass and relief while you move) and live render |
 | **Library** | 45 ready-made materials and basic shapes to drag onto the scene, plus your own materials, kept for every project |
 | **Hierarchies** | Groups and parents: children follow in position, rotation and size, and keep their own animation; a tree you rearrange by dragging |
 | **Play mode** | Press F5 and walk around your scene with physics running; a character that walks, climbs, swims and stands on cloth; coins, moving platforms, springboards, dangers, water and goals from a panel, without programming; export the game as one program |
-| **Scripts** | Write what an object does in C, Zig or assembly, in a code editor with colors, help and errors at their line; they run in a separate program, so a mistake never closes the editor |
+| **Behavior nodes** | 27 nodes to say when something happens and what the object does: chase, open, shoot, count, change color, win or start over; no compiler needed |
+| **Scripts** | Write what an object does in C, Zig, Fortran or assembly, in a code editor with colors, help and errors at their line; they run in a separate program, so a mistake never closes the editor |
 | **Never lose work** | An automatic copy while you work, offered back after an unexpected shutdown; a start screen with your last projects and eight ways to begin |
 | **Working comfort** | Undo history of 200 steps, search for any action with F3, exact values everywhere, exact steps with the magnet, four themes and adjustable interface size |
 
@@ -161,10 +173,10 @@ All figures were measured on a 2020 mid-range PC: Intel Core i5-10400 (6 cores),
 
 | Open scene | Editing | Live render on |
 |---|---:|---:|
-| Sample scene, 46,000 triangles | 41 MB | 104 MB |
-| 100,000 triangles | 47 MB | 114 MB |
-| 1 million triangles | 92 MB | 216 MB |
-| 4 million triangles | 213 MB | 528 MB |
+| Sample scene, 46,000 triangles | 41 MB | 110 MB |
+| 100,000 triangles | 47 MB | 121 MB |
+| 1 million triangles | 94 MB | 227 MB |
+| 4 million triangles | 215 MB | 547 MB |
 
 Physical memory (working set) of the real window at 1440×900, with a single object in the last three rows. Editing: 3 seconds after opening. Live render: 5 seconds after pressing V. The start screen uses 46 MB.
 
@@ -201,10 +213,12 @@ The undo history can add up to 512 MB in long sessions with large meshes, and a 
 | Start the program | About 0.1 s; 0.4 s the first time |
 | Open a project with 1 million triangles | 0.12 s |
 | Join two solids of 245,000 faces each | 0.16 s |
+| Reduce 1 million triangles to half, or to 1 % | 0.2 to 0.4 s |
+| Rebuild a mesh of 1 million triangles with 256 squares along its longest side | 0.2 s |
 | Open an `.obj` with 500,000 faces | 0.08 s |
 | Prepare 1 million triangles for rendering | 0.10 s |
 
-The renderer traces about 37 million light paths per second. Results vary by up to 15 % between runs.
+The renderer traces about 30 million light paths per second. Results vary by up to 15 % between runs.
 
 </details>
 
@@ -219,18 +233,12 @@ You can repeat the measurements on your computer with the [benchmarks](docs/GUID
 - Any 64-bit Intel or AMD processor. If it supports AVX2, Edilpir uses it automatically.
 - No graphics card.
 
-There is no installer yet, so you build it yourself. It takes two free compilers and a few minutes; [BUILDING.txt](docs/BUILDING.txt) says which ones and where to get them. Then:
+There is no installer yet, so you build it yourself: [BUILDING.txt](docs/BUILDING.txt) has the steps, and they take a few minutes. The result is a single file, `edilpir`, that you can keep anywhere.
+
+Open it with a double click, or with the path of a project or a model:
 
 ```
-git clone https://github.com/Brashkie/Edilpir.git
-cd Edilpir
-cargo run --release --bin edilpir
-```
-
-To open a project or a model directly, add its path:
-
-```
-cargo run --release --bin edilpir -- scene.edil
+edilpir scene.edil
 ```
 
 You can also drag projects, models, images, videos and sounds onto the window.
@@ -283,22 +291,16 @@ Version 0.2, in development. It already covers the whole path from an empty scen
 - [x] Opening AV1 videos, and interlaced ones from older cameras and TV
 - [x] Material view, library and themes
 - [x] Play mode, with a character that walks and swims, and exported games
-- [x] Scripts in C, Zig and assembly
-- [ ] Scripts in Fortran
-- [ ] Behaviors with nodes
+- [x] Scripts in C, Zig, Fortran and assembly
+- [x] Behaviors with nodes, without programming
 
 Known gaps are listed in [current limitations](docs/GUIDE.md#current-limitations). The full plan and the design decisions are in the [master document](docs/EDILPIR.md) (in Spanish).
 
 ## Development
 
-```
-cargo test --workspace
-cargo clippy --workspace --all-targets
-```
-
 Every push is built and tested on Windows and Linux. On Linux, the tests also open the real window on a virtual display and keep a screenshot of it.
 
-- [BUILDING.txt](docs/BUILDING.txt): what you need to build Edilpir, and the optional checking tools.
+- [BUILDING.txt](docs/BUILDING.txt): how to build and test Edilpir, and the optional checking tools.
 - [EDILPIR.md](docs/EDILPIR.md): design decisions and plan, in Spanish.
 
 ## License

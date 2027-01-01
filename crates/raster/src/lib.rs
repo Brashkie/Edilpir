@@ -577,4 +577,40 @@ mod tests {
         assert_eq!(render(&mesh(vec![[0, 1, 2], [3, 4, 5]]), &camera, 1, false).0, near_only);
         assert_eq!(render(&mesh(vec![[3, 4, 5], [0, 1, 2]]), &camera, 1, false).0, near_only);
     }
+
+    /// Rehacer solo los cuadros del mapa de sombras que toca lo que se mueve da la misma
+    /// imagen que hacerlo entero.
+    #[test]
+    fn moving_shadows_match_a_whole_map() {
+        let (block, ring) = (cube(0.5), torus(0.4, 0.15, 40, 20));
+        let world = World { sun_azimuth: 0.6, sun_elevation: 0.7, sun_strength: 3.0, sky_strength: 1.0, sky: 0, haze: 1.0, rest: [0.0; 3], lens: Default::default() };
+        let pool = Arc::new(Pool::new(4));
+        let mut kept = Renderer::new(pool.clone());
+        let eye = camera(vec3(0.0, 0.5, 9.0));
+        let shine = Shine { style: Style::Material, world: Some(world), pass: 0, creases: false };
+        let mut last = Image::new(1, 1);
+        for step in 0..24 {
+            let turn = step as f32 * 0.7;
+            let at = |mesh, x: f32, y: f32, z: f32| {
+                let mut i = instance(mesh);
+                i.transform.t = vec3(x, y, z);
+                i
+            };
+            let mut all: Vec<Instance> = (0..9).map(|i| at(&block, (i % 3) as f32 * 3.0 - 3.0, (i / 3) as f32 * 3.0 - 3.0, 0.0)).collect();
+            all.push(at(&ring, turn.cos() * 2.0, turn.sin() * 2.0, 0.4));
+            // Alguno aparece, otro desaparece, y a veces no cambia nada.
+            if step % 5 > 2 {
+                all.insert(4, at(&block, 1.0, turn.sin(), 0.4));
+            }
+            if step % 7 == 6 {
+                all.remove(0);
+            }
+            let (mut one, mut two) = (Image::new(333, 200), Image::new(333, 200));
+            kept.render_edited(&all, None, &eye, Options::default(), Some(&shine), &mut one);
+            Renderer::new(pool.clone()).render_edited(&all, None, &eye, Options::default(), Some(&shine), &mut two);
+            assert!(one.pixels() == two.pixels(), "paso {step}");
+            assert!(step == 0 || one.pixels() != last.pixels());
+            last = one;
+        }
+    }
 }

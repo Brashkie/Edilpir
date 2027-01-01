@@ -421,6 +421,8 @@ pub struct Object<'a> {
     pub script: List<'a, u8>,
     /// Los del material.
     pub nodes: List<'a, crate::shader::Node>,
+    /// Los de lo que hace al jugar.
+    pub acts: List<'a, crate::shader::Node>,
     /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.
     pub hair: List<'a, crate::hair::Hair>,
     pub scalp: List<'a, [f32; 3]>,

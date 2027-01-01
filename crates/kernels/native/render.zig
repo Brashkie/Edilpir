@@ -32,6 +32,8 @@ const max_bounces = 8;
 /// Con cristales, porque atravesar uno gasta dos.
 const max_glass_bounces = 12;
 const filter_passes = 5;
+/// Lo más que lleva cada juego de planos: la guía, cinco.
+const plane_count = 5;
 /// Los emisores con más triángulos no se muestrean directamente: solo iluminan cuando un
 /// rayo da con ellos.
 const max_lamp_triangles = 2_000_000;
@@ -497,10 +499,10 @@ const Render = struct {
         if (count == 0) return;
         if (r.shown.passes == 0) return @memset(out[0..count], 0);
         const gap = gapOf(count);
-        if (denoise) for (&r.planes) |*plane| if (plane.len < gap * 4) {
+        if (denoise) for (&r.planes) |*plane| if (plane.len < gap * plane_count) {
             a.free(plane.*);
             plane.* = &.{};
-            plane.* = must(a.alignedAlloc(f32, 64, gap * 4));
+            plane.* = must(a.alignedAlloc(f32, 64, gap * plane_count));
         };
         var f: Filtering = .{
             .render = r,
@@ -515,8 +517,7 @@ const Render = struct {
         if (denoise) {
             f.near = 1.0 / r.depth();
             f.run(.prepare);
-            // Con más muestras queda menos ruido, así que se filtra menos.
-            f.tolerance = 6.0 / @sqrt(@as(f32, @floatFromInt(r.shown.passes)));
+            f.tolerance = 3;
             for (0..filter_passes) |_| {
                 f.run(.filter);
                 std.mem.swap([*]f32, &f.from, &f.to);

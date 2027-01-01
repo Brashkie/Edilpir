@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const compose = @import("compose.zig");
+const behave = @import("behave.zig");
 const picture = @import("picture.zig");
 const shader = @import("shader.zig");
 const Hair = @import("hair.zig").Hair;
@@ -160,6 +161,8 @@ const Object = extern struct {
     script: List(u8) = .{},
     /// Los del material.
     nodes: List(shader.Node) = .{},
+    /// Los de lo que hace al jugar.
+    acts: List(behave.Node) = .{},
     /// Cómo es el pelo, si lo tiene, y entre qué puntos crece.
     hair: List(Hair) = .{},
     scalp: List([3]f32) = .{},
@@ -578,6 +581,16 @@ fn write(a: Allocator, p: *const Project) Allocator.Error![]u8 {
         try w.close();
     }
     if (for (objects) |o| {
+        if (o.acts.count > 0) break true;
+    } else false) {
+        try w.begin("HACE");
+        for (objects) |o| {
+            try w.put(@as(u32, @intCast(o.acts.count)));
+            try w.many(o.acts.slice());
+        }
+        try w.close();
+    }
+    if (for (objects) |o| {
         if (o.hair.count > 0) break true;
     } else false) {
         try w.begin("PELO");
@@ -935,12 +948,16 @@ fn read(a: Allocator, data: []const u8, p: *Project, report: *Report) Failure!vo
                 if (same != none and same >= i) return report.say("script no válido");
                 o.script = if (same == none) try r.text() else objects.items[same].script;
                 const s = o.script.slice();
-                if (s.len > 0 and std.mem.indexOfScalar(u8, "czs", s[0]) == null) return report.say("lenguaje de script desconocido");
+                if (s.len > 0 and std.mem.indexOfScalar(u8, "czsf", s[0]) == null) return report.say("lenguaje de script desconocido");
                 if (!std.unicode.utf8ValidateSlice(s)) return report.say("script con un texto no válido");
             },
             name("NODO") => for (objects.items) |*o| {
                 o.nodes = try r.copy(shader.Node, try r.u());
                 if (!shader.check(o.nodes.items, o.nodes.count)) return report.say("nodos de material no válidos");
+            },
+            name("HACE") => for (objects.items) |*o| {
+                o.acts = try r.copy(behave.Node, try r.u());
+                if (!behave.Node.check(o.acts.slice())) return report.say("comportamiento no válido");
             },
             name("PELO") => for (objects.items) |*o| {
                 const count = try r.u();
@@ -1109,6 +1126,7 @@ test "ida y vuelta, cortes y daños" {
         .role_values = .{ 3, 4 },
         .script = List(u8).from("cvoid al_empezar(Objeto yo) {}"),
         .nodes = List(shader.Node).from(&nodes),
+        .acts = List(behave.Node).from(&.{ .init(.key, 14, .{ 1, 2 }), .init(.points, 0, .{ 9, 2 }) }),
         .pins = List([3]f32).from(&.{ .{ 0, 0, 0 }, .{ 0, 1, 0 } }),
     };
     var other = base;
@@ -1157,7 +1175,7 @@ test "ida y vuelta, cortes y daños" {
 test "contenido absurdo con sumas correctas" {
     var random = std.Random.DefaultPrng.init(5);
     const r = random.random();
-    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLIPADRGUIONODOPELOPEINPARTCLONTEXTLENTSONISONCCLIPCLAVPENDCOMP";
+    const tags = "MALLPOLIUVS OBJSIMAGASPEMODIMAPAMAPSANIMCURVHUESPESOMUNDAIREFISIMOD2MOD3SOLIPADRGUIONODOHACEPELOPEINPARTCLONTEXTLENTSONISONCCLIPCLAVPENDCOMP";
     for (0..3000) |_| {
         var own = Arena.init(testing.allocator);
         defer own.deinit();

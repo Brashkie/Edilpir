@@ -112,7 +112,7 @@ fn layered(start: [3]F) F {
 }
 
 /// Ruido de gradientes (Perlin, 2002) en ocho puntos a la vez.
-fn noise(at: [3]F) F {
+pub fn noise(at: [3]F) F {
     var cell: [3]U = undefined;
     var part: [3]F = undefined;
     var ease: [3]F = undefined;

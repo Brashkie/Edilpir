@@ -1,4 +1,5 @@
-//! El panel de nodos: los del material de un objeto, o los de la composición.
+//! El panel de nodos: los del material de un objeto, los de la composición y los de lo que hace
+//! un objeto al jugar.
 //!
 //! Dibuja y cambia una copia de los nodos; quien llama la aplica con su historial. El
 //! estado del panel es de quien llama y coincide con el de `crates/app/src/editor/nodes.rs`.
@@ -6,6 +7,7 @@
 const std = @import("std");
 const shader = @import("shader.zig");
 const compose = @import("compose.zig");
+const behave = @import("behave.zig");
 const wiring = @import("wiring.zig");
 const interface = @import("ui.zig");
 const bars = @import("bars.zig");
@@ -36,7 +38,7 @@ const State = extern struct {
     /// Objeto que se está viendo, o `none`.
     seen: u32 = none,
     /// Qué lista se ve.
-    list: enum(u32) { material, compose } = .material,
+    list: enum(u32) { material, compose, play } = .material,
 };
 
 const Given = extern struct {
@@ -293,6 +295,111 @@ const Pictures = struct {
             .{ .blur, 0, .{ 26, 0 }, &.{ .{ 0, 0 }, .{ 1, 2 } }, &.{.{ 0, &.{1.6} }} },
             .{ .grade, 0, .{ 39, 0 }, &.{.{ 0, 3 }}, &.{.{ 0, &.{ 0.2, 0.1, 0.3 } }} },
             .{ .output, 0, .{ 52, 0 }, &.{.{ 0, 4 }}, &.{} },
+        } },
+    };
+};
+
+// ----------------------------------------------------------------- lo que hace al jugar
+
+const Behaviors = struct {
+    const Op = behave.Op;
+    const Node = behave.Node;
+    const kinds = behave.kinds;
+    const op_count = behave.op_count;
+    const about = "";
+    const keyed = false;
+    const ready = "Comportamientos hechos";
+    const empty = "Añade cuándo (Tecla, Tocarlo...) y después qué hace, o empieza por uno hecho";
+    const short = .{
+        .{ Op.start, "Empezar" },   .{ Op.touch, "Tocarlo" },  .{ Op.near, "Cerca" },       .{ Op.every, "Cada rato" },
+        .{ Op.smooth, "Despacio" }, .{ Op.vanish, "Ocultar" }, .{ Op.toggle, "Interrup." }, .{ Op.chase, "Perseguir" },
+    };
+
+    fn moves(_: Op) bool {
+        return false;
+    }
+
+    fn refers(_: Op) bool {
+        return false;
+    }
+
+    fn takesClips(_: Op) bool {
+        return false;
+    }
+
+    fn makes(op: Op) bool {
+        return behave.signals(op);
+    }
+
+    /// Lo añade, y si espera una señal lo conecta a la última que haya.
+    fn add(l: anytype, op: Op, at: F2) void {
+        if (l.count == wiring.most) return;
+        var new: Node = .init(op, 0, at);
+        const waits = behave.acts(op) or op == .wait or op == .toggle or op == .count;
+        if (waits) {
+            var i = l.count;
+            while (i > 0) {
+                i -= 1;
+                if (!behave.signals(l.nodes[i].op)) continue;
+                new.links[0] = @intCast(i);
+                // A su derecha, debajo de los que ya cuelgan de él.
+                var below: f32 = 0;
+                for (l.nodes[0..l.count]) |*n| below += @as(f32, @floatFromInt(@intFromBool(n.links[0] == i))) * 8;
+                new.at = .{ l.nodes[i].at[0] + wide + 3, l.nodes[i].at[1] + below };
+                break;
+            }
+        }
+        l.nodes[l.count] = new;
+        l.moves[l.count] = .{};
+        l.count += 1;
+        l.changed = true;
+    }
+
+    const recipes = [_]Recipe(Op){
+        .{ .name = "Moneda", .steps = &.{
+            .{ .turn, 0, .{ 0, 0 }, &.{}, &.{} },
+            .{ .touch, 0, .{ 0, 9 }, &.{}, &.{} },
+            .{ .points, 0, .{ 14, 0 }, &.{.{ 0, 1 }}, &.{} },
+            .{ .sound, 1, .{ 14, 6 }, &.{.{ 0, 1 }}, &.{} },
+            .{ .vanish, 2, .{ 14, 14 }, &.{.{ 0, 1 }}, &.{} },
+        } },
+        .{ .name = "Puerta", .steps = &.{
+            .{ .near, 0, .{ 0, 0 }, &.{}, &.{.{ 0, &.{3.5} }} },
+            .{ .math, 2, .{ 14, 0 }, &.{.{ 0, 0 }}, &.{.{ 1, &.{2.2} }} },
+            .{ .smooth, 0, .{ 28, 0 }, &.{.{ 0, 1 }}, &.{.{ 1, &.{3} }} },
+            .{ .place, 0, .{ 42, 0 }, &.{.{ 2, 2 }}, &.{} },
+        } },
+        .{ .name = "Enemigo", .steps = &.{
+            .{ .near, 1, .{ 0, 0 }, &.{}, &.{.{ 0, &.{9} }} },
+            .{ .chase, 0, .{ 14, 0 }, &.{.{ 0, 0 }}, &.{} },
+            .{ .touch, 0, .{ 0, 8 }, &.{}, &.{} },
+            .{ .say, 3, .{ 14, 8 }, &.{.{ 0, 2 }}, &.{} },
+            .{ .finish, 1, .{ 14, 15 }, &.{.{ 0, 2 }}, &.{} },
+        } },
+        .{ .name = "Ascensor", .steps = &.{
+            .{ .data, 0, .{ 0, 0 }, &.{}, &.{} },
+            .{ .math, 3, .{ 14, 0 }, &.{.{ 0, 0 }}, &.{.{ 1, &.{6} }} },
+            .{ .math, 6, .{ 28, 0 }, &.{.{ 1, 1 }}, &.{.{ 0, &.{1.5} }} },
+            .{ .math, 0, .{ 42, 0 }, &.{.{ 0, 2 }}, &.{.{ 1, &.{1.5} }} },
+            .{ .place, 0, .{ 56, 0 }, &.{.{ 2, 3 }}, &.{} },
+        } },
+        .{ .name = "Lámpara", .steps = &.{
+            .{ .near, 0, .{ 0, 0 }, &.{}, &.{.{ 0, &.{2.5} }} },
+            .{ .key, 1, .{ 0, 6 }, &.{}, &.{} },
+            .{ .logic, 0, .{ 14, 0 }, &.{ .{ 0, 0 }, .{ 1, 1 } }, &.{} },
+            .{ .toggle, 0, .{ 28, 0 }, &.{.{ 0, 2 }}, &.{} },
+            .{ .paint, 0, .{ 42, 0 }, &.{.{ 0, 3 }}, &.{.{ 0, &.{ 1, 0.75, 0.35, 5 } }} },
+        } },
+        .{ .name = "Disparar", .steps = &.{
+            .{ .key, 14, .{ 0, 0 }, &.{}, &.{} },
+            .{ .copy, 1, .{ 14, 0 }, &.{.{ 0, 0 }}, &.{} },
+            .{ .sound, 0, .{ 14, 6 }, &.{.{ 0, 1 }}, &.{} },
+            .{ .start, 2, .{ 0, 6 }, &.{}, &.{} },
+            .{ .vanish, 0, .{ 0, 11 }, &.{.{ 0, 3 }}, &.{} },
+            .{ .start, 1, .{ 30, 0 }, &.{}, &.{} },
+            .{ .move, 1, .{ 44, 0 }, &.{.{ 0, 5 }}, &.{.{ 0, &.{ 0, 0, 12 } }} },
+            .{ .wait, 0, .{ 44, 9 }, &.{.{ 0, 5 }}, &.{.{ 0, &.{2} }} },
+            .{ .vanish, 2, .{ 58, 9 }, &.{.{ 0, 7 }}, &.{} },
         } },
     };
 };
@@ -823,7 +930,7 @@ export fn edilpir_graph(u: *Ui, s: *State, g: *const Given, extra: *Extra, nodes
     u.next = .{ .scope = 1 << 47, .index = 0 };
     u.canvas.fill(g.r, interface.panel);
     var rows: bars.Rows = .{ .x = g.r.x + g.gap, .y = g.r.y + g.gap, .w = text * shelf_wide, .h = text + g.gap - 2, .step = text + g.gap, .gap = g.gap };
-    for (rows.split(2), [2][]const u8{ "Del material", "Composición" }, 0..) |r, name, i| {
+    for (rows.split(3), [3][]const u8{ "Del material", "De la imagen", "Al jugar" }, 0..) |r, name, i| {
         if (u.button(r, name, i == @intFromEnum(s.list)) and i != @intFromEnum(s.list)) {
             s.* = .{ .list = @enumFromInt(i) };
             // Los que han llegado son de la otra.
@@ -833,12 +940,13 @@ export fn edilpir_graph(u: *Ui, s: *State, g: *const Given, extra: *Extra, nodes
     if (g.object == none) {
         s.* = .{ .list = s.list };
         const x = g.r.x + text * (shelf_wide + 1) + g.gap * 2;
-        u.label(.{ .x = x, .y = g.r.y, .w = g.r.x + g.r.w - x, .h = g.r.h }, "Elige un objeto para ver los nodos de su material", interface.dim);
+        u.label(.{ .x = x, .y = g.r.y, .w = g.r.x + g.r.w - x, .h = g.r.h }, "Elige un objeto para ver sus nodos", interface.dim);
         return none;
     }
     return switch (s.list) {
         .material => Panel(Materials).run(u, s, g, extra, nodes, count),
         .compose => Panel(Pictures).run(u, s, g, extra, @ptrCast(nodes), count),
+        .play => Panel(Behaviors).run(u, s, g, extra, @ptrCast(nodes), count),
     };
 }
 
@@ -856,6 +964,18 @@ test "las recetas son válidas y cada nodo tiene su sitio" {
         shader.attach(&look, &nodes, count);
         try testing.expectEqual((@as(u64, 1) << @intCast(count - 1)) - 1, look.masks.shade | look.masks.relief);
     }
+    for (&Behaviors.recipes) |*recipe| {
+        var nodes: [wiring.most]behave.Node = undefined;
+        const count = Panel(Behaviors).cook(recipe, &nodes);
+        try testing.expect(behave.Node.check(nodes[0..count]));
+        // Cada uno hace algo, o lo usa otro.
+        for (nodes[0..count], 0..) |*node, i| {
+            const used = for (nodes[i + 1 .. count]) |*other| {
+                if (std.mem.indexOfScalar(u32, &other.links, @intCast(i)) != null) break true;
+            } else false;
+            try testing.expect(used or behave.acts(node.op));
+        }
+    }
     for (&Pictures.recipes) |*recipe| {
         var nodes: [wiring.most]compose.Node = undefined;
         const count = Panel(Pictures).cook(recipe, &nodes);
@@ -871,7 +991,7 @@ test "las recetas son válidas y cada nodo tiene su sitio" {
 test "conectar, añadir y quitar al azar deja siempre algo que se puede calcular" {
     var random = std.Random.DefaultPrng.init(8);
     const r = random.random();
-    inline for (.{ Materials, Pictures }) |L| {
+    inline for (.{ Materials, Pictures, Behaviors }) |L| {
         var nodes: [wiring.most]L.Node = undefined;
         var moves: [wiring.most]Track = @splat(.{});
         defer for (&moves) |*t| t.release();
@@ -887,7 +1007,7 @@ test "conectar, añadir y quitar al azar deja siempre algo que se puede calcular
             if (list.count == 0 or what < 2) {
                 L.add(&list, @enumFromInt(r.intRangeLessThan(u32, 1, L.op_count)), .{ 0, 0 });
             } else if (what == 2 and list.count > 1) {
-                list.remove(r.uintLessThan(usize, list.count - 1));
+                list.remove(r.uintLessThan(usize, list.count - @intFromBool(L != Behaviors)));
             } else {
                 list.link(r.uintLessThan(usize, list.count), r.uintLessThan(usize, list.count), r.uintLessThan(usize, 7));
             }

@@ -233,15 +233,67 @@ impl Simulation {
         }
     }
 
-    /// Lanza un cuerpo rígido, o lo lleva de golpe `there` metros más allá y lo para. Devuelve
-    /// si lo era.
-    pub fn kick(&mut self, id: ObjectId, speed: Vec3, there: Option<Vec3>) -> bool {
-        let mut any = false;
-        for part in self.parts.iter().filter(|p| p.id == id && p.copy.is_none() && p.kind.is_rigid()) {
-            self.world.kick(part.index, speed.to_array(), there.map(Vec3::to_array));
-            any = true;
+    /// El cuerpo rígido de un objeto, si lo es.
+    fn body(&self, id: ObjectId) -> Option<&Part> {
+        self.parts.iter().find(|p| p.id == id && p.copy.is_none() && p.kind.is_rigid())
+    }
+
+    /// Si a un objeto lo mueve la física entero.
+    pub fn leads(&self, id: ObjectId) -> bool {
+        self.body(id).is_some()
+    }
+
+    /// Lanza un cuerpo rígido. Devuelve si lo era.
+    pub fn kick(&mut self, id: ObjectId, speed: Vec3) -> bool {
+        let Some(index) = self.body(id).map(|p| p.index) else { return false };
+        self.world.kick(index, speed.to_array());
+        true
+    }
+
+    /// Le pone a un cuerpo rígido una velocidad y un giro en radianes por segundo, en los ejes
+    /// en los que se dé. Devuelve si lo era.
+    pub fn drive(&mut self, id: ObjectId, speed: [Option<f32>; 3], spin: [Option<f32>; 3]) -> bool {
+        let Some(index) = self.body(id).map(|p| p.index) else { return false };
+        self.world.drive(index, speed, spin);
+        true
+    }
+
+    /// Lleva de golpe un cuerpo rígido a otro sitio y lo para. La escala no cambia. Devuelve si
+    /// lo era.
+    pub fn seat(&mut self, id: ObjectId, to: &Transform) -> bool {
+        let Some(part) = self.parts.iter_mut().find(|p| p.id == id && p.copy.is_none() && p.kind.is_rigid()) else { return false };
+        let turn = Affine::rotation(to.rotation) * Affine::rotation(part.start.rotation).inverse().unwrap_or(Affine::IDENTITY);
+        let t = to.position - turn.vector(part.start.position);
+        part.turn = to.rotation;
+        let index = part.index;
+        self.world.seat(index, &[turn.x, turn.y, turn.z, t].map(Vec3::to_array));
+        true
+    }
+
+    /// Añade un objeto con todo en marcha, si es un cuerpo rígido o un obstáculo. Devuelve si
+    /// ahora participa.
+    pub fn join(&mut self, object: &Shared) -> bool {
+        let (kind, start) = (object.physics.kind, object.transform);
+        let fits = (kind.is_rigid() || kind == PhysicsKind::Wall) && !object.is_crowd();
+        if !fits || self.parts.len() >= MOST_COPIES * 2 {
+            return false;
         }
-        any
+        let Ok(Some(index)) = self.world.add(&object.physics, &set(&object.mesh, &start), object.mesh.triangles(), &[]) else { return false };
+        if kind == PhysicsKind::Wall {
+            // Su malla hace falta para moverlo.
+            self.scene.objects.push(object.clone());
+        }
+        self.parts.push(Part { id: object.id, index, kind, start, turn: start.rotation, led: false, copy: None });
+        true
+    }
+
+    /// Saca de la simulación los cuerpos rígidos y los obstáculos de unos objetos.
+    pub fn leave(&mut self, ids: &HashSet<ObjectId>) {
+        let world = &mut self.world;
+        self.parts.retain(|p| {
+            let goes = p.copy.is_none() && ids.contains(&p.id) && (p.kind.is_rigid() || p.kind == PhysicsKind::Wall);
+            !(goes && world.remove(p.index).is_ok())
+        });
     }
 
     /// Qué parte de alguien de pie está dentro de algún líquido, y a qué velocidad va.

@@ -10,13 +10,14 @@ typedef struct {
     float color[3], count;
     float albedo[3], depth;
     float normal[3], hits;
+    float square; /* suma de la luminosidad de cada muestra al cuadrado */
 } Pixel;
 
 /* Los datos intermedios van en 4 planos separados `plane` valores, para que
  * cada operación avance por memoria contigua y se vectorice.
  *   luz:  R, G, B, luminosidad. Sin el color de la superficie, para no
  *         emborronar texturas ni bordes.
- *   guía: normal X, Y, Z, profundidad. */
+ *   guía: normal X, Y, Z, profundidad y cuánto ruido queda en la luminosidad. */
 typedef long long Index;
 
 /* Con AVX2 los planos van en 16 bits: el límite es la memoria, y así pasa la mitad. Bastan
@@ -59,6 +60,13 @@ void EXPORT(edilpir_prepare)(const Pixel *in, Cell *restrict light, Cell *restri
         }
         light[3 * plane + i] = (Cell)luma(rgb);
         guide[3 * plane + i] = (Cell)min_f(p->depth * inv * near, brightest);
+        /* La desviación de la media, por lo que se apartan de ella las muestras. Con pocas no
+         * se sabe bien: cuenta también lo que es corriente. */
+        float all = luma(p->color) * inv, spread = max_f(p->square * inv - all * all, 0.0f) * inv;
+        float own[3] = {albedo_of(p, 0), albedo_of(p, 1), albedo_of(p, 2)};
+        float common = all * 0.7f * (1.0f + inv), sure = p->count / (p->count + 8.0f);
+        float noise = __builtin_sqrtf(spread * sure + common * common * inv * (1.0f - sure));
+        guide[4 * plane + i] = (Cell)min_f(noise / luma(own), brightest);
     }
 }
 
@@ -129,7 +137,31 @@ static inline void fetch(const Cell *restrict in, float *restrict out, Index pla
     }
 }
 
-/* Una pasada de filtro à-trous guiado por normal, profundidad y luminosidad. */
+/* La media de cada punto de un trozo de fila con los ocho que lo rodean, o la de sus
+ * cuadrados. Se suman primero las columnas, con una de más a cada lado. */
+static inline void average(const Cell *in, int width, int height, int x0, int y, int size,
+                           int squared, float *restrict out) {
+    float column[BLOCK + 2] = {0};
+    int x1 = x0 + size, top = y > 0 ? -1 : 0, bottom = y + 1 < height ? 1 : 0;
+    int left = x0 > 0 ? -1 : 0, right = x1 < width ? size + 1 : size;
+    for (int dy = top; dy <= bottom; dy++) {
+        const Cell *q = in + (Index)(y + dy) * width + x0;
+        if (squared) {
+            VECTORIZE for (int i = left; i < right; i++) column[i + 1] += (float)q[i] * (float)q[i];
+        } else {
+            VECTORIZE for (int i = left; i < right; i++) column[i + 1] += (float)q[i];
+        }
+    }
+    float share = 1.0f / ((float)(bottom - top + 1) * 3.0f);
+    VECTORIZE for (int i = 0; i < size; i++)
+        out[i] = (column[i] + column[i + 1] + column[i + 2]) * share;
+    /* En los bordes de la imagen falta una columna, o las dos. */
+    if (left == 0) out[0] *= width > 1 ? 1.5f : 3.0f;
+    if (right == size && width > 1) out[size - 1] *= size > 1 || x0 > 0 ? 1.5f : 1.0f;
+}
+
+/* Una pasada de filtro à-trous guiado por normal, profundidad y luminosidad. `tolerance` es
+ * cuántas veces el ruido que se espera se pueden apartar dos puntos y ser lo mismo. */
 void EXPORT(edilpir_filter)(const Cell *restrict in, const Cell *restrict guide,
                             Cell *restrict out, int width, int height, int plane_size,
                             int y0, int y1, int step, float tolerance) {
@@ -159,24 +191,17 @@ void EXPORT(edilpir_filter)(const Cell *restrict in, const Cell *restrict guide,
                       REACH + last + reach);
             }
 
-            /* Media de los vecinos: la referencia no depende de un píxel ruidoso. Se suman
-             * primero las columnas, con una de más a cada lado. */
-            float column[BLOCK + 2] = {0};
-            int top = y > 0 ? -1 : 0, bottom = y + 1 < height ? 1 : 0;
-            int left = x0 > 0 ? -1 : 0, right = x1 < width ? size + 1 : size;
-            for (int dy = top; dy <= bottom; dy++) {
-                const Cell *q = in + 3 * plane + at + (Index)dy * width;
-                VECTORIZE for (int i = left; i < right; i++) column[i + 1] += (float)q[i];
-            }
-            float share = 1.0f / ((float)(bottom - top + 1) * 3.0f);
-            VECTORIZE for (int i = 0; i < size; i++)
-                center[0][i] = (column[i] + column[i + 1] + column[i + 2]) * share;
-            /* En los bordes de la imagen falta una columna, o las dos. */
-            if (left == 0) center[0][0] *= width > 1 ? 1.5f : 3.0f;
-            if (right == size && width > 1) center[0][size - 1] *= size > 1 || x0 > 0 ? 1.5f : 1.0f;
+            /* Media de los vecinos: la referencia no depende de un píxel ruidoso. Lo mismo
+             * con el ruido que se espera. */
+            average(in + 3 * plane, width, height, x0, y, size, 0, center[0]);
+            average(guide + 4 * plane, width, height, x0, y, size, 1, center[1]);
             const float *here = rows[2] + REACH, *depth = here + 7 * STRIDE;
+            const float *own = here + 3 * STRIDE;
             VECTORIZE for (int i = 0; i < size; i++) {
-                center[1][i] = 0.125f / (tolerance * center[0][i] + 1e-3f);
+                /* Más lejos de su valor de lo que explica el ruido, no es ruido. */
+                float noise = __builtin_sqrtf(center[1][i]), most = tolerance * 0.3f * noise;
+                center[0][i] = own[i] + max_f(-most, min_f(most, center[0][i] - own[i]));
+                center[1][i] = 0.125f / (tolerance * noise + 1e-3f);
                 center[2][i] = 0.125f / max_f(depth[i] * 0.01f * (float)step, 1e-20f);
             }
             for (int c = 0; c < 3; c++)

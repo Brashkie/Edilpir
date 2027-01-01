@@ -648,6 +648,91 @@ fn clones(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
     }
 }
 
+/// Añade una forma cualquiera y le cambia la malla: la reduce, la rehace o le tiende puentes.
+fn rebuild(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    if size.0 < 400 || editor.document.scene.objects.len() > 60 {
+        return;
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    const SHAPES: [&str; 8] = ["capsula", "tubo hueco", "muelle", "engranaje", "escalera", "terreno", "cubo", "toro"];
+    editor.event(Event::Key(Key::F3, Modifiers::default()));
+    SHAPES[r.next(8) as usize].chars().for_each(|c| drop(editor.event(Event::Text(c))));
+    editor.event(Event::Key(Key::Enter, Modifiers::default()));
+    // Alta, para que se vea la página entera.
+    let tall = (size.0.max(700), 2200);
+    control(editor, tall, "Modificadores", 0, (0, 0));
+    for _ in 0..r.next(4) {
+        control(editor, tall, ["Dejar %", "Cuadros"][r.next(2) as usize], 0, (r.next(160) as i32 - 120, 0));
+        control(editor, tall, ["Reducir", "Malla nueva"][r.next(2) as usize], 0, (0, 0));
+    }
+    // Dos caras al azar, o unas aristas, y un puente entre ellas.
+    editor.event(Event::Key(Key::Tab, Modifiers::default()));
+    key(editor, ['2', '3', '3'][r.next(3) as usize]);
+    for _ in 0..1 + r.next(4) {
+        let (x, y) = (r.next(size.0) as i32, r.next(size.1) as i32);
+        let modifiers = Modifiers { ctrl: false, shift: true };
+        editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
+        editor.event(Event::MouseUp { button: Button::Left, x, y });
+    }
+    key(editor, 'J');
+    editor.draw(size.0 as usize, size.1 as usize, 1.0);
+    elements(editor, r, size);
+}
+
+/// Elige por bucles, mueve con influencia, relaja, gira y separa; al salir, deja caer y ciñe.
+fn elements(editor: &mut Editor, r: &mut Random, size: (u32, u32)) {
+    for _ in 0..r.next(14) {
+        let (x, y) = (r.next(size.0) as i32, r.next(size.1) as i32);
+        let modifiers = Modifiers { ctrl: r.next(2) == 0, shift: r.next(3) == 0 };
+        match r.next(8) {
+            0..=1 => for _ in 0..2 {
+                editor.event(Event::MouseDown { button: Button::Left, x, y, modifiers });
+                editor.event(Event::MouseUp { button: Button::Left, x, y });
+            },
+            2..=3 => {
+                let letter = ['+', '-', 'L', 'I'][r.next(4) as usize];
+                editor.event(Event::Key(Key::Char(letter), Modifiers { ctrl: true, shift: false }));
+            }
+            4 => {
+                key(editor, ['O', 'O', '1', '2', '3'][r.next(5) as usize]);
+                key(editor, ['G', 'R', 'S'][r.next(3) as usize]);
+                for _ in 0..r.next(4) {
+                    editor.event(Event::MouseMove { x: r.next(size.0) as i32, y: r.next(size.1) as i32, modifiers });
+                    editor.event(Event::Wheel(r.next(21) as f32 - 10.0, Modifiers::default()));
+                }
+                editor.event(Event::Key([Key::Enter, Key::Escape][r.next(2) as usize], Modifiers::default()));
+            }
+            5 => key(editor, 'T'),
+            6 => {
+                let word = ["dar la vuelta", "caras hacia", "anillo", "bucle"][r.next(4) as usize];
+                editor.event(Event::Key(Key::F3, Modifiers::default()));
+                word.chars().for_each(|c| drop(editor.event(Event::Text(c))));
+                editor.event(Event::Key(Key::Enter, Modifiers::default()));
+            }
+            _ => key(editor, 'P'),
+        }
+        if r.next(3) == 0 {
+            editor.draw(size.0 as usize, size.1 as usize, 1.0);
+        }
+    }
+    for _ in 0..3 {
+        editor.event(Event::Key(Key::Escape, Modifiers::default()));
+    }
+    editor.event(Event::Key(Key::Tab, Modifiers::default()));
+    if r.next(2) == 0 {
+        key(editor, 'A');
+    }
+    if r.next(3) == 0 {
+        editor.event(Event::Key(Key::F3, Modifiers::default()));
+        "cenir".chars().for_each(|c| drop(editor.event(Event::Text(c))));
+        editor.event(Event::Key(Key::Enter, Modifiers::default()));
+    }
+    editor.event(Event::Key(Key::End, Modifiers::default()));
+    editor.draw(size.0 as usize, size.1 as usize, 1.0);
+}
+
 /// Pone un script de ejemplo en un objeto y lo edita sin ton ni son. Al acabar lo quita: lo
 /// que sale no se compila.
 fn code(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
@@ -660,7 +745,7 @@ fn code(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
         editor.event(Event::Key(Key::Escape, Modifiers::default()));
     }
     editor.document.select_all([id]);
-    editor.write_script(r.next(5) * 4 + r.next(3));
+    editor.write_script(r.next(5) * 4 + r.next(4));
     let keys = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Enter, Key::Tab, Key::Backspace, Key::Delete];
     for _ in 0..20 + r.next(200) {
         let modifiers = Modifiers { ctrl: r.next(5) == 0, shift: r.next(3) == 0 };
@@ -744,8 +829,10 @@ fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     if edilpir_ui::spot("Quitar todos los nodos", 0).is_none() {
         control(editor, size, "Nodos del material", 0, (0, 0));
     }
-    if r.next(2) == 0 {
-        return composition(editor, r, size);
+    match r.next(3) {
+        0 => return composition(editor, r, size),
+        1 => return behavior(editor, r, size),
+        _ => {}
     }
     control(editor, size, "Del material", 0, (0, 0));
     const NAMES: [&str; 18] = [
@@ -766,9 +853,36 @@ fn materials(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
     used
 }
 
+/// Lo que hace al jugar, al azar. Se queda en el objeto para cuando se juegue.
+fn behavior(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
+    let tab = (0..3).find(|&n| {
+        control(editor, size, "Al jugar", n, (0, 0));
+        edilpir_ui::spot("Interrup.", 0).is_some()
+    });
+    if tab.is_none() {
+        return false;
+    }
+    const NAMES: [&str; 35] = [
+        "Empezar", "Tecla", "Tocarlo", "Cerca", "Cada rato", "Esperar", "Interrup.", "Juntar", "Comparar", "Dato", "Azar", "Contar", "Cuenta", "Despacio", "Mover", "Girar", "Colocar",
+        "Perseguir", "Tamaño", "Color", "Ocultar", "Empujar", "Copiar", "Puntos", "Mensaje", "Sonido", "Partida", "Moneda", "Puerta", "Enemigo", "Ascensor", "Lámpara", "Disparar",
+        "Quitar nodo", "Quitar todos los nodos",
+    ];
+    const ENTRIES: [&str; 10] = ["Cuándo", "Una", "Otra", "Uno", "Otro", "X", "Y", "Veces", "Hasta", "Metros"];
+    let mut used = false;
+    for _ in 0..3 + r.next(12) {
+        used |= control(editor, size, NAMES[r.next(35) as usize], 0, (0, 0));
+        let kind = ["Tecla", "Dato", "Cuenta", "Cada cierto tiempo", "Interruptor", "Mover"][r.next(6) as usize];
+        let spots = [format!("Sale {kind}"), format!("Entra {}", ENTRIES[r.next(10) as usize])];
+        if let [Some(a), Some(b)] = spots.map(|name| edilpir_ui::spot(&name, r.next(3) as usize)) {
+            control(editor, size, &format!("Sale {kind}"), 0, (b.x - a.x, b.y - a.y));
+        }
+    }
+    used
+}
+
 /// La composición al azar, como `materials`.
 fn composition(editor: &mut Editor, r: &mut Random, size: (u32, u32)) -> bool {
-    control(editor, size, "Composición", 0, (0, 0));
+    control(editor, size, "De la imagen", 0, (0, 0));
     const NAMES: [&str; 37] = [
         "Montaje", "Un objeto", "Máscara", "Clave del nodo", "Clave anterior", "Clave siguiente", "Elegir...", "Usar el elegido", "Escena", "Distancia", "Color", "Forma", "Tono", "Luces", "Degradado", "Mezclar", "Cuenta", "Buscar", "Planos", "Grano",
         "Desenfocar", "Resplandor", "Contornos", "Mosaico", "Lente", "Mover", "Cine", "Sueño", "Niebla", "Cómic", "Noche",
@@ -978,6 +1092,9 @@ fn chaos(limit: Duration, seed: u64) {
             if r.next(120) == 0 {
                 broken += breaking(&mut editor, &mut r, size) as u64;
             }
+            if r.next(100) == 0 {
+                rebuild(&mut editor, &mut r, size);
+            }
             // El panel ocupa poco: así también se prueban sus páginas.
             if r.next(25) == 0 {
                 used += any_control(&mut editor, &mut r, size) as u64;
@@ -1004,12 +1121,18 @@ fn chaos(limit: Duration, seed: u64) {
             let valid = [t.position, t.rotation].iter().chain(points).all(|v| v.is_finite());
             assert!(valid, "semilla {seed}, evento {events}: la física ha roto {}", o.name);
         }
+        // Las claves de un hijo son respecto a su padre: aquí, ya en el mundo.
+        let world = editor.document.scene.loose();
         for o in &editor.document.scene.objects {
             let t = o.transform;
             let valid = [t.position, t.rotation, t.scale].iter().all(|v| v.is_finite());
             assert!(valid, "semilla {seed}, evento {events}: {} tiene {t:?}", o.name);
-            if let Some(values) = o.motion.at(editor.document.frame()) {
-                let same = values == t.to_values();
+            if o.motion.at(editor.document.frame()).is_some()
+                && let Some(values) = world.get(o.id).and_then(|w| w.motion.at(editor.document.frame()))
+            {
+                let near = |(a, b): (&f32, &f32)| (a - b).abs() <= 1e-4 * (1.0 + b.abs());
+                // Con padres, los ángulos pueden ser otros para el mismo giro.
+                let same = if o.parent().is_none() { values == t.to_values() } else { values[..3].iter().zip(&t.to_values()[..3]).all(near) };
                 assert!(same, "semilla {seed}, evento {events}: {} no está donde dice su animación", o.name);
             }
             let ordered = o.bones().iter().enumerate().all(|(i, b)| b.parent().is_none_or(|p| p < i) && b.turn.is_finite());
@@ -1118,6 +1241,7 @@ fn damaged_files(limit: Duration, seed: u64) {
     let mut end = node(0, u32::MAX);
     end.links[0] = 0;
     cloth.set_nodes(&[node(4, u32::MAX), end]).expect("nodos");
+    cloth.set_acts(&[node(2, u32::MAX), Node { links: [0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], ..node(24, 0) }]).expect("comportamiento");
     let hair = cloth.fitting_hair();
     cloth.set_hair(Some(Hair { count: 300, ..hair }));
     cloth.set_scalp(&base.positions()[..20]);

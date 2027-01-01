@@ -115,6 +115,8 @@ pub const change = [_]Command{
     .{ .name = "Preferencias...", .icon = .gear, .order = .settings, .keys = "Ctrl ," },
 };
 
+/// En la barra de herramientas solo caben las primeras.
+pub const common = add[0..12];
 pub const add = [_]Command{
     .{ .name = "Cubo", .icon = .cube, .order = .shape, .value = 0 },
     .{ .name = "Esfera", .icon = .sphere, .order = .shape, .value = 1 },
@@ -128,6 +130,13 @@ pub const add = [_]Command{
     .{ .name = "Cinta", .icon = .curve, .order = .add_curve, .value = 1 },
     .{ .name = "Torno", .icon = .vase, .order = .add_curve, .value = 2 },
     .{ .name = "Perfil con grosor", .icon = .star, .order = .add_curve, .value = 3 },
+    line,
+    .{ .name = "Cápsula", .icon = .capsule, .order = .shape, .value = 6 },
+    .{ .name = "Tubo hueco", .icon = .tube, .order = .shape, .value = 7 },
+    .{ .name = "Muelle", .icon = .spring, .order = .shape, .value = 8 },
+    .{ .name = "Engranaje", .icon = .gear, .order = .shape, .value = 9 },
+    .{ .name = "Escalera", .icon = .stairs, .order = .shape, .value = 10 },
+    .{ .name = "Terreno", .icon = .terrain, .order = .shape, .value = 11 },
 };
 
 pub const transforms = [_]Command{
@@ -149,8 +158,12 @@ const on_objects = transforms ++ [_]Command{
     line,
     on_whole[0],
     on_whole[1],
+    .{ .name = "Reducir triángulos a la mitad", .icon = .reduce, .order = .reduce, .value = 50 },
+    .{ .name = "Rehacer malla", .icon = .remesh, .order = .remesh, .value = 64 },
     .{ .name = "Aplicar escala", .icon = .scale, .order = .apply_scale, .keys = "Ctrl A" },
     .{ .name = "Poner clave", .icon = .key, .order = .insert_key, .keys = "I" },
+    .{ .name = "Dejar caer", .icon = .drop, .order = .drop, .keys = "Fin" },
+    .{ .name = "Ceñir al último elegido", .icon = .fit, .order = .fit },
     line,
     .{ .name = "Agrupar", .icon = .folder, .order = .group, .keys = "Ctrl G" },
     .{ .name = "Colgar del último", .icon = .nodes, .order = .adopt, .value = bars.none, .keys = "Ctrl P" },
@@ -187,11 +200,31 @@ pub const modeling = [_]Command{
     key("Cuchillo", .knife, 'L', "L"),
     key("Crear cara", .face, 'F', "F"),
     key("Fusionar", .merge, 'M', "M"),
+    key("Tender puente", .bridge, 'J', "J"),
 };
-const on_mesh = transforms ++ [_]Command{line} ++ modeling ++ [_]Command{
+/// En el orden de `reach.How`.
+pub const spreading = [_]Command{
+    .{ .name = "Crecer", .icon = .grow, .order = .spread, .value = 0, .keys = "Ctrl +" },
+    .{ .name = "Encoger", .icon = .shrink, .order = .spread, .value = 1, .keys = "Ctrl -" },
+    .{ .name = "Pieza entera", .icon = .linked, .order = .spread, .value = 2, .keys = "Ctrl L" },
+    .{ .name = "Invertir", .icon = .invert, .order = .spread, .value = 3, .keys = "Ctrl I" },
+    .{ .name = "Bucle", .icon = .loop, .order = .spread, .value = 4, .keys = "Doble clic" },
+    .{ .name = "Anillo", .icon = .ring_, .order = .spread, .value = 5, .keys = "Ctrl doble clic" },
+};
+/// Arreglos de la malla.
+pub const mending = [_]Command{
+    .{ .name = "Relajar", .icon = .relax, .order = .relax, .keys = "T" },
+    .{ .name = "Dar la vuelta", .icon = .flip, .order = .flip },
+    .{ .name = "Caras hacia fuera", .icon = .outward, .order = .outward },
+    .{ .name = "Separar", .icon = .separate, .order = .separate, .keys = "P" },
+};
+pub const soft: Command = .{ .name = "Influencia suave", .icon = .soft, .order = .soft, .keys = "O" };
+
+const on_mesh = transforms ++ [_]Command{ soft, line } ++ modeling ++ [_]Command{line} ++ mending ++ [_]Command{
     line,
     key("Todo o nada", .all, 'A', "A"),
     box,
+} ++ spreading ++ [_]Command{
     line,
     key("Borrar", .trash, interface.delete, "X"),
 };
@@ -210,9 +243,12 @@ pub const brushes = [_]Command{
     .{ .name = "Pellizcar", .icon = .pinch, .order = .brush, .value = 4, .keys = "5" },
     .{ .name = "Capas", .icon = .layer, .order = .brush, .value = 5, .keys = "6" },
     .{ .name = "Surco", .icon = .crease, .order = .brush, .value = 6, .keys = "7" },
+    .{ .name = "Raspar", .icon = .scrape, .order = .brush, .value = 7, .keys = "8" },
+    .{ .name = "Torcer", .icon = .twist, .order = .brush, .value = 8, .keys = "9" },
 };
 pub const details = [_]Command{
     .{ .name = "Más detalle", .icon = .grid, .order = .subdivide },
+    .{ .name = "Rehacer malla", .icon = .remesh, .order = .remesh, .value = 128 },
     .{ .name = "Detalle dinámico", .icon = .spark, .order = .dynamic, .keys = "D" },
 };
 /// En el orden de `comb.Kind`.
@@ -307,7 +343,7 @@ const around_whole = [_]Command{
     .{ .name = "Ocultar", .icon = .eye_off, .order = .hide, .keys = "Mayús H" },
 };
 const around_mesh = [_]Command{ modeling[0], modeling[1], modeling[2], modeling[3], elements[2], elements[1], elements[0], modeling[4] };
-const around_clay = brushes ++ [_]Command{details[1]};
+const around_clay = brushes[0..7].* ++ [_]Command{details[1]};
 const around_pose = tasks ++ posing;
 const around_bones = tasks ++ building;
 const around_weights = tasks ++ painting;
@@ -375,6 +411,7 @@ pub fn isOn(c: Command, g: *const Given) bool {
         .shelf => g.shelf,
         .code => g.code,
         .magnet => g.magnet,
+        .soft => g.soft,
         .timeline => g.timeline,
         .nodes => g.nodes == c.value + 1,
         .box => g.boxing,

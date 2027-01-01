@@ -80,6 +80,7 @@ type
     procedure ReadWeights(var R: TReader);
     procedure ReadPhysics(var R: TReader);
     procedure ReadNodes(var R: TReader);
+    procedure ReadActs(var R: TReader);
     procedure ReadHair(var R: TReader);
     procedure ReadComb(var R: TReader);
     procedure ReadSwarm(var R: TReader);
@@ -497,7 +498,7 @@ begin
 end;
 
 { Cada nodo usa solo los anteriores, y el último, y solo él, es el resultado. }
-function ReadGraph(var R: TReader; const Plugs, Modes: array of Integer; const What: string): LongWord;
+function ReadGraph(var R: TReader; const Plugs, Modes: array of Integer; const What: string; Ends: Boolean = True): LongWord;
 var
   J, K: Integer;
   Count, Op, From: LongWord;
@@ -508,7 +509,7 @@ begin
   for J := 1 to Count do
   begin
     Op := R.Whole;
-    if (Op > High(Plugs)) or ((Op = 0) <> (J = Count)) then Bad(What);
+    if (Op > High(Plugs)) or ((Op = 0) <> (Ends and (J = Count))) then Bad(What);
     if R.Whole >= Modes[Op] then Bad(What);
     for K := 0 to 5 do
     begin
@@ -528,6 +529,17 @@ var
   I: Integer;
 begin
   for I := 0 to High(Objects) do ReadGraph(R, Plugs, Modes, 'nodos de material no válidos');
+end;
+
+{ Lo que hace al jugar. No acaba en un resultado. }
+procedure TChecker.ReadActs(var R: TReader);
+const
+  Plugs: array[0..27] of Integer = (0, 0, 0, 0, 1, 1, 3, 1, 3, 3, 0, 7, 7, 3, 3, 15, 15, 15, 3, 3, 5, 1, 15, 1, 3, 3, 7, 1);
+  Modes: array[0..27] of Integer = (1, 3, 15, 1, 3, 1, 1, 2, 3, 3, 7, 1, 1, 7, 1, 2, 1, 3, 3, 1, 1, 3, 2, 2, 1, 5, 4, 2);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Objects) do ReadGraph(R, Plugs, Modes, 'comportamiento no válido', False);
 end;
 
 { Los que cambian la imagen entera. }
@@ -744,7 +756,7 @@ begin
     'PAPL':
       for I := 0 to High(Objects) do
       begin
-        if R.Whole > 7 then Bad('papel desconocido');
+        if R.Whole > 8 then Bad('papel desconocido');
         if R.Whole > 2 then Bad('eje que no existe');
         R.Numbers(2);
       end;
@@ -759,9 +771,10 @@ begin
           Continue;
         end;
         Script := R.Text;
-        if (Script <> '') and not (Script[1] in ['c', 'z', 's']) then Bad('lenguaje de script desconocido');
+        if (Script <> '') and not (Script[1] in ['c', 'z', 's', 'f']) then Bad('lenguaje de script desconocido');
       end;
     'NODO': ReadNodes(R);
+    'HACE': ReadActs(R);
     'COMP': ReadComposition(R);
     'COMC': for K := 1 to Steps do Track(R, 12);
     'PELO': ReadHair(R);

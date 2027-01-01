@@ -28,8 +28,8 @@ pub const Input = struct {
 pub const Kind = struct { name: []const u8, modes: []const []const u8 = &.{}, inputs: []const Input = &.{} };
 
 /// Un paso del cálculo. Da tres números. Lo que recibe va antes que él en la lista, y el
-/// último es el resultado. Debe coincidir con `Node` en `src/shader.rs`.
-pub fn Node(comptime Op: type, comptime kinds: []const Kind) type {
+/// último es el resultado, si `ends`. Debe coincidir con `Node` en `src/shader.rs`.
+pub fn Node(comptime Op: type, comptime kinds: []const Kind, comptime ends: bool) type {
     return extern struct {
         op: Op,
         mode: u32 = 0,
@@ -60,7 +60,7 @@ pub fn Node(comptime Op: type, comptime kinds: []const Kind) type {
             if (nodes.len == 0) return true;
             if (nodes.len > most) return false;
             for (nodes, 0..) |*node, i| {
-                if (@intFromEnum(node.op) >= kinds.len or (node.op == .output) != (i + 1 == nodes.len)) return false;
+                if (@intFromEnum(node.op) >= kinds.len or (node.op == .output) != (ends and i + 1 == nodes.len)) return false;
                 const kind = &kinds[@intFromEnum(node.op)];
                 if (node.mode >= @max(kind.modes.len, 1)) return false;
                 for (node.links, 0..) |from, k| if (from != none and (from >= i or k >= kind.inputs.len or kind.inputs[k].fixed)) return false;

@@ -126,7 +126,7 @@ fn share(mirror: bool, center: V, radius: f32) f32 {
 }
 
 /// El orden es el de los botones (`menus.brushes`).
-const Kind = enum(u32) { inflate, smooth, grab, flatten, pinch, layer, crease, _ };
+const Kind = enum(u32) { inflate, smooth, grab, flatten, pinch, layer, crease, scrape, twist, _ };
 
 /// Vértice que se arrastra: dónde estaba, y cuánto le toca de cada lado.
 const Held = struct { vertex: u32, from: P, parts: F2 };
@@ -239,6 +239,8 @@ pub const Stroke = struct {
             .pinch => .{ .pinch, 0.25 * s.sign },
             .layer => .{ .layer, 0.5 * s.sign },
             .crease => .{ .crease, 0.2 * s.sign },
+            .scrape => .{ .scrape, 0.8 * s.sign },
+            .twist => .{ .twist, 0.3 * s.sign },
             else => return 0,
         };
         return clay.apply(&.{ .center = hit.center, .normal = hit.normal, .radius = hit.radius, .kind = way[0], .strength = way[1] * strength }) catch 0;

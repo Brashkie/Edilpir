@@ -8,12 +8,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const HEADER: &str = include_str!("../scripts/edilpir.h");
 const BINDINGS: &str = include_str!("../scripts/edilpir.zig");
+const MODULE: &str = include_str!("../scripts/edilpir.f90");
 const MOTOR: &str = include_str!("../scripts/motor.c");
+/// Lo que le falta al enlazador para las funciones propias de Fortran.
+const SUPPORT: &str = include_str!("../scripts/apoyo.c");
 
 /// Lo que se espera por una respuesta. El propio programa avisa antes, a los dos segundos.
 const PATIENCE: Duration = Duration::from_secs(6);
@@ -92,7 +95,7 @@ pub fn mark(parts: &[&str]) -> u64 {
 }
 
 fn own_mark((tongue, text): &Source) -> u64 {
-    mark(&[tongue.suffix(), text, HEADER, BINDINGS])
+    mark(&[tongue.suffix(), text, HEADER, BINDINGS, MODULE])
 }
 
 /// El compilador: el que diga `EDILPIR_ZIG`, el del sistema o el de sus carpetas de siempre.
@@ -106,6 +109,35 @@ fn compiler() -> Result<PathBuf, String> {
     places.extend(["/usr/local/zig/zig", "/opt/zig/zig", "/snap/bin/zig"].map(PathBuf::from));
     let found = places.into_iter().find(|p| p.is_file());
     found.ok_or_else(|| "Para ejecutar scripts hace falta Zig 0.14, que también compila C: descárgalo de ziglang.org y ponlo en el PATH".into())
+}
+
+/// El de Fortran: el que diga `EDILPIR_FORTRAN`, el del sistema o el de sus carpetas de siempre.
+/// Tiene que ser de 64 bits, y en los ordenadores suele quedar alguno viejo de 32.
+fn fortran() -> Result<PathBuf, String> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return Ok(found.clone());
+    }
+    let name = if cfg!(windows) { "gfortran.exe" } else { "gfortran" };
+    let mut places: Vec<PathBuf> = std::env::var_os("EDILPIR_FORTRAN").map(PathBuf::from).into_iter().collect();
+    if cfg!(windows) {
+        for root in ["C:/msys64", "C:/tools/msys64"] {
+            places.extend(["ucrt64", "mingw64"].map(|p| Path::new(root).join(p).join("bin").join(name)));
+        }
+        places.extend(["C:/w64devkit/bin", "C:/mingw64/bin"].map(|p| Path::new(p).join(name)));
+        places.extend(std::env::var_os("USERPROFILE").map(|home| Path::new(&home).join("scoop/apps/gcc/current/bin").join(name)));
+    }
+    places.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).map(|p| p.join(name)));
+    let fits = |p: &PathBuf| p.is_file() && ask(p, "-dumpmachine").is_some_and(|m| m.starts_with("x86_64") || m.starts_with("aarch64"));
+    let found = places.into_iter().find(fits);
+    let found = found.ok_or("Para los scripts en Fortran hace falta gfortran de 64 bits: en Windows, el paquete mingw-w64-ucrt-x86_64-gcc-fortran de MSYS2")?;
+    Ok(FOUND.get_or_init(|| found).clone())
+}
+
+/// Lo que contesta un compilador a una pregunta.
+fn ask(program: &Path, question: &str) -> Option<String> {
+    let done = quiet(program).arg(question).stdin(Stdio::null()).output().ok()?;
+    done.status.success().then(|| String::from_utf8_lossy(&done.stdout).trim().to_owned())
 }
 
 /// Si hay con qué compilar.
@@ -122,6 +154,13 @@ fn quiet(program: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         // Sin ventana de consola.
         command.creation_flags(0x0800_0000);
+    }
+    // Un compilador que no está en el PATH no encuentra sus propias piezas.
+    if let Some(own) = program.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::iter::once(own.to_path_buf()).chain(std::env::split_paths(&rest))) {
+            command.env("PATH", path);
+        }
     }
     command
 }
@@ -167,17 +206,38 @@ impl Shop {
         // Dos a la vez no se pisan: cada uno hace el suyo y lo pone en su sitio al acabar.
         let suffix = path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
         let part = format!("a{}-{:x}{suffix}", std::process::id(), mark(&[out, &format!("{:?}", std::thread::current().id())]));
-        let zig = args[0] == "build-obj";
-        let into = if zig { format!("-femit-bin={part}") } else { format!("-o{part}") };
-        let mut command = quiet(&self.zig);
+        // Los de Fortran empiezan por lo que se le pide; los de Zig, por la orden.
+        let program = if args[0].starts_with('-') { &fortran()? } else { &self.zig };
+        let into = if args[0] == "build-obj" { format!("-femit-bin={part}") } else { format!("-o{part}") };
+        let mut command = quiet(program);
         command.args(args).arg(into).current_dir(&self.folder).env("ZIG_LOCAL_CACHE_DIR", self.folder.join("cache"));
-        let done = command.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", self.zig.display()))?;
+        let done = command.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", program.display()))?;
         let part = self.folder.join(part);
         if done.status.success() && part.is_file() {
             return fs::rename(&part, &path).or_else(|e| if path.is_file() { Ok(()) } else { Err(e.to_string()) });
         }
         let _ = fs::remove_file(part);
         Err(String::from_utf8_lossy(&done.stderr).into_owned())
+    }
+
+    /// El módulo `edilpir` de Fortran, hecho con el compilador que hay: la carpeta en la que
+    /// está y su objeto.
+    fn module(&self) -> Result<String, String> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let compiler = fortran()?;
+        let name = format!("f{:016x}", mark(&[MODULE, &compiler.to_string_lossy(), &ask(&compiler, "-dumpversion").unwrap_or_default()]));
+        let place = self.folder.join(&name);
+        if !place.join("edilpir.mod").is_file() {
+            // Entera de una vez, por si otro Edilpir la hace también.
+            let own = format!("{name}-{}", std::process::id());
+            fs::create_dir_all(self.folder.join(&own)).map_err(|e| e.to_string())?;
+            self.make(&format!("{own}/edilpir.o"), &["-c", "-O2", "-J", &own, "edilpir.f90"])?;
+            if fs::rename(self.folder.join(&own), &place).is_err() {
+                let _ = fs::remove_dir_all(self.folder.join(&own));
+            }
+        }
+        Ok(name)
     }
 
     fn mode(&self) -> &'static str {
@@ -209,6 +269,17 @@ impl Shop {
             self.make(&out, &["build-obj", &root, "-lc", if self.safe { "-ODebug" } else { "-OReleaseFast" }])?;
             return Ok(out);
         }
+        if *tongue == Tongue::Fortran {
+            let module = format!("-I{}", self.module()?);
+            // Mayúsculas y minúsculas son lo mismo, pero no para quien cambia los nombres.
+            let loud = ["al_empezar", "al_actualizar", "al_tocar"].map(|n| format!("-D{}={id}_{n}", n.to_uppercase()));
+            let mut args = vec!["-c", "-cpp", &module, &file, "-fimplicit-none", "-fno-underscoring", "-fdiagnostics-plain-output"];
+            args.extend(["-ffree-line-length-none", "-Wimplicit-interface", "-Werror=implicit-interface"]);
+            args.extend(names.iter().chain(&loud).map(|n| &**n));
+            args.extend(if self.safe { &["-O1", "-g", "-fcheck=all,no-recursion,no-array-temps"][..] } else { &["-O3"] });
+            self.make(&out, &args)?;
+            return Ok(out);
+        }
         let mut args = vec!["cc", "-c", "-I.", &file, &names[0], &names[1], &names[2]];
         if *tongue == Tongue::C {
             args.extend(["-std=gnu17", "-Werror=implicit-function-declaration", "-Werror=return-type", "-Wno-parentheses"]);
@@ -216,6 +287,25 @@ impl Shop {
         }
         self.make(&out, &args)?;
         Ok(out)
+    }
+}
+
+impl Shop {
+    /// Lo que hay que enlazar además, si hay algún script en Fortran: va dentro del programa,
+    /// y quien juega no tiene que instalar nada.
+    fn fortran_pieces(&self) -> Result<Vec<String>, String> {
+        let module = self.module()?;
+        let support = format!("apoyo{:016x}.o", mark(&[SUPPORT]));
+        self.make(&support, &["cc", "-c", "-O2", "-w", "apoyo.c"])?;
+        let compiler = fortran()?;
+        let mut all = vec![format!("{module}/edilpir.o"), support];
+        // Las que el compilador no tiene las contesta sin carpeta.
+        let own = ["libgfortran.a", "libquadmath.a", "libgcc.a"].map(|name| ask(&compiler, &format!("-print-file-name={name}")));
+        all.extend(own.into_iter().flatten().filter(|p| Path::new(p).is_absolute()));
+        if all.len() == 2 {
+            return Err("Al compilador de Fortran le falta libgfortran.a".into());
+        }
+        Ok(all)
     }
 }
 
@@ -235,7 +325,9 @@ fn open(safe: bool) -> Result<Shop, String> {
     }
     put(&folder.join("edilpir.h"), HEADER.as_bytes())?;
     put(&folder.join("edilpir.zig"), BINDINGS.as_bytes())?;
+    put(&folder.join("edilpir.f90"), MODULE.as_bytes())?;
     put(&folder.join("motor.c"), MOTOR.as_bytes())?;
+    put(&folder.join("apoyo.c"), SUPPORT.as_bytes())?;
     // El de las comprobaciones, que en Windows se pide aunque aquí no haga falta.
     put(&folder.join("liblibclang_rt.ubsan_standalone.a"), b"!<arch>\n")?;
     Ok(Shop { zig, folder, safe })
@@ -258,14 +350,29 @@ pub fn build(sources: &[Source], safe: bool) -> Result<PathBuf, Vec<Fault>> {
     }
     // La tabla: lo que un script no escribe no hace nada.
     let mut table = String::from("struct G { void (*a)(unsigned); void (*b)(unsigned, float); void (*c)(unsigned, unsigned); };\n");
-    for id in &whole {
+    for (id, (tongue, _)) in whole.iter().zip(sources) {
+        // Fortran recibe dónde está cada valor, y no el valor.
+        if *tongue == Tongue::Fortran {
+            table += &format!(
+                "__attribute__((weak)) void g{id}_al_empezar(const unsigned *y) {{}}\n\
+                 __attribute__((weak)) void g{id}_al_actualizar(const unsigned *y, const float *s) {{}}\n\
+                 __attribute__((weak)) void g{id}_al_tocar(const unsigned *y, const unsigned *q) {{}}\n\
+                 static void s{id}_al_empezar(unsigned y) {{ g{id}_al_empezar(&y); }}\n\
+                 static void s{id}_al_actualizar(unsigned y, float s) {{ g{id}_al_actualizar(&y, &s); }}\n\
+                 static void s{id}_al_tocar(unsigned y, unsigned q) {{ g{id}_al_tocar(&y, &q); }}\n"
+            );
+            continue;
+        }
         table += &format!(
             "__attribute__((weak)) void g{id}_al_empezar(unsigned y) {{}}\n__attribute__((weak)) void g{id}_al_actualizar(unsigned y, float s) {{}}\n\
              __attribute__((weak)) void g{id}_al_tocar(unsigned y, unsigned q) {{}}\n"
         );
     }
     table += "const struct G edilpir_guiones[] = {\n";
-    whole.iter().for_each(|id| table += &format!("{{ g{id}_al_empezar, g{id}_al_actualizar, g{id}_al_tocar }},\n"));
+    for (id, (tongue, _)) in whole.iter().zip(sources) {
+        let own = if *tongue == Tongue::Fortran { 's' } else { 'g' };
+        table += &format!("{{ {own}{id}_al_empezar, {own}{id}_al_actualizar, {own}{id}_al_tocar }},\n");
+    }
     table += "};\nint edilpir_motor(void);\nint main(void) { return edilpir_motor(); }\n";
     let table_name = format!("t{:016x}", mark(&[&table]));
     put(&shop.folder.join(format!("{table_name}.c")), table.as_bytes()).map_err(Fault::plain)?;
@@ -306,6 +413,9 @@ pub fn build(sources: &[Source], safe: bool) -> Result<PathBuf, Vec<Fault>> {
         faults.dedup();
         return Err(faults);
     }
+    if sources.iter().any(|s| s.0 == Tongue::Fortran) {
+        args.extend(shop.fortran_pieces().map_err(Fault::plain)?);
+    }
     args.extend(if safe { ["-g", "-lm"] } else { ["-s", "-lm"] }.map(String::from));
     let args: Vec<&str> = args.iter().map(|a| &**a).collect();
     shop.make(&name, &args).map_err(|text| complaints(&text, sources))?;
@@ -339,11 +449,32 @@ fn plainly(text: &str) -> String {
         ("reached unreachable code", "ha llegado a donde no debía"),
         ("integer cast truncated bits", "el número no cabe en ese tipo"),
         ("undefined symbol: ", "no hay ninguna función que se llame "),
+        ("called with an implicit interface", "no hay ninguna función que se llame «"),
+        ("has no IMPLICIT type", "no se conoce «"),
+        ("passed INTEGER(4) to REAL(4)", "aquí va un número con punto: 1.0 en vez de 1"),
+        ("passed REAL(4) to INTEGER(4)", "aquí va un objeto o un número sin punto"),
+        ("Missing actual argument", "le faltan valores a la función"),
+        ("More actual than formal arguments", "le sobran valores a la función"),
+        ("Unterminated character constant", "hay unas comillas sin cerrar"),
+        ("Expecting END IF", "falta cerrar un if: end if"),
+        ("Expecting END DO", "falta cerrar un do: end do"),
+        ("Expecting END SUBROUTINE", "falta cerrar la función: end subroutine"),
+        ("Cannot assign to", "no se puede cambiar: es un valor que llega de fuera o una constante"),
+        ("INTENT(IN)", "no se puede cambiar: es un valor que llega de fuera"),
+        ("Unclassifiable statement", "no se entiende esta línea"),
+        ("Syntax error", "no se entiende esta línea"),
+        ("upper bound", "se sale de la lista"),
+        ("lower bound", "se sale de la lista"),
+        ("Recursive call to nonrecursive", "se llama a sí mismo"),
     ];
     let Some((from, to)) = KNOWN.iter().find(|(from, _)| text.contains(from)) else { return text.to_owned() };
     // El nombre del que habla.
     if let Some(name) = from.ends_with('\'').then(|| text.split(from).nth(1).and_then(|t| t.split('\'').next())).flatten() {
         return format!("{to}{name}»");
+    }
+    // Fortran lo pone delante, y entre comillas.
+    if to.ends_with('«') {
+        return format!("{to}{}»", text.split('\'').nth(1).unwrap_or("?"));
     }
     if from.ends_with(": ") {
         return format!("{to}{}", text.split(from).nth(1).unwrap_or_default());
@@ -365,10 +496,10 @@ fn spot<'a>(line: &'a str, sources: &[Source]) -> Option<(usize, u32, &'a str)> 
 fn complaints(text: &str, sources: &[Source]) -> Vec<Fault> {
     let mut faults: Vec<Fault> = Vec::new();
     for line in text.lines() {
-        let Some((_, what)) = line.split_once("error: ") else { continue };
+        let Some((_, what)) = line.split_once("error: ").or_else(|| line.split_once("Error: ")) else { continue };
         let fault = match spot(line, sources) {
             Some((script, line, _)) => Fault { script: Some(script), line, text: plainly(what), object: None },
-            None if what.contains("generated") => continue,
+            None if what.contains("generated") || what.contains("warnings being treated") => continue,
             None => Fault { script: (sources.len() == 1).then_some(0), text: plainly(what), ..Fault::default() },
         };
         if faults.len() < 20 && !faults.contains(&fault) {
@@ -410,6 +541,8 @@ pub struct Named {
 /// Lo que se le cuenta en cada imagen.
 #[derive(Default)]
 pub struct Moment {
+    /// Los que han aparecido sin que los scripts lo sepan.
+    pub fresh: Vec<Named>,
     pub seconds: f32,
     pub time: f32,
     /// Número que tendrá la próxima copia.
@@ -430,6 +563,8 @@ pub struct Moment {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     Place(u32, [f32; 9]),
+    /// Lo mismo, pero poco a poco: dónde queda, y cuánto se ha movido y girado.
+    Lead(u32, [f32; 9], [f32; 6]),
     Show(u32, bool),
     Paint(u32, [f32; 3]),
     Glow(u32, f32),
@@ -495,6 +630,7 @@ fn listen(from: &mut impl Read) -> std::io::Result<Reply> {
         13 => Ask::Say(text(from)?),
         14 => Ask::Note(text(from)?),
         15 => return Ok(Reply::Clear(numbers(from)?, numbers(from)?)),
+        16 => Ask::Lead(words::<1>(from)?[0], numbers(from)?, numbers(from)?),
         _ => return Err(std::io::ErrorKind::InvalidData.into()),
     };
     Ok(Reply::Ask(ask))
@@ -520,10 +656,20 @@ fn give(out: &mut Vec<u8>, words: &[u32]) {
     words.iter().for_each(|w| out.extend(w.to_le_bytes()));
 }
 
+fn introduce(out: &mut Vec<u8>, objects: &[Named]) {
+    give(out, &[objects.len() as u32]);
+    for o in objects {
+        give(out, &[o.id, o.script.map_or(u32::MAX, |s| s as u32), o.name.len() as u32]);
+        out.extend(o.name.bytes());
+    }
+}
+
 impl Host {
     pub fn start(program: &Path, objects: &[Named]) -> Result<Host, String> {
         let mut command = quiet(program);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Lo que escriba Fortran se ve en el acto.
+        command.env("GFORTRAN_UNBUFFERED_ALL", "1");
         let mut child = command.spawn().map_err(|e| format!("No se pueden ejecutar los scripts: {e}"))?;
         let (Some(to), Some(output), Some(errors)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err("No se pueden ejecutar los scripts".into());
@@ -563,11 +709,7 @@ impl Host {
         let reader = Some(spawn("avisos", Box::new(reader))?);
         let mut host = Host { child, to, from, words, reader };
         let mut out = Vec::new();
-        give(&mut out, &[objects.len() as u32]);
-        for o in objects {
-            give(&mut out, &[o.id, o.script.map_or(u32::MAX, |s| s as u32), o.name.len() as u32]);
-            out.extend(o.name.bytes());
-        }
+        introduce(&mut out, objects);
         host.to.write_all(&out).map_err(|e| format!("Los scripts no responden: {e}"))?;
         Ok(host)
     }
@@ -576,7 +718,9 @@ impl Host {
     pub fn step(&mut self, moment: &Moment, mut clear: impl FnMut([f32; 3], [f32; 3]) -> bool, sources: &[Source]) -> Result<Vec<Ask>, Fault> {
         let mut out = Vec::with_capacity(moment.seen.len() * 68 + 256);
         let m = moment;
-        give(&mut out, &[m.seconds.to_bits(), m.time.to_bits(), m.next, m.player + 1, m.grounded as u32]);
+        give(&mut out, &[m.seconds.to_bits()]);
+        introduce(&mut out, &m.fresh);
+        give(&mut out, &[m.time.to_bits(), m.next, m.player + 1, m.grounded as u32]);
         give(&mut out, &[m.turned[0].to_bits(), m.turned[1].to_bits(), m.points.to_bits(), m.keys.len() as u32]);
         give(&mut out, &m.keys);
         give(&mut out, &[m.seen.len() as u32]);
@@ -632,6 +776,15 @@ impl Host {
         let words = self.notes();
         let mut fault = Fault::default();
         for line in &words {
+            // Así lo cuenta Fortran, en tres veces.
+            if let Some((number, file)) = line.strip_prefix("At line ").and_then(|l| l.split_once(" of file ")) {
+                let place = format!("{file}:{number}:");
+                (fault.script, fault.line) = spot(&place, sources).map_or((None, 0), |(script, line, _)| (Some(script), line));
+            } else if let Some(said) = line.strip_prefix("Fortran runtime error: ") {
+                fault.text = plainly(said);
+            } else if let Some((_, name)) = line.strip_prefix("EN ").and_then(|l| l.split_once('«')) {
+                fault.object = Some(name.trim_end_matches('»').to_owned());
+            }
             if let Some(said) = line.strip_prefix("FALLO ") {
                 // «archivo:línea: qué ha pasado (en función de «objeto»)»
                 let place = spot(said, sources);
@@ -671,12 +824,13 @@ pub const EXAMPLES: [Example; 5] = [
             (Tongue::C, include_str!("../scripts/ejemplos/blanco.c")),
             (Tongue::Zig, include_str!("../scripts/ejemplos/blanco.zig")),
             (Tongue::Machine, include_str!("../scripts/ejemplos/blanco.S")),
+            (Tongue::Fortran, include_str!("../scripts/ejemplos/blanco.f90")),
         ],
     ),
-    ("Girar y latir", &[(Tongue::C, include_str!("../scripts/ejemplos/latir.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/latir.zig"))]),
-    ("Perseguir", &[(Tongue::C, include_str!("../scripts/ejemplos/perseguir.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/perseguir.zig"))]),
-    ("Puerta", &[(Tongue::C, include_str!("../scripts/ejemplos/puerta.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/puerta.zig"))]),
-    ("Disparar", &[(Tongue::C, include_str!("../scripts/ejemplos/disparar.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/disparar.zig"))]),
+    ("Girar y latir", &[(Tongue::C, include_str!("../scripts/ejemplos/latir.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/latir.zig")), (Tongue::Fortran, include_str!("../scripts/ejemplos/latir.f90"))]),
+    ("Perseguir", &[(Tongue::C, include_str!("../scripts/ejemplos/perseguir.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/perseguir.zig")), (Tongue::Fortran, include_str!("../scripts/ejemplos/perseguir.f90"))]),
+    ("Puerta", &[(Tongue::C, include_str!("../scripts/ejemplos/puerta.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/puerta.zig")), (Tongue::Fortran, include_str!("../scripts/ejemplos/puerta.f90"))]),
+    ("Disparar", &[(Tongue::C, include_str!("../scripts/ejemplos/disparar.c")), (Tongue::Zig, include_str!("../scripts/ejemplos/disparar.zig")), (Tongue::Fortran, include_str!("../scripts/ejemplos/disparar.f90"))]),
 ];
 
 #[cfg(test)]
@@ -709,15 +863,18 @@ mod tests {
         let (mut host, moment) = host(&sources);
         let asked = host.step(&moment, |_, to| to == [9.0, 0.0, 0.0], &sources).unwrap();
         let at = |x, y, turn| [x, y, 0.0, 0.0, turn, 0.0, 1.0, 1.0, 1.0];
+        let by = |k: usize, v: f32| std::array::from_fn(|i| if i == k { v } else { 0.0 });
         let copy = sources.len() as u32 + 1;
-        let mut expected = vec![Ask::Say("soy Cosa 0".into()), Ask::Place(0, at(1.0, 0.0, 0.0)), Ask::Points(3.0)];
-        expected.extend([Ask::Place(1, at(0.0, 2.0, 0.0)), Ask::Copy(1, copy), Ask::Paint(copy, [1.0, 0.0, 1.0])]);
+        let mut expected = vec![Ask::Say("soy Cosa 0".into()), Ask::Lead(0, at(1.0, 0.0, 0.0), by(0, 1.0)), Ask::Points(3.0)];
+        expected.extend([Ask::Lead(1, at(0.0, 2.0, 0.0), by(1, 2.0)), Ask::Copy(1, copy), Ask::Paint(copy, [1.0, 0.0, 1.0])]);
         assert_eq!(asked[..6], expected);
-        assert!(matches!(asked[6], Ask::Place(2, pose) if (pose[4] - 45f32.to_radians()).abs() < 1e-5), "{:?}", asked[6]);
-        // La copia también se mueve, desde la imagen siguiente.
-        let next = Moment { next: copy + 1, seen: Vec::new(), ..moment };
+        assert!(matches!(asked[6], Ask::Lead(2, pose, _) if (pose[4] - 45f32.to_radians()).abs() < 1e-5), "{:?}", asked[6]);
+        // La copia también se mueve, desde la imagen siguiente, y el que aparece por su cuenta.
+        let fresh = vec![Named { id: copy + 1, script: Some(0), name: "Hija".into() }];
+        let next = Moment { next: copy + 2, seen: Vec::new(), fresh, ..moment };
         let asked = host.step(&next, |_, _| false, &sources).unwrap();
-        assert!(asked.iter().any(|a| matches!(a, Ask::Place(id, _) if *id == copy)) && !asked.contains(&Ask::Points(3.0)));
+        let moved = |who: u32| asked.iter().any(|a| matches!(a, Ask::Lead(id, ..) if *id == who));
+        assert!(moved(copy) && moved(copy + 1) && asked.contains(&Ask::Say("soy Hija".into())) && !asked.contains(&Ask::Points(3.0)));
     }
 
     #[test]
@@ -769,11 +926,49 @@ mod tests {
     }
 
     #[test]
+    fn fortran_says_what_is_wrong_too() {
+        if !ready() || fortran().is_err() {
+            return;
+        }
+        let whole = |body: &str| {
+            let text = format!("SUBROUTINE AL_ACTUALIZAR(yo, s)\n use edilpir\n integer, intent(in) :: yo\n real, intent(in) :: s\n integer :: i\n real :: v(3)\n i = yo + 4\n v = s\n{body}\nend subroutine");
+            (Tongue::Fortran, text)
+        };
+        let told = |body: &str| check(&whole(body)).unwrap_err();
+        for (body, words) in [
+            ("call mver(yo, 1.0, 0.0, 0.0)", "«mver»"),
+            ("v(1) = nada", "«nada»"),
+            ("call mover(yo, 1, 0.0, 0.0)", "1.0 en vez de 1"),
+            ("call mensaje('hola)", "comillas"),
+            ("call avanzar(yo)", "faltan valores"),
+        ] {
+            let faults = told(body);
+            assert!(faults.iter().any(|f| f.line == 9 && f.text.contains(words)), "{body}: {faults:?}");
+        }
+        // Y al ejecutarlo, la línea y el objeto.
+        let sources = [whole("call puntos(v(i))")];
+        let (mut first, moment) = host(&sources);
+        let fault = first.step(&moment, |_, _| false, &sources).unwrap_err();
+        assert!(fault.line == 9 && fault.text == "se sale de la lista" && fault.object.as_deref() == Some("Cosa 0"), "{fault:?}");
+        // Con sus propias funciones de escribir y dos números en un mensaje.
+        let sources = [whole("print '(A,F5.2)', 'va', s\ncall mensaje('a %g de', v(1), 7.0)\ncall puntos(real(buscar('Cosa 0')))")];
+        let (mut first, moment) = host(&sources);
+        let asked = first.step(&moment, |_, _| false, &sources).unwrap();
+        assert_eq!(asked, [Ask::Say("a 0.5 de 7".into()), Ask::Points(1.0)]);
+        let found = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            first.notes().iter().any(|n| n.trim() == "va 0.50")
+        });
+        assert!(found);
+    }
+
+    #[test]
     fn examples_compile_and_run_in_both_ways() {
         if !ready() {
             return;
         }
-        let sources: Vec<Source> = EXAMPLES.iter().flat_map(|(_, all)| all.iter().map(|&(t, s)| (t, s.to_owned()))).collect();
+        let fits = |t: Tongue| t != Tongue::Fortran || fortran().is_ok();
+        let sources: Vec<Source> = EXAMPLES.iter().flat_map(|(_, all)| all.iter().filter(|e| fits(e.0)).map(|&(t, s)| (t, s.to_owned()))).collect();
         let (mut host, moment) = host(&sources);
         for _ in 0..3 {
             host.step(&moment, |_, _| true, &sources).unwrap_or_else(|f| panic!("{f:?}"));

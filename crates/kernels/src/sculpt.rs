@@ -5,8 +5,8 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 
 /// Pinceles, en el orden de sus botones: inflar, suavizar, arrastrar, aplanar, pellizcar,
-/// capas y surco.
-pub const BRUSHES: u32 = 7;
+/// capas, surco, raspar y torcer.
+pub const BRUSHES: u32 = 9;
 
 /// Cómo es el pincel. Se recuerda de una vez para otra, y lo cambia también el núcleo
 /// desde el panel.

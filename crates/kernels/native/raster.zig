@@ -49,7 +49,7 @@ const ramp_i: I = std.simd.iota(i32, lanes);
 
 // ------------------------------------------------------------------ frontera
 
-const tile_size = 64;
+const tile_size = looks.tile_size;
 const max_size = 16384;
 /// Unidad del byte que la pantalla ignora. Ahí se guarda de qué objeto
 /// seleccionado es cada píxel, o 0.
@@ -107,6 +107,9 @@ const Frame = extern struct {
     /// Con ella, los píxeles se iluminan después de saber qué hay en cada uno. Con `ids` no
     /// cuenta.
     lit: ?*const looks.Lit,
+    /// Si no es nulo, qué cuadros hay que hacer; los demás se quedan como estaban. Solo cuenta
+    /// con `ids` = 2.
+    stale: ?[*]const u8,
 };
 
 /// Cuántos trabajos tiene cada fase; el contorno se hace en dos.
@@ -1251,6 +1254,7 @@ inline fn keep(comptime T: type, r: *const Raster, tile: *const Tile, own: *cons
 
 fn drawTile(r: *Raster, index: usize) callconv(.c) void {
     const f = &r.frame;
+    if (f.ids == 2) if (f.stale) |stale| if (stale[index] == 0) return;
     var tile = openTile(r, index);
     const later = r.lit() != null;
     for (&tile.color, 0..) |*row, y| @memset(row, if (f.ids != 0 or later) 0 else lights.backdrop(tile.oy + y, f.height));

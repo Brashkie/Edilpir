@@ -9,7 +9,9 @@ use super::settings::Taste;
 use super::start::Page;
 use super::{Axis, Editor, MAX_PASSES, Modal, Request, Slot, skeleton, uv};
 use crate::orbit::native;
-use edilpir_geometry::{Mesh, Modifiers, Solid, Unwrap, cone, cube, cylinder, plane, sphere, torus};
+use edilpir_geometry::{
+    Mesh, Modifiers, Solid, Unwrap, capsule, cone, cube, cylinder, gear, plane, sphere, spring, stairs, terrain, torus, tube,
+};
 use edilpir_kernels::sculpt::Brush;
 use edilpir_kernels::view::{MotionKind, Tool};
 use edilpir_math::Vec3;
@@ -151,6 +153,16 @@ pub(super) enum Order {
     Code,
     WriteScript,
     DropScript,
+    Reduce,
+    Remesh,
+    Spread,
+    Soft,
+    Relax,
+    Flip,
+    Outward,
+    Separate,
+    Drop,
+    Fit,
 }
 
 fn water() -> Material {
@@ -160,8 +172,8 @@ fn water() -> Material {
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(super) struct Act {
-    order: Order,
-    value: u32,
+    pub order: Order,
+    pub value: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +236,8 @@ struct Given {
     magnet: bool,
     /// El código, a la vista.
     code: bool,
+    /// Lo que se mueve se lleva lo de alrededor.
+    soft: bool,
 }
 
 /// Página del panel derecho.
@@ -410,6 +424,9 @@ pub(super) struct Side {
     pub breaking: Breaking,
     /// Los pedazos aguantan hasta que algo les da.
     pub held: bool,
+    /// De cada cien triángulos, cuántos quedan al reducir; y cuadrados a lo largo al rehacer.
+    pub keep: u32,
+    pub cells: u32,
     /// Punto elegido de una curva, o `NONE`.
     pub knot: u32,
     /// Los que tienen plegados a sus hijos, con uno de más; cero es un sitio libre.
@@ -436,6 +453,8 @@ impl Default for Side {
             named: NONE,
             breaking: Breaking::default(),
             held: true,
+            keep: 50,
+            cells: 64,
             knot: NONE,
             folded: [0; 32],
             grabbed: 0,
@@ -533,6 +552,7 @@ struct Status {
     typed: Text,
     axis: u32,
     segments: u32,
+    reach: f32,
     knife: u32,
     through: bool,
     started: bool,
@@ -626,6 +646,7 @@ impl Editor {
             style: self.style as u32,
             magnet: self.magnet,
             code: self.code.open,
+            soft: self.pull.on,
         }
     }
 
@@ -1376,6 +1397,16 @@ impl Editor {
             Order::Code => self.toggle_code(),
             Order::WriteScript => self.write_script(act.value),
             Order::DropScript => self.drop_script(),
+            Order::Reduce => self.rebuild("Reducido", |mesh| mesh.reduced(mesh.triangles().len() * act.value as usize / 100)),
+            Order::Remesh => self.rebuild("Rehecho", |mesh| mesh.remeshed(act.value)),
+            Order::Spread => self.spread(super::Spread::ALL[act.value as usize]),
+            Order::Soft => self.pull.on = !self.pull.on,
+            Order::Relax => self.relax(),
+            Order::Flip => self.flip(false),
+            Order::Outward => self.flip(true),
+            Order::Separate => self.separate(),
+            Order::Drop => self.drop_down(),
+            Order::Fit => self.fit_onto(),
             Order::KeepMaterial => self.keep_material(),
             Order::DropMaterial => self.drop_material(act.value),
             Order::Welcome => self.welcome(),
@@ -1492,6 +1523,7 @@ impl Editor {
                 _ => 3,
             },
             segments: self.segments as u32,
+            reach: modal.and_then(|m| m.reach()).unwrap_or(0.0),
             knife: self.knife.as_ref().map_or(0, |k| if k.start.is_some() { 1 } else { 2 }),
             through: self.knife.as_ref().is_some_and(|k| k.through),
             started: self.skeleton.as_ref().is_some_and(|s| s.is_started()),
@@ -1556,13 +1588,19 @@ impl Edit {
 pub(super) type Shape = (&'static str, fn() -> Mesh, bool, f32);
 
 /// Las que se pueden añadir, en el orden de los botones.
-pub(super) const SHAPES: [Shape; 6] = [
+pub(super) const SHAPES: [Shape; 12] = [
     ("Cubo", || cube(1.0), false, 0.5),
     ("Esfera", || sphere(0.5, 64, 32), true, 0.5),
     ("Cilindro", || cylinder(0.5, 1.0, 64), false, 0.5),
     ("Cono", || cone(0.5, 1.0, 64), false, 0.5),
     ("Toro", || torus(0.5, 0.2, 96, 48), true, 0.2),
     ("Plano", || plane(4.0), false, 0.0),
+    ("Cápsula", || capsule(0.3, 1.2, 48, 12), true, 0.6),
+    ("Tubo hueco", || tube(0.5, 1.0, 64), false, 0.5),
+    ("Muelle", || spring(0.4, 1.0, 5), true, 0.5),
+    ("Engranaje", || gear(0.5, 0.2, 16), false, 0.1),
+    ("Escalera", || stairs(1.5, 8), false, 0.75),
+    ("Terreno", || terrain(8.0, 1.6, 128), true, 0.0),
 ];
 
 /// Más copias, como objetos sueltos, harían lento todo lo demás.

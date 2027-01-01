@@ -165,6 +165,23 @@ pub const Order = enum(u32) {
     code,
     write_script,
     drop_script,
+    /// Menos triángulos (`value`: cuántos quedan de cada cien) y la malla de nuevo
+    /// (`value`: cuadrados a lo largo).
+    reduce,
+    remesh,
+    /// Extender lo elegido (`reach.How`).
+    spread,
+    /// Lo que se mueve se lleva consigo lo de alrededor.
+    soft,
+    /// Repartir mejor los vértices elegidos, dar la vuelta a las caras elegidas, ponerlas
+    /// todas hacia fuera, y hacer de las elegidas otro objeto.
+    relax,
+    flip,
+    outward,
+    separate,
+    /// Dejar caer los objetos sobre lo que tengan debajo, y ceñirlos al último elegido.
+    drop,
+    fit,
 };
 
 /// Lo que hay que hacer.
@@ -225,6 +242,8 @@ pub const Given = extern struct {
     magnet: bool,
     /// El código, a la vista.
     code: bool,
+    /// Lo que se mueve se lleva lo de alrededor.
+    soft: bool,
 };
 
 /// Pinceles de escultura y de peinar. Se recuerdan de una vez para otra.
@@ -390,6 +409,7 @@ const Tools = struct {
             t.shell.handle = @enumFromInt(i);
         };
         t.all(&.{ menus.box, menus.magnet });
+        if (t.g.mode == .edit) t.all(&.{menus.soft});
         t.gap();
     }
 };
@@ -404,7 +424,7 @@ export fn edilpir_tool_bar(u: *Ui, r: *const Rect, g: *const Given, shell: *menu
     switch (g.mode) {
         .object => {
             t.handles();
-            t.all(&menus.add);
+            t.all(menus.common);
             t.gap();
             t.all(&menus.on_whole);
         },
@@ -450,6 +470,8 @@ const Status = extern struct {
     axis: u32,
     /// Del bisel.
     segments: u32,
+    /// Hasta dónde llega la influencia, o 0 si no hay.
+    reach: f32,
     /// Corte a medio trazar: puntos que faltan, y si atraviesa.
     knife: u32,
     through: bool,
@@ -499,7 +521,7 @@ const Status = extern struct {
         if (u.input.typing.on) return "Escribe el valor · Intro: aceptar · Tab: siguiente campo · Esc: cancelar";
         if (s.over_map) return "Arrastrar: mover sobre la imagen · Rueda: cambiar el tamaño · Mayús: más despacio";
         if (g.boxing) return "Arrastra un recuadro sobre lo que quieras seleccionar · Esc: cancelar";
-        if (g.mode == .sculpt) return "1-5: pincel · D: detalle dinámico · Ctrl: al revés · Mayús: suavizar · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · Rueda: acercar · Tab: salir";
+        if (g.mode == .sculpt) return "1-9: pincel · D: detalle dinámico · Ctrl: al revés · Mayús: suavizar · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · Rueda: acercar · Tab: salir";
         if (g.mode == .comb) return "Arrastrar sobre el objeto: peinar · 1-5: con qué · Mayús: alisar · Ctrl: al revés · Mayús + rueda: tamaño · Central: girar · Derecho: desplazar · P: salir";
         if (s.over_nodes) return "Arrastrar de una salida a una entrada: conectarlas · De una entrada: soltar el cable · El fondo, o rueda: mover la vista · N: cerrar";
         if (s.over_strip) return if (s.curves)
@@ -517,7 +539,7 @@ const Status = extern struct {
                 else
                     "Clic en la malla: empezar un hueso, en mitad de su grosor · Clic en una articulación: elegirla · 2: posturas · Tab: salir",
             },
-            .edit => "1/2/3: vértices, aristas, caras · Mayús + clic: sumar · Ctrl + arrastrar: recuadro · E: extruir · I: insertar · B: biselar · K: bucle · L: cuchillo · Tab: salir",
+            .edit => "1/2/3: vértices, aristas, caras · Mayús + clic: sumar · Doble clic: bucle · Ctrl + doble clic: anillo · O: influencia · E: extruir · I: insertar · B: biselar · K: corte · L: cuchillo · Tab: salir",
             else => if (g.side) "Arrastrar: desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · F: encuadrar · F3: buscar · Q: una sola vista" else "Arrastrar: girar · Derecho: menú, o desplazar · Rueda: acercar · Mayús A: añadir · G/R/S: mover, rotar, escalar · W: menú rápido · F3: buscar · Tab: editar malla · Z: cómo se ve · V: render",
         };
     }
@@ -540,7 +562,7 @@ const Status = extern struct {
             switch (tool) {
                 4 => print(&extra, "Rueda: segmentos ({d})", .{s.segments}),
                 3 => "Crece hacia la derecha",
-                else => "X/Y/Z: eje · Ctrl: a pasos exactos",
+                else => if (s.reach > 0) print(&extra, "X/Y/Z: eje · Rueda: influencia ({d:.2})", .{s.reach}) else "X/Y/Z: eje · Ctrl: a pasos exactos",
             },
         });
     }

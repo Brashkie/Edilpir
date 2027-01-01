@@ -72,6 +72,9 @@ const State = extern struct {
     /// Cómo se rompe un objeto, y si los pedazos aguantan hasta que algo les da.
     breaking: Breaking,
     held: bool,
+    /// De cada cien triángulos, cuántos quedan al reducir; y cuadrados a lo largo al rehacer.
+    keep: u32,
+    cells: u32,
     /// Punto elegido de una curva, o `none`.
     knot: u32,
     /// Los que tienen plegados a sus hijos, con uno de más; cero es un sitio libre.
@@ -192,11 +195,17 @@ const Section = enum(u6) {
     weather,
     role,
     script,
+    behavior,
+    mesh,
+    elements,
 
     fn words(s: Section) []const u8 {
         return switch (s) {
             .role => "Al jugar",
             .script => "Script",
+            .behavior => "Nodos",
+            .mesh => "Rehacer la malla",
+            .elements => "Elegir y arreglar",
             .place => "Transformación",
             .look => "Aspecto",
             .surface => "Superficie",
@@ -1124,6 +1133,14 @@ const Panel = struct {
             p.title(print(&room, "{d} -> {d} triángulos", .{ p.known.triangles, p.known.shown }));
             p.ask("Aplicar a la malla", .apply_modifiers, 0);
         }
+        if (p.section(.mesh)) {
+            const r = p.rows.split(2);
+            _ = p.u.whole(r[0], "Dejar %", &p.state.keep, .{ 1, 99 }, 0);
+            if (p.u.button(r[1], "Reducir", false)) e.act.ask(.reduce, p.state.keep);
+            const s = p.rows.split(2);
+            _ = p.u.whole(s[0], "Cuadros", &p.state.cells, .{ 8, 400 }, 0);
+            if (p.u.button(s[1], "Malla nueva", false)) e.act.ask(.remesh, p.state.cells);
+        }
     }
 
     // ---- pelo
@@ -1382,6 +1399,12 @@ const Panel = struct {
                 else => false,
             } or changed;
         }
+        if (p.section(.behavior)) {
+            const count = o.acts.slice().len;
+            var room: [64]u8 = undefined;
+            p.title(if (count == 0) "Cuándo pasa algo y qué hace, sin programar" else print(&room, "{d} {s}", .{ count, if (count == 1) "nodo" else "nodos" }));
+            p.ask(if (p.g.nodes == 3) "Cerrar los nodos" else "Abrir los nodos", .nodes, 2);
+        }
         if (p.section(.script)) p.script(o.script.slice());
         p.ask("Jugar (F5)", .walk, 0);
         return changed;
@@ -1394,6 +1417,7 @@ const Panel = struct {
             const tongue = switch (own[0]) {
                 'c' => "C",
                 'z' => "Zig",
+                'f' => "Fortran",
                 else => "Ensamblador",
             };
             p.title(print(&room, "En {s}, {d} líneas", .{ tongue, std.mem.count(u8, own, "\n") + 1 }));
@@ -1402,7 +1426,7 @@ const Panel = struct {
             return;
         }
         p.title("Lo que quieras, en el lenguaje que quieras");
-        if (p.choice(3, .{ "C", "Zig", "Ensamblador" }, tongue_now)) |i| tongue_now = i;
+        if (p.choice(4, .{ "C", "Zig", "Ensam.", "Fortran" }, tongue_now)) |i| tongue_now = i;
         // En ensamblador, el que hay ya gira.
         const starts = [_][]const u8{ "En blanco", "Girar y latir", "Perseguir al jugador", "Puerta que se abre", "Disparar" };
         for (starts[0..if (tongue_now == 2) 1 else starts.len], 0..) |name, i| p.ask(name, .write_script, @intCast(i * 4 + tongue_now));
@@ -1491,6 +1515,16 @@ const Panel = struct {
         .{ .exposure = -0.4, .contrast = 0.9, .saturation = -0.25, .bloom = 0.25, .vignette = 0.75 },
         .{ .contrast = 0.4, .saturation = -1, .vignette = 0.3 },
     };
+
+    /// Lo que se hace con lo elegido al editar.
+    fn elements(p: *Panel) void {
+        if (!p.section(.elements)) return;
+        const all = menus.spreading ++ menus.mending;
+        var i: usize = 0;
+        while (i < all.len) : (i += 2) for (p.rows.split(2), all[i..][0..2]) |r, c| {
+            if (p.u.button(r, c.name, false)) p.edit.act.ask(c.order, c.value);
+        };
+    }
 
     // ---- escultura y huesos
 
@@ -1649,7 +1683,8 @@ const Panel = struct {
             .object => {},
             .edit => {
                 p.scope(1 << 40 | @as(u64, id));
-                return p.uvs();
+                p.uvs();
+                return p.elements();
             },
             .sculpt => {
                 p.scope(1 << 42);

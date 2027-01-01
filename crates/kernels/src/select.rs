@@ -42,6 +42,23 @@ pub struct Pointer {
     pub mouse: [f32; 2],
 }
 
+/// Cómo se extiende lo elegido, en el orden de los menús.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Spread {
+    Grow,
+    Shrink,
+    /// La pieza entera.
+    Linked,
+    Invert,
+    Loop,
+    Ring,
+}
+
+impl Spread {
+    pub const ALL: [Spread; 6] = [Spread::Grow, Spread::Shrink, Spread::Linked, Spread::Invert, Spread::Loop, Spread::Ring];
+}
+
 #[repr(C)]
 struct RawModel {
     positions: *const Point,
@@ -77,6 +94,10 @@ unsafe extern "C" {
         area: *const [f32; 4],
         out: *mut u32,
     ) -> usize;
+    fn edilpir_select_spread(s: *const RawModel, c: *const RawChosen, how: Spread, want: Mode, out: *mut u32) -> usize;
+    fn edilpir_select_side(s: *const RawModel, p: *const Pointer, face: usize, out: *mut u32) -> bool;
+    fn edilpir_select_soft(s: *const RawModel, chosen: *const u32, count: usize, radius: f32, vertices: *mut u32, weights: *mut f32) -> usize;
+    fn edilpir_select_relax(s: *const RawModel, chosen: *const u32, count: usize, times: u32, out: *mut Point);
     fn edilpir_select_lit(s: *const RawModel, c: *const RawChosen, out: *mut bool);
     fn edilpir_select_on(s: *const RawModel, c: *const RawChosen, want: Mode, out: *mut bool);
 }
@@ -145,6 +166,47 @@ impl<'a> Model<'a> {
     pub fn select_as(&self, chosen: &Chosen, want: Mode) -> Vec<u32> {
         // SAFETY: la malla está comprobada y hay sitio para todos sus elementos.
         unsafe { filled(self.count(want), |out| edilpir_select_as(&self.raw(), &chosen.raw(), want, out)) }
+    }
+
+    /// Lo que sale de extender lo elegido, como elementos de `want`, en orden.
+    pub fn spread(&self, chosen: &Chosen, how: Spread, want: Mode) -> Vec<u32> {
+        // SAFETY: como en `select_as`.
+        unsafe { filled(self.count(want), |out| edilpir_select_spread(&self.raw(), &chosen.raw(), how, want, out)) }
+    }
+
+    /// El lado de una cara que está más cerca del ratón.
+    pub fn side(&self, pointer: &Pointer, face: u32) -> Option<u32> {
+        assert!((face as usize) < self.ends.len());
+        let mut out = 0;
+        // SAFETY: la malla y la cara están comprobadas.
+        unsafe { edilpir_select_side(&self.raw(), pointer, face as usize, &mut out) }.then_some(out)
+    }
+
+    /// Los vértices unidos a los elegidos y a menos de `radius` de alguno, en el mundo, y
+    /// cuánto siguen su movimiento, de 0 a 1.
+    pub fn soft(&self, chosen: &[u32], radius: f32) -> (Vec<u32>, Vec<f32>) {
+        assert!(chosen.iter().all(|&v| (v as usize) < self.positions.len()));
+        let (mut vertices, mut weights) = (vec![0; self.positions.len()], vec![0.0; self.positions.len()]);
+        // SAFETY: índices comprobados, y caben todos los vértices.
+        let count = unsafe {
+            edilpir_select_soft(&self.raw(), chosen.as_ptr(), chosen.len(), radius, vertices.as_mut_ptr(), weights.as_mut_ptr())
+        };
+        vertices.truncate(count);
+        weights.truncate(count);
+        (vertices, weights)
+    }
+
+    /// Las posiciones con los vértices elegidos, que no se repiten, más parejos con sus vecinos.
+    pub fn relaxed(&self, chosen: &[u32], times: u32) -> Vec<Point> {
+        assert!(chosen.iter().all(|&v| (v as usize) < self.positions.len()));
+        let count = self.positions.len();
+        // SAFETY: índices comprobados; las escribe todas.
+        unsafe {
+            filled(count, |out| {
+                edilpir_select_relax(&self.raw(), chosen.as_ptr(), chosen.len(), times, out);
+                count
+            })
+        }
     }
 
     /// Lo que se ve bajo el ratón.

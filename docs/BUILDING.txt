@@ -13,11 +13,22 @@ Nothing else: Edilpir uses no external libraries, and the build downloads none.
   cd Edilpir
   cargo run --release --bin edilpir
 
+To open a project or a model directly, add its path:
+
+  cargo run --release --bin edilpir -- scene.edil
+
 The program ends up in target/release. It is a single file that you can move anywhere.
+
+"cargo build --release" also builds the two programs of the "Command line" section of
+GUIDE.md, edilpir-cli and edilpir-stress, in the same folder.
+
+SCRIPTS
 
 The same Zig is what the editor uses to compile the scripts of a scene (see "Scripts" in
 GUIDE.md). The program looks for it in the EDILPIR_ZIG variable, in the PATH and in the usual
-folders. Without it, everything else works.
+folders. Scripts in Fortran also need a 64-bit gfortran, found through EDILPIR_FORTRAN, in the
+PATH or in the usual folders of MSYS2, w64devkit and Scoop. Without them, everything else
+works, and the tests that need a compiler are skipped.
 
 
 TESTS

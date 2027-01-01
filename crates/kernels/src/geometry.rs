@@ -48,6 +48,16 @@ pub enum Op {
     Solid,
     /// Como `Finish` sin sacar los triángulos: `number` es 1 si siguen siendo los de `list`.
     Still,
+    /// `counts[0]`: los triángulos que han de quedar, más o menos.
+    Reduce,
+    /// `counts[0]`: cuadrados a lo largo del lado mayor.
+    Remesh,
+    /// `list`: `counts[0]` caras o, si es 0, aristas. `number`: la primera cara nueva.
+    Bridge,
+    /// `list`: las caras a las que se da la vuelta.
+    Flip,
+    /// Todas hacia fuera. `number`: cuántas se han girado.
+    Orient,
 }
 
 pub const CUBE: u32 = 0;
@@ -56,6 +66,12 @@ pub const TORUS: u32 = 2;
 pub const SPHERE: u32 = 3;
 pub const CYLINDER: u32 = 4;
 pub const CONE: u32 = 5;
+pub const CAPSULE: u32 = 6;
+pub const TUBE: u32 = 7;
+pub const SPRING: u32 = 8;
+pub const GEAR: u32 = 9;
+pub const STAIRS: u32 = 10;
+pub const TERRAIN: u32 = 11;
 
 /// Índice que no apunta a nada.
 pub const NONE: u32 = u32::MAX;
@@ -343,6 +359,13 @@ mod tests {
             Input { op: Op::Cut, list: &[0, 1, 1], values: &[0.0; 2], ..base },
             Input { op: Op::Project, list: &[0], values: &[0.0; 5], ..base },
             Input { op: Op::Primitive, counts: [99, 0, 0, 0, 0], ..base },
+            Input { op: Op::Remesh, counts: [20, 0, 0, 0, 0], ..base },
+            Input { op: Op::Reduce, uvs: &[[f32::NAN; 2]; 3], ..base },
+            Input { op: Op::Bridge, ..base },
+            Input { op: Op::Bridge, list: &[0, 1, 2], ..base },
+            Input { op: Op::Bridge, list: &[0, 1, 1, 2, 2, 0], ..base },
+            Input { op: Op::Bridge, list: &[0, 9], ..base },
+            Input { op: Op::Bridge, list: &[1], counts: [1, 0, 0, 0, 0], ..base },
             Input { op: Op::Primitive, counts: [TORUS, NONE, NONE, 0, 0], ..base },
         ];
         for input in bad {

@@ -24,6 +24,7 @@ The interface is currently in Spanish only. In this guide, the names of buttons 
 - [Hair](#hair)
 - [Particles](#particles)
 - [Play mode](#play-mode)
+- [Behavior nodes](#behavior-nodes)
 - [Scripts](#scripts)
 - [Command line](#command-line)
 - [Current limitations](#current-limitations)
@@ -105,13 +106,14 @@ On Linux, Edilpir draws its own dialogs to open and save. Pick a file with the m
 | F3 | Search for an action by name |
 | W | Ring menu around the pointer, with what you use most: move toward an option and click |
 | F5 | [Play](#play-mode): walk around the scene |
-| Shift + A | Add an object |
+| Shift + A | Add an object: basic shapes, text, curves, and also a capsule, hollow tube, spring, gear, staircase or terrain |
 | F2 | Rename |
 | Shift + H / Ctrl + H | Hide the selection / show everything |
 | Shift + D | Duplicate |
 | Ctrl + C / Ctrl + X / Ctrl + V | Copy, cut and paste objects, also between projects and windows |
 | Ctrl + G | Group the selection under a new empty object |
 | Ctrl + P / Ctrl + Shift + P | Make the selection children of the last one selected / release it |
+| End | Drop the selected objects, with their children, onto whatever is below them or the floor |
 | Ctrl + A | Apply the scale to the mesh, leaving the object at scale 1 |
 | Ctrl + plus / Ctrl + minus | Join the selected objects into the last one, or subtract them from it |
 | X or Del | Delete |
@@ -195,7 +197,11 @@ Here G, R, S and the digits transform the selected elements. Box selection, undo
 |---|---|
 | 1, 2, 3 | Select vertices, edges or faces |
 | Shift + click | Add to or remove from the selection |
+| Double click | Select the whole loop of edges through the pointer; with faces, the strip that crosses the nearest edge. With Ctrl, the ring of parallel edges. With Shift, add it |
+| Ctrl + plus / Ctrl + minus | Grow or shrink the selection |
+| Ctrl + L / Ctrl + I | Select the whole connected piece / invert the selection |
 | A | Select all or none |
+| O | Soft influence on or off (see below) |
 | E | Extrude. Faces move along their normal; boundary edges move freely |
 | I | Inset a face inside each selected face |
 | B | Bevel edges. The wheel changes the number of segments, up to 16, to round them |
@@ -203,7 +209,18 @@ Here G, R, S and the digits transform the selected elements. Box selection, undo
 | L | Knife: two clicks cut in a straight line and snap to vertices. T also cuts what is hidden |
 | F | Create a face from the selected vertices |
 | M | Merge the selected vertices at their center |
+| J | Bridge: join two borders with a strip of faces. Select the edges of two open borders, or the faces at both ends, which are removed: two opposite faces of a cube make a hole through it |
+| T | Relax: even out the selected vertices, or all of them, without shrinking the shape |
+| P | Separate the selected faces into another object |
 | X or Del | Delete the selected faces, or those touching the selection |
+
+The **Malla** menu and the **Elegir y arreglar** section of the panel have these actions too, and two more: **Dar la vuelta** turns the selected faces around, and **Caras hacia fuera** makes every face look outward, which fixes many imported models.
+
+#### Soft influence
+
+![A ring pulled from a single vertex, with a circle that shows how far the pull reaches](imagenes/influencia.png)
+
+With O on, moving, rotating or scaling also carries the vertices around the selection, less the farther they are. The circle shows how far it reaches: change it with the wheel while you move. It only follows the surface, so moving one finger leaves the next one alone.
 
 ### Sculpt mode
 
@@ -213,9 +230,9 @@ Dragging on the object sculpts it; dragging outside it orbits the view, as does 
 
 | Control | Action |
 |---|---|
-| 1 to 7 | Inflate, smooth, grab, flatten, pinch, layers, crease |
+| 1 to 9 | Inflate, smooth, grab, flatten, pinch, layers, crease, scrape, twist |
 | D | Turn dynamic detail on or off |
-| Ctrl | Invert: push in or spread apart |
+| Ctrl | Invert: push in, spread apart, fill instead of scraping, or twist the other way |
 | Shift | Smooth, whatever the brush |
 | Shift + wheel | Brush size |
 | Esc during a stroke | Cancel it |
@@ -577,6 +594,8 @@ Both can be animated: see [Materials, light and camera lens](#materials-light-an
 
 ## Modifiers
 
+![The same solid three times: dense, reduced and rebuilt](imagenes/mallas.png)
+
 The **Modificadores** (modifiers) page changes the result without touching the mesh, and can be adjusted or removed at any time:
 
 - **Espejo** (mirror) across X, Y or Z: keeps the positive half (or the negative one, if there is no other) and joins it to its reflection.
@@ -589,6 +608,21 @@ The **Modificadores** (modifiers) page changes the result without touching the m
 - **Corona** (ring): copies around the vertical axis, at the radius you set.
 
 They are applied in that order. In edit mode you work on the original mesh, and the result updates immediately. **Aplicar a la malla** (apply to mesh) turns it into editable geometry.
+
+### Reducing and rebuilding a mesh
+
+At the end of the same page, **Rehacer la malla** changes the mesh of the selected objects for good. Ctrl + Z brings the old one back.
+
+- **Reducir** (reduce) leaves the percentage of triangles in **Dejar %**. It removes them first where the surface is flat, keeps borders and sharp edges, and keeps the image on the object. Use it for imported or sculpted meshes that are too heavy.
+- **Malla nueva** (new mesh) builds the surface again with squares of the same size; **Cuadros** is how many fit along the longest side. Bodies that go through each other become a single surface, so it is a good start for sculpting. Holes are covered with a nearly flat surface, the image on the object is kept, and walls thinner than a square stay thin.
+
+![An open bowl and a thin sheet, each next to its rebuilt version](imagenes/rehacer.png)
+
+A surface that encloses nothing, such as a plane, cannot be rebuilt. Thin sheets that are slanted in all three directions may come out somewhat thicker, and thin rods or needles can still break up.
+
+Both are also in the **Objeto** (object) menu, with fixed values: half the triangles, and 64 squares.
+
+In the same menu, **Ceñir al último elegido** wraps the other selected objects around the surface of the last one, like a cover. They need enough vertices to follow it.
 
 ## Hair
 
@@ -692,13 +726,41 @@ Children go along with their parent, so a coin can be made of several pieces. To
 
 The picture is drawn at a lower resolution when the computer can't keep up, and sharpens again when it can. If you switch to another window, the game pauses.
 
+## Behavior nodes
+
+![The node panel under the scene, with an enemy that chases the player](imagenes/comportamientos.png)
+
+Behavior nodes say what an object does during play by connecting boxes: on the left, *when*; on the right, *what*. They need no programming and nothing to install.
+
+1. Select an object and, on the **Juego** page, press **Abrir los nodos** (open the nodes). They are also in the node panel (N), on the **Al jugar** (during play) tab.
+2. Start with one under **Comportamientos hechos** (ready-made behaviors): **Moneda** (coin), **Puerta** (a door that opens when you come near), **Enemigo** (enemy), **Ascensor** (lift), **Lámpara** (a lamp you switch with E) or **Disparar** (shoot with a click). It replaces the nodes of the object.
+3. Change the values, or add your own nodes with the buttons on the left.
+4. Press F5 to play.
+
+Nodes are connected, moved and removed like those of [materials](#material-nodes).
+
+| Nodes | What they do |
+|---|---|
+| **Empezar**, **Tecla**, **Tocarlo**, **Cerca** | When play starts; while a key is down; when the player touches the object; when the player is near, and also in sight if you choose so |
+| **Cada rato**, **Esperar**, **Interrup.** | Every few seconds; some time after; on and off in turns |
+| **Juntar**, **Comparar** | Both, either, or one without the other; greater than, less than or equal |
+| **Dato**, **Azar**, **Contar**, **Cuenta**, **Despacio** | A value of the game, such as the seconds played; a random number; how many times something has happened; arithmetic; a value that changes little by little |
+| **Mover**, **Girar**, **Colocar**, **Perseguir**, **Tamaño** | Move, turn, place with respect to where it started, chase the player, resize |
+| **Color**, **Ocultar**, **Empujar**, **Copiar** | Color and glow, hide, throw an object or the player, create a copy |
+| **Puntos**, **Mensaje**, **Sonido**, **Partida** | Give points, show a text, play a sound, and win or go back to the start |
+
+An action with nothing connected to **Cuándo** (when) runs all the time. One that happens at once, such as giving points or creating a copy, runs each time its signal turns on, and not again until it has turned off. An object can have nodes and a script at the same time, and exported games include both.
+
 ## Scripts
 
 ![The code panel under the scene, with a script that makes a coin spin and pulse](imagenes/codigo.png)
 
-When the options of the **Juego** page aren't enough, write what an object does. Each script can be in C, in Zig or in assembly, and one project can mix them.
+When the options of the **Juego** page aren't enough, write what an object does. Each script can be in C, Zig, Fortran or assembly, and one project can mix them.
 
-To run scripts while you create, you need [Zig 0.14](https://ziglang.org/download), which also compiles C and assembly. Put it in your `PATH`, or its full path in the `EDILPIR_ZIG` variable. Whoever plays an exported game doesn't need it.
+To run scripts while you create, you need a compiler. Whoever plays an exported game doesn't.
+
+- **For C, Zig and assembly:** [Zig 0.14](https://ziglang.org/download) compiles all three. Put it in your `PATH`, or its full path in the `EDILPIR_ZIG` variable.
+- **For Fortran:** that one, and a 64-bit gfortran as well. On Windows, [MSYS2](https://www.msys2.org) (package `mingw-w64-ucrt-x86_64-gcc-fortran`) and [w64devkit](https://github.com/skeeto/w64devkit) include it; on Linux, it is the `gfortran` package. Edilpir looks in the usual folders and in the `PATH`, or you can give its full path in `EDILPIR_FORTRAN`.
 
 1. Select an object. On the **Juego** page, under **Script**, choose the language and a starting point: **En blanco** (blank), **Girar y latir** (spin and pulse), **Perseguir al jugador** (chase the player), **Puerta que se abre** (door that opens) or **Disparar** (shoot). Assembly has one, which spins.
 2. The code opens below the scene. F4 opens and closes it.
@@ -718,6 +780,19 @@ void al_actualizar(Objeto yo, float segundos) {
 }
 ```
 
+The same one in Fortran:
+
+```fortran
+subroutine al_actualizar(yo, segundos)
+  use edilpir
+  integer, intent(in) :: yo
+  real, intent(in) :: segundos
+
+  if (tecla(DERECHA)) call mover(yo, 3 * segundos, 0.0, 0.0)
+  if (tecla_pulsada('E') .and. en_suelo()) call saltar(2.0)
+end subroutine
+```
+
 A script writes the functions it needs out of these three:
 
 | Function | When it runs |
@@ -726,7 +801,7 @@ A script writes the functions it needs out of these three:
 | `al_actualizar(yo, segundos)` | On every image. `segundos` is the time since the last one |
 | `al_tocar(yo, jugador)` | When the player starts touching the object |
 
-`yo` is the object that carries the script. Distances are in meters, angles in degrees, and Y points up. These are the functions they can call; the names are the same in the three languages, and the code panel explains the one at the cursor:
+`yo` is the object that carries the script. Distances are in meters, angles in degrees, and Y points up. These are the functions they can call; the names are the same in every language, and the code panel explains the one at the cursor:
 
 | For | Functions |
 |---|---|
@@ -735,6 +810,8 @@ A script writes the functions it needs out of these three:
 | Measuring | `distancia`, `se_tocan`, `hay_paso`, `tiempo`, `azar` |
 | Keyboard and mouse | `tecla`, `tecla_pulsada`, `raton_x`, `raton_y` |
 | The game | `saltar`, `en_suelo`, `empujar`, `puntos`, `puntos_total`, `ganar`, `perder`, `sonar`, `mensaje`, `escribir` |
+
+**With physics.** `mover`, `girar` and `avanzar` give a rigid object the speed of that movement, so it pushes what it meets and keeps going when you stop. `poner` takes it to another place without speed, and `empujar` throws it. An object created with `copiar` falls and collides if the original did, and its children run their own scripts and nodes.
 
 Several objects can share a script. Global variables are shared between them; to give each object its own, use `memoria(yo)`, which returns 16 numbers.
 
@@ -747,13 +824,15 @@ Exported games carry their scripts already compiled.
 ## Command line
 
 ```
-cargo run --release --bin edilpir-cli -- render output.png [file] [samples]
-cargo run --release --bin edilpir-cli -- animate output.mp4 scene.edil [samples]
-cargo run --release --bin edilpir-cli -- convert input.edil output.glb
-cargo run --release --bin edilpir-cli -- bench [file]
-cargo run --release --bin edilpir-cli -- bench-render [file]
-cargo run --release --bin edilpir-stress -- [objetos | malla | pesos | caos | archivos | solidos | cambiar | cielo] [seconds] [seed]
+edilpir-cli render output.png [file] [samples]
+edilpir-cli animate output.mp4 scene.edil [samples]
+edilpir-cli convert input.edil output.glb
+edilpir-cli bench [file]
+edilpir-cli bench-render [file]
+edilpir-stress [objetos | malla | pesos | caos | archivos | solidos | cambiar | cielo] [seconds] [seed]
 ```
+
+These two programs are built together with the editor; [BUILDING.txt](BUILDING.txt) says how and where they end up.
 
 `animate` writes a video if the name ends in `.mp4`, `.avi` or `.gif`, and a folder of images if it doesn't.
 
@@ -764,7 +843,8 @@ The stress tests cover objects, meshes, weights, random input, damaged files, ch
 - Linux support is an early preview: it is tested automatically on a virtual display, but not yet on a real desktop. Sound there uses the `aplay` program and has not been tested; without it, playback is silent.
 - Play mode has one character with the shape of a capsule. The objects of the **Juego** page act on the character, not on each other. An exported game runs only on the system it was exported from, and on Linux it has only been tested with a simulated display.
 - Walking animation expects a body that stands along Y, with two or four legs. Other shapes only sway a little.
-- Scripts: with `poner` or `mover`, an object with physics changes place without gaining speed; use `empujar` for that. Objects created with `copiar` don't take part in physics, and the scripts of their children don't run. The assembly ones are for Intel and AMD processors. On Linux, the clipboard of the code panel only works inside Edilpir.
+- Scripts: above 30 meters per second, `mover` counts as a jump to another place and gives no speed. Copies of a cloth or a liquid don't take part in physics. The assembly ones are for Intel and AMD processors. On Linux, the clipboard of the code panel only works inside Edilpir.
+- Behavior nodes: up to 48 per object, and only the original creates copies, so they can't multiply without end.
 - Letters outside Western European languages appear as `?` in the interface.
 - Edit mode supports meshes of up to 1,000,000 faces. With a million selected, moving them runs at about 25 frames per second.
 - Sculpting is fluid with hundreds of thousands of triangles. With a million, it runs at about 60 frames per second, or 40 with dynamic detail.

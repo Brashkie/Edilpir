@@ -193,6 +193,8 @@ pub struct Object {
     pins: Points,
     /// Los del material.
     nodes: Nodes,
+    /// Los de lo que hace al jugar.
+    acts: Nodes,
     /// Cómo es su pelo, si lo tiene, y los puntos entre los que crece.
     hair: Strands,
     scalp: Points,
@@ -237,6 +239,7 @@ impl Object {
             physics: Physics::default(),
             pins: Points::default(),
             nodes: Nodes::default(),
+            acts: Nodes::default(),
             hair: Strands::default(),
             scalp: Points::default(),
             combed: Guides::default(),

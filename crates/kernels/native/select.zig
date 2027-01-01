@@ -20,12 +20,12 @@ const must = memory.must;
 const grain = 1 << 14;
 
 /// `body(context, parte, desde, hasta)` con todos, repartidos entre hilos.
-fn split(n: usize, context: anytype, comptime body: fn (@TypeOf(context), usize, usize, usize) void) void {
+pub fn split(n: usize, context: anytype, comptime body: fn (@TypeOf(context), usize, usize, usize) void) void {
     tasks.split(tasks.Pool.shared(), n, grain, context, body);
 }
 
-const Edge = [2]u32;
-const Mode = enum(u32) { vertex, edge, face };
+pub const Edge = [2]u32;
+pub const Mode = enum(u32) { vertex, edge, face };
 
 /// Distancia en píxeles a la que se puede acertar un vértice o arista.
 const reach = 12;
@@ -46,7 +46,7 @@ const Mark = extern struct {
 };
 
 /// La malla que se edita y sus elementos.
-const Model = extern struct {
+pub const Model = extern struct {
     positions: [*]const P,
     count: usize,
     /// Vértices de todas las caras, seguidos, y dónde acaba cada una.
@@ -61,7 +61,7 @@ const Model = extern struct {
     triangle_count: usize,
     to_world: m.Affine,
 
-    fn at(s: *const Model, v: u32) V {
+    pub fn at(s: *const Model, v: u32) V {
         return m.point(&s.to_world, s.positions[v]);
     }
 
@@ -69,12 +69,12 @@ const Model = extern struct {
         return if (f == 0) 0 else s.ends[f - 1] - 2 * f;
     }
 
-    fn face(s: *const Model, f: usize) []const u32 {
+    pub fn face(s: *const Model, f: usize) []const u32 {
         return s.corners[if (f == 0) 0 else s.ends[f - 1]..s.ends[f]];
     }
 
     /// Dónde empiezan en `edges` las de cada vértice menor.
-    fn edgeStarts(s: *const Model) []const u32 {
+    pub fn edgeStarts(s: *const Model) []const u32 {
         const starts = must(a.alloc(u32, s.count + 1));
         var next: usize = 0;
         for (s.edges[0..s.edge_count], 0..) |e, i| {
@@ -85,7 +85,7 @@ const Model = extern struct {
     }
 
     /// El número de una arista. Las de cada vértice son casi siempre muy pocas.
-    inline fn edgeNear(s: *const Model, starts: []const u32, e: Edge) ?usize {
+    pub inline fn edgeNear(s: *const Model, starts: []const u32, e: Edge) ?usize {
         for (starts[e[0]]..starts[e[0] + 1]) |i| if (s.edges[i][1] == e[1]) return i;
         return null;
     }
@@ -96,7 +96,7 @@ const Model = extern struct {
     }
 
     /// Lado de una cara, como se guardan las aristas.
-    fn side(own: []const u32, i: usize) Edge {
+    pub fn side(own: []const u32, i: usize) Edge {
         const x = own[i];
         const y = own[if (i + 1 == own.len) 0 else i + 1];
         return .{ @min(x, y), @max(x, y) };
@@ -112,14 +112,14 @@ const Model = extern struct {
 };
 
 /// Lo elegido, en el modo en el que se ha elegido.
-const Chosen = extern struct {
+pub const Chosen = extern struct {
     mode: Mode,
     /// Vértices, aristas (dos números cada una) o caras.
     items: [*]const u32,
     count: usize,
 
     /// Una marca por elemento del modo. Se salta los que ya no están en la malla.
-    fn marks(c: *const Chosen, s: *const Model) []bool {
+    pub fn marks(c: *const Chosen, s: *const Model) []bool {
         const on = flags(s.size(c.mode));
         const Context = struct { c: *const Chosen, s: *const Model, on: []bool };
         split(c.count, Context{ .c = c, .s = s, .on = on }, struct {
@@ -148,7 +148,7 @@ inline fn set(on: *bool) void {
     @atomicStore(bool, on, true, .monotonic);
 }
 
-fn flags(n: usize) []bool {
+pub fn flags(n: usize) []bool {
     const on = must(a.alloc(bool, n));
     @memset(on, false);
     return on;
@@ -156,7 +156,7 @@ fn flags(n: usize) []bool {
 
 /// Expresa lo elegido como elementos de otro modo. Al pasar a más detalle, los que
 /// forman parte de lo elegido; a menos, los que están enteros.
-fn converted(s: *const Model, c: *const Chosen, want: Mode) []bool {
+pub fn converted(s: *const Model, c: *const Chosen, want: Mode) []bool {
     const own = c.marks(s);
     if (want == c.mode) return own;
     defer a.free(own);
@@ -218,7 +218,7 @@ export fn edilpir_select_as(s: *const Model, c: *const Chosen, want: Mode, out: 
     return gather(on, out);
 }
 
-fn gather(on: []const bool, out: [*]u32) usize {
+pub fn gather(on: []const bool, out: [*]u32) usize {
     const Context = struct { on: []const bool, out: [*]u32, starts: [tasks.most_parts + 1]usize = @splat(0) };
     var c: Context = .{ .on = on, .out = out };
     split(on.len, &c, struct {
@@ -244,7 +244,7 @@ fn gather(on: []const bool, out: [*]u32) usize {
 // ------------------------------------------------------------------- acertar
 
 /// Desde dónde se señala, en píxeles.
-const Pointer = extern struct { camera: Camera, size: F2, mouse: F2 };
+pub const Pointer = extern struct { camera: Camera, size: F2, mouse: F2 };
 
 /// Cuánto hay que avanzar por un rayo para tocar un triángulo.
 fn hit(s: *const Model, t: [3]u32, origin: V, ray: V) ?f32 {
@@ -450,7 +450,7 @@ export fn edilpir_select_on(s: *const Model, c: *const Chosen, want: Mode, out: 
 const testing = std.testing;
 
 /// Dos cuadrados que comparten una arista: 0-1-4-3 y 1-2-5-4.
-const sample: Model = .{
+pub const sample: Model = .{
     .positions = &[_]P{ .{ -1, 0, 0 }, .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ -1, 1, 0 }, .{ 0, 1, 0 }, .{ 1, 1, 0 } },
     .count = 6,
     .corners = &[_]u32{ 0, 1, 4, 3, 1, 2, 5, 4 },
@@ -463,7 +463,7 @@ const sample: Model = .{
     .to_world = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, 0 } },
 };
 
-const front: Camera = .{ .eye = .{ 0, 0.5, 4 }, .right = .{ 1, 0, 0 }, .up = .{ 0, 1, 0 }, .forward = .{ 0, 0, -1 }, .tan_half_fov = 0.5, .near = 0.01 };
+pub const front: Camera = .{ .eye = .{ 0, 0.5, 4 }, .right = .{ 1, 0, 0 }, .up = .{ 0, 1, 0 }, .forward = .{ 0, 0, -1 }, .tan_half_fov = 0.5, .near = 0.01 };
 
 fn expectAs(mode: Mode, items: []const u32, want: Mode, goal: []const u32) !void {
     var out: [7]u32 = undefined;

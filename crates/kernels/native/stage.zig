@@ -107,8 +107,10 @@ pub const Pixel = extern struct {
     normal: [3]f32,
     /// Cuántas veces no era el cielo.
     hits: f32,
+    /// Suma de los cuadrados de la luminosidad de cada muestra: cuánto varían.
+    square: f32,
 
-    pub const none: Pixel = .{ .color = @splat(0), .count = 0, .albedo = @splat(0), .depth = 0, .normal = @splat(0), .hits = 0 };
+    pub const none: Pixel = .{ .color = @splat(0), .count = 0, .albedo = @splat(0), .depth = 0, .normal = @splat(0), .hits = 0, .square = 0 };
 };
 
 const V = m.V;

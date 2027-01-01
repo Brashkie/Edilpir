@@ -349,7 +349,7 @@ pub const Clay = struct {
         normal: V,
         /// Con signo: negativa hunde en vez de inflar.
         strength: f32,
-        kind: enum { inflate, smooth, flatten, pinch, layer, crease },
+        kind: enum { inflate, smooth, flatten, pinch, layer, crease, scrape, twist },
     };
 
     /// Devuelve cuántos vértices ha movido.
@@ -364,7 +364,7 @@ pub const Clay = struct {
         // Plano medio de la zona, para aplanar y para poner capas encima.
         var middle = splat(0);
         var total: f32 = 0;
-        if (brush.kind == .flatten or brush.kind == .layer) {
+        if (brush.kind == .flatten or brush.kind == .layer or brush.kind == .scrape) {
             for (chosen) |v| {
                 const d = s.at(v) - center;
                 const w = weight(dot(d, d), brush.radius);
@@ -388,6 +388,13 @@ pub const Clay = struct {
                 },
                 .smooth => p + (s.neighborMean(v) - p) * splat(w),
                 .flatten => p - normal * splat(dot(p - middle, normal) * w),
+                // Solo lo que sobresale o, al revés, solo lo que falta.
+                .scrape => blk: {
+                    const high = dot(p - middle, normal);
+                    break :blk if ((high > 0) == (w > 0)) p - normal * splat(high * @min(@abs(w), 1)) else p;
+                },
+                // Gira alrededor de la normal, más cuanto más al centro.
+                .twist => center + d * splat(@cos(w)) + cross(normal, d) * splat(@sin(w)) + normal * splat(dot(normal, d) * (1 - @cos(w))),
                 .pinch => p - (d - normal * splat(dot(d, normal))) * splat(w),
                 // Rellena hasta una altura sobre el plano medio, y no más.
                 .layer => blk: {
@@ -909,6 +916,31 @@ test "ajustar el detalle no cambia la forma ni abre la malla" {
         try testing.expectApproxEqAbs(p[0] + p[2], uv[0], 1e-4);
         try testing.expectApproxEqAbs(p[1], uv[1], 1e-4);
     };
+}
+
+test "raspar solo baja lo que sobresale, al revés solo rellena, y torcer gira sin levantar" {
+    var random = std.Random.DefaultPrng.init(3);
+    for ([_]struct { @FieldType(Clay.Dab, "kind"), f32 }{ .{ .scrape, 0.8 }, .{ .scrape, -0.8 }, .{ .twist, 0.4 } }) |case| {
+        const s = edilpir_clay_create(&box_points, 8, &box_faces, 12, null).?;
+        defer edilpir_clay_destroy(s);
+        _ = s.refine(&.{ .center = .{ 0, 0, 1 }, .radius = 0.8, .length = 0.08, .join = false, .limit = 1 << 20 });
+        // Bultos y hoyos en la cara de delante.
+        for (0..s.positions.items.len) |v| {
+            const p = s.at(@intCast(v));
+            if (p[2] > 0.999 and @max(@abs(p[0]), @abs(p[1])) < 0.9) s.move(@intCast(v), p + V{ 0, 0, random.random().float(f32) * 0.1 - 0.05 });
+        }
+        const old = try testing.allocator.dupe(P, s.positions.items);
+        defer testing.allocator.free(old);
+        try testing.expect(try s.apply(&.{ .center = .{ 0, 0, 1 }, .radius = 0.7, .normal = .{ 0, 0, 1 }, .strength = case[1], .kind = case[0] }) > 20);
+        for (old, s.positions.items) |was, is| {
+            const d = @as(V, is) - @as(V, was);
+            switch (case[0]) {
+                .scrape => try testing.expect(d[2] * case[1] <= 1e-6 and @abs(d[0]) + @abs(d[1]) < 1e-5),
+                else => try testing.expectApproxEqAbs(std.math.hypot(was[0], was[1]), std.math.hypot(is[0], is[1]), 1e-4),
+            }
+            if (case[0] == .twist) try testing.expectApproxEqAbs(0, d[2], 1e-5);
+        }
+    }
 }
 
 test "esculpir al azar deja siempre una malla cerrada y finita" {

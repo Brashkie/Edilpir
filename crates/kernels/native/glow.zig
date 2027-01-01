@@ -190,6 +190,67 @@ export fn edilpir_glow_update(shown: *stage.Glow, world: *const World, shapes: [
     return g.aim(shapes[0..count], size, sun);
 }
 
+/// Qué cuadros del mapa de sombras hay que rehacer al pasar de unos objetos a otros con el
+/// mismo sol, y en `keep`, qué objetos dan en alguno. Falso si no hay ninguno.
+export fn edilpir_glow_stale(sun: *const Sun, size: u32, old: [*]const looks.Shape, old_count: usize, new: [*]const looks.Shape, count: usize, tiles: [*]u8, keep: [*]u8) bool {
+    const side = size / looks.tile_size;
+    @memset(tiles[0 .. side * side], 0);
+    var any = false;
+    for (0..@max(old_count, count)) |i| {
+        if (i < old_count and i < count and same(&old[i], &new[i])) continue;
+        any = true;
+        // De donde se ha ido y adonde ha llegado.
+        if (i < old_count) mark(tiles, side, over(sun, side, &old[i]));
+        if (i < count) mark(tiles, side, over(sun, side, &new[i]));
+    }
+    if (any) for (new[0..count], keep[0..count]) |*s, *k| {
+        const box = over(sun, side, s);
+        k.* = 0;
+        for (box[1]..box[3]) |y| for (tiles[y * side + box[0] .. y * side + box[2]]) |t| {
+            k.* |= t;
+        };
+    };
+    return any;
+}
+
+fn same(s: *const looks.Shape, t: *const looks.Shape) bool {
+    return s.positions == t.positions and s.triangle_count == t.triangle_count and std.meta.eql(s.transform, t.transform);
+}
+
+fn mark(tiles: [*]u8, side: usize, box: [4]usize) void {
+    for (box[1]..box[3]) |y| @memset(tiles[y * side + box[0] .. y * side + box[2]], 1);
+}
+
+/// Los cuadros del mapa que puede tocar un objeto: desde qué columna y fila, y hasta cuáles.
+fn over(sun: *const Sun, side: usize, s: *const looks.Shape) [4]usize {
+    const half = (@as(V, s.high) - @as(V, s.low)) * splat(0.5);
+    const center = m.point(&s.transform, @as(V, s.low) + half) - @as(V, sun.eye);
+    const count: f32 = @floatFromInt(side);
+    var box: [4]usize = undefined;
+    const Reach = struct {
+        fn along(t: *const m.Affine, h: V, way: V) f32 {
+            return @abs(dot(t[0], way)) * h[0] + @abs(dot(t[1], way)) * h[1] + @abs(dot(t[2], way)) * h[2];
+        }
+    };
+    const near = dot(center, sun.forward) - Reach.along(&s.transform, half, sun.forward);
+    // Tan cerca del ojo no se sabe cuánto ocupa.
+    if (!(near > sun.near)) return .{ 0, 0, side, side };
+    for ([2]V{ sun.right, -@as(V, sun.up) }, 0..) |way, i| {
+        const middle = dot(center, way);
+        const reach = Reach.along(&s.transform, half, way);
+        const scale = 0.5 * count / (near * sun.tan_half_fov);
+        const far = 0.5 * count / ((near + 2 * Reach.along(&s.transform, half, sun.forward)) * sun.tan_half_fov);
+        const low = middle - reach;
+        const high = middle + reach;
+        // Lo más a un lado que puede caer, esté cerca o lejos, y un píxel de más.
+        const from = @min(low * scale, low * far) + count * 0.5 - 0.05;
+        const to = @max(high * scale, high * far) + count * 0.5 + 0.05;
+        box[i] = @intFromFloat(std.math.clamp(@floor(from), 0, count));
+        box[i + 2] = @max(box[i], @as(usize, @intFromFloat(std.math.clamp(@ceil(to), 0, count))));
+    }
+    return box;
+}
+
 /// El mapa de sombras ya está hecho.
 export fn edilpir_glow_shade(shown: *stage.Glow, shades: [*]const f32, size: u32) void {
     shown.shades = shades;

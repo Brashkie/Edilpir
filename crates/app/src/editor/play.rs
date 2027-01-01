@@ -17,6 +17,7 @@ use edilpir_kernels::render::fit;
 use edilpir_kernels::walk::{Obstacle, Walker, Wish, clear};
 use edilpir_platform::Player;
 use edilpir_scene::{Physics, PhysicsKind, Role, RoleKind, Simulation};
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 /// Lo que mide quien no tiene cuerpo.
@@ -173,6 +174,8 @@ pub(super) struct Game {
     /// Tamaño al que se dibuja, por lado, y lo que cuesta.
     detail: f32,
     cost: f32,
+    /// Cómo eran el color y el brillo de los que los han cambiado.
+    first: HashMap<ObjectId, ([f32; 3], f32)>,
     /// Los scripts en marcha, lo último que han escrito y por qué se han parado.
     coded: Option<Box<Coded>>,
     pub notes: Vec<String>,
@@ -207,7 +210,7 @@ fn only<'a>(scene: &'a Scene, ids: &HashSet<ObjectId>) -> Vec<Obstacle<'a>> {
 fn shape(mesh: &Mesh, place: Affine) -> Option<Obstacle<'_>> {
     let (low, high) = mesh.bounds()?;
     // SAFETY: las mallas solo se hacen con triángulos que usan sus puntos.
-    Some(unsafe { Obstacle::new(Vec3::arrays(mesh.positions()), mesh.triangles(), (low.to_array(), high.to_array()), place.columns()) })
+    Some(unsafe { Obstacle::new(Vec3::arrays(mesh.positions()), mesh.triangles(), (low.to_array(), high.to_array()), mesh.groups(), place.columns()) })
 }
 
 impl Game {
@@ -285,6 +288,7 @@ impl Game {
             orbit,
             detail: 0.8,
             cost: 0.0,
+            first: HashMap::new(),
             coded: None,
             notes: Vec::new(),
             fault: None,
@@ -741,9 +745,7 @@ impl Editor {
         let base = scene.clone();
         self.resolve_links(&mut scene);
         let mut game = Game::new((base, scene), chosen, *self.main_orbit(), &self.pool);
-        if let Some((program, sources)) = program
-            && let Err(error) = game.begin_scripts(&program, sources)
-        {
+        if let Err(error) = game.begin_scripts(program) {
             self.message = error;
         }
         self.document.select(None);
@@ -774,7 +776,7 @@ impl Editor {
             Event::Key(Key::Escape | Key::F5, _) => self.stop_game(),
             Event::Key(Key::Char('R'), _) => {
                 // Los scripts siguen compilados: empieza en el acto.
-                let coded = game.coded.take().map(|c| c.program());
+                let coded = game.coded.take().and_then(|c| c.program());
                 self.stop_game();
                 self.begin_game(coded);
             }

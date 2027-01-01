@@ -185,7 +185,7 @@ pub const Op = enum(u32) { output, material, color, place, noise, cells, waves, 
 pub const op_count = @typeInfo(Op).@"enum".fields.len;
 
 /// Da un color, un sitio, o tres veces el mismo número.
-pub const Node = wiring.Node(Op, &kinds);
+pub const Node = wiring.Node(Op, &kinds, true);
 const Input = wiring.Input;
 
 const place: Input = .{ .name = "Lugar" };

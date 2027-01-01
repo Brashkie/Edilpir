@@ -14,7 +14,7 @@ use edilpir_scene::ObjectId;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-pub use edilpir_kernels::select::Mode;
+pub use edilpir_kernels::select::{Mode, Spread};
 
 /// Por encima, cada operación dejaría de ser interactiva.
 pub const MAX_FACES: usize = 1_000_000;
@@ -86,6 +86,10 @@ pub struct Viewpoint {
     pub camera: Camera,
     pub size: (f32, f32),
     pub mouse: (f32, f32),
+}
+
+fn pointer(view: &Viewpoint) -> Pointer {
+    Pointer { camera: native(&view.camera), size: view.size.into(), mouse: view.mouse.into() }
 }
 
 fn sides(face: &[u32]) -> impl Iterator<Item = Edge> {
@@ -271,6 +275,54 @@ impl EditState {
         self.choose(self.items(numbers));
     }
 
+    /// Extiende la selección. Falso si no hay de dónde: un bucle necesita una arista.
+    pub fn spread(&mut self, how: Spread) -> bool {
+        let numbers = self.model(&Affine::IDENTITY).spread(&self.chosen(), how, self.mode);
+        if numbers.is_empty() && matches!(how, Spread::Loop | Spread::Ring) {
+            return false;
+        }
+        self.choose(self.items(numbers));
+        true
+    }
+
+    /// Selecciona el bucle o el anillo que pasa por la arista que hay bajo el ratón; entre
+    /// caras, la tira que la cruza. Con `add` se suma a la selección.
+    pub fn click_loop(&mut self, how: Spread, view: &Viewpoint, to_world: &Affine, add: bool) {
+        let found = match self.mode {
+            Mode::Face => {
+                let face = self.pick(Mode::Face, view, to_world);
+                face.and_then(|f| self.model(to_world).side(&pointer(view), f))
+            }
+            _ => self.pick(Mode::Edge, view, to_world),
+        };
+        let Some(found) = found else { return };
+        let start = Chosen { mode: Mode::Edge, items: &self.edges[found as usize] };
+        let mut numbers = self.model(to_world).spread(&start, how, self.mode);
+        if add {
+            numbers.extend(self.chosen_as(self.mode));
+        }
+        self.choose(self.items(Selection::of(numbers).0));
+    }
+
+    /// Vértices que siguen a los elegidos hasta `radius`, y cuánto, desde las posiciones
+    /// de otra malla con las mismas caras.
+    pub fn soft(&self, from: &EditMesh, to_world: &Affine, chosen: &[u32], radius: f32) -> (Vec<u32>, Vec<f32>) {
+        Model { positions: Vec3::arrays(&from.positions), ..self.model(to_world) }.soft(chosen, radius)
+    }
+
+    /// Las posiciones con lo elegido, o todo, más parejo.
+    pub fn relaxed(&self, times: u32) -> Vec<Vec3> {
+        let all: Vec<u32>;
+        let chosen = match self.vertices() {
+            [] => {
+                all = (0..self.mesh.positions.len() as u32).collect();
+                &all
+            }
+            some => some,
+        };
+        Vec3::list(&self.model(&Affine::IDENTITY).relaxed(chosen, times))
+    }
+
     /// Marcas para saber qué elementos del modo actual se ven.
     pub fn probes(&self, to_world: &Affine, list: &mut Vec<Mark>) {
         Mark::fill(list, |list| self.model(to_world).probes(self.mode, list))
@@ -305,8 +357,7 @@ impl EditState {
     }
 
     fn pick(&self, mode: Mode, view: &Viewpoint, to_world: &Affine) -> Option<u32> {
-        let pointer = Pointer { camera: native(&view.camera), size: view.size.into(), mouse: view.mouse.into() };
-        self.model(to_world).pick(&pointer, mode)
+        self.model(to_world).pick(&pointer(view), mode)
     }
 
     // -------------------------------------------------------------- dibujo

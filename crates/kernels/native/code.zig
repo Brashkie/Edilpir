@@ -41,7 +41,7 @@ const Given = extern struct {
     note_count: usize,
 };
 
-const tongues = [_][]const u8{ "C", "Zig", "Ensamblador" };
+const tongues = [_][]const u8{ "C", "Zig", "Ensamblador", "Fortran" };
 const none = bars.none;
 /// Deshacer guarda esto como mucho.
 const most_changes = 500;
@@ -114,10 +114,11 @@ fn meaning(word: []const u8) ?[]const u8 {
     return null;
 }
 
-const keywords = [3][]const []const u8{
+const keywords = [4][]const []const u8{
     &.{ "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "false", "float", "for", "if", "int", "long", "return", "short", "signed", "sizeof", "static", "struct", "switch", "true", "typedef", "union", "unsigned", "void", "while", "NULL", "Objeto", "Punto" },
     &.{ "and", "bool", "break", "catch", "comptime", "const", "continue", "defer", "else", "enum", "error", "f32", "f64", "false", "fn", "for", "i32", "if", "inline", "null", "or", "orelse", "pub", "return", "struct", "switch", "true", "try", "u32", "u64", "u8", "undefined", "unreachable", "usize", "var", "void", "while" },
     &.{ "add", "addss", "and", "call", "cmp", "comiss", "divss", "dword", "ja", "jb", "je", "jmp", "jne", "lea", "mov", "movaps", "movss", "mulss", "pop", "ptr", "push", "ret", "sub", "subss", "xor", "xorps" },
+    &.{ "abs", "allocatable", "allocate", "call", "case", "character", "contains", "cycle", "do", "else", "elseif", "end", "enddo", "endif", "exit", "false", "function", "if", "implicit", "in", "inout", "integer", "intent", "interface", "logical", "max", "merge", "min", "module", "none", "not", "only", "optional", "or", "and", "out", "parameter", "pointer", "program", "punto", "real", "result", "return", "save", "select", "stop", "subroutine", "target", "then", "true", "type", "use", "value", "while" },
 };
 
 const Tint = enum { plain, keyword, call, number, string, comment, sign };
@@ -154,16 +155,17 @@ const Painter = struct {
         const rest = t[start..];
         var end = start + 1;
         const tint: Tint = kind: {
-            if (std.mem.startsWith(u8, rest, "//") or (c == '#' and p.tongue != 1)) {
+            // En Fortran se comenta con «!», y «//» une textos.
+            if (if (p.tongue == 3) c == '!' or c == '#' else std.mem.startsWith(u8, rest, "//") or (c == '#' and p.tongue != 1)) {
                 end = start + (std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len);
                 break :kind if (c == '#') .keyword else .comment;
             }
-            if (std.mem.startsWith(u8, rest, "/*") and p.tongue != 1) {
+            if (std.mem.startsWith(u8, rest, "/*") and p.tongue != 1 and p.tongue != 3) {
                 end = if (std.mem.indexOfPos(u8, t, start + 2, "*/")) |e| e + 2 else t.len;
                 break :kind .comment;
             }
             if (c == '"' or c == '\'') {
-                while (end < t.len and t[end] != c and t[end] != '\n') end += if (t[end] == '\\' and end + 1 < t.len) 2 else 1;
+                while (end < t.len and t[end] != c and t[end] != '\n') end += if (t[end] == '\\' and p.tongue != 3 and end + 1 < t.len) 2 else 1;
                 if (end < t.len and t[end] == c) end += 1;
                 break :kind .string;
             }
@@ -174,7 +176,8 @@ const Painter = struct {
             if (letter(c) or c == '@') {
                 while (end < t.len and letter(t[end])) end += 1;
                 const word = t[start..end];
-                for (keywords[@min(p.tongue, 2)]) |k| if (std.mem.eql(u8, k, word)) break :kind .keyword;
+                // Fortran no distingue las mayúsculas.
+                for (keywords[@min(p.tongue, 3)]) |k| if (if (p.tongue == 3) std.ascii.eqlIgnoreCase(k, word) else std.mem.eql(u8, k, word)) break :kind .keyword;
                 if (meaning(word) != null or c == '@') break :kind .call;
                 break :kind if (end < t.len and t[end] == '(') .call else .plain;
             }
@@ -637,7 +640,7 @@ export fn edilpir_code_panel(u: *Ui, r: *const Rect, mono: *const interface.Font
     u.canvas.icon(.code, .{ .x = r.x + gap * 2, .y = top + gap, .w = text, .h = text }, interface.accent);
     var room: [200]u8 = undefined;
     const named = g.name.slice();
-    const title = if (named.len == 0) "Elige un objeto con script" else if (g.shared > 0) bars.print(&room, "{s} · {s} · lo comparte con {d} más", .{ named, tongues[@min(g.tongue, 2)], g.shared }) else bars.print(&room, "{s} · {s}", .{ named, tongues[@min(g.tongue, 2)] });
+    const title = if (named.len == 0) "Elige un objeto con script" else if (g.shared > 0) bars.print(&room, "{s} · {s} · lo comparte con {d} más", .{ named, tongues[@min(g.tongue, 3)], g.shared }) else bars.print(&room, "{s} · {s}", .{ named, tongues[@min(g.tongue, 3)] });
     const from = r.x + gap * 3 + text;
     u.label(.{ .x = from, .y = top, .w = x - from - gap, .h = high }, title, interface.text_color);
 
@@ -884,7 +887,7 @@ test "cualquier tecla en cualquier sitio" {
         try testing.expect(c.cursor <= c.text.items.len and c.mark <= c.text.items.len);
         try testing.expect(std.unicode.utf8ValidateSlice(c.slice()));
         try testing.expect(std.unicode.utf8ValidateSlice(c.slice()[0..c.cursor]));
-        var painter: Painter = .{ .text = c.slice(), .tongue = @intCast(i % 3) };
+        var painter: Painter = .{ .text = c.slice(), .tongue = @intCast(i % 4) };
         while (painter.at < c.text.items.len) {
             const before = painter.at;
             _ = painter.next();

@@ -1,4 +1,5 @@
-//! Los nodos del material del objeto elegido, o los de la composición.
+//! Los nodos del material del objeto elegido, los de la composición o los de lo que hace un
+//! objeto al jugar.
 //!
 //! El panel es del núcleo (`crates/kernels/native/graph.zig`): trabaja sobre una copia
 //! de los nodos, y aquí se ponen en su sitio.
@@ -20,7 +21,7 @@ struct State {
     what: u32,
     which: u32,
     seen: u32,
-    /// Qué lista se ve: la del material o la de la composición.
+    /// Qué lista se ve: la del material, la de la composición o la de lo que hace al jugar.
     list: u32,
 }
 
@@ -88,7 +89,7 @@ pub(super) fn height(font: &Font, gap: i32) -> i32 {
 }
 
 impl Editor {
-    /// Abre los nodos del material (0) o los de la composición (1). Si ya se ven, los cierra.
+    /// Abre los nodos del material (0), los de la composición (1) o los de al jugar (2). Si ya se ven, los cierra.
     pub(super) fn toggle_nodes(&mut self, list: u32) {
         self.graph.open = self.graph.shown() != list as u8 + 1;
         if self.graph.state.list != list {
@@ -104,13 +105,13 @@ impl Editor {
 
     pub(super) fn draw_nodes(&mut self, ui: &mut Ui, r: Rect, gap: i32) {
         self.graph.rect = r;
-        let composing = self.graph.state.list == 1;
+        let (composing, playing) = (self.graph.state.list == 1, self.graph.state.list == 2);
         let object = self.document.selection().and_then(|id| self.document.scene.get(id));
         let empty = Node { op: 0, mode: 0, links: [u32::MAX; 6], values: [0.0; 12], at: [0.0; 2] };
         let mut nodes = [empty; MOST];
         let (scene, frame) = (&self.document.scene, self.now());
         let steps = scene.timeline.steps_at(frame as f32);
-        let own = if composing { &steps[..] } else { object.map_or(&[][..], |o| o.nodes()) };
+        let own = if composing { &steps[..] } else { object.map_or(&[][..], |o| if playing { o.acts() } else { o.nodes() }) };
         nodes[..own.len()].copy_from_slice(own);
         let mut shows = [Text::NONE; MOST];
         for (name, node) in shows.iter_mut().zip(own).filter(|_| composing) {
@@ -147,7 +148,7 @@ impl Editor {
         };
         self.begin_change();
         let scene = &mut self.document.scene;
-        let done = if composing { Some(scene.timeline.compose(new, extra.moves)) } else { id.and_then(|id| scene.get_mut(id)).map(|o| o.set_nodes(new)) };
+        let done = if composing { Some(scene.timeline.compose(new, extra.moves)) } else { id.and_then(|id| scene.get_mut(id)).map(|o| if playing { o.set_acts(new) } else { o.set_nodes(new) }) };
         if let Some(Err(error)) = done {
             self.message = error;
         }

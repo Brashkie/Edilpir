@@ -167,6 +167,8 @@ pub const Collider = struct {
     held: bool = false,
     /// Había algo debajo al empezar.
     propped: bool = false,
+    /// Ya no está: nadie choca con él.
+    gone: bool = false,
     safe: struct { at: V, turn: Q } = .{ .at = m.zero, .turn = .{ 0, 0, 0, 1 } },
 
     // Solo de los obstáculos: dónde están los puntos al empezar y acabar el fotograma.
@@ -192,6 +194,13 @@ pub const Collider = struct {
             };
             b.* = .{ axes[0], axes[1], axes[2] };
         }
+    }
+
+    /// Una caja que no toca nada.
+    fn hide(c: *Collider) void {
+        c.low = splat(std.math.inf(f32));
+        c.high = splat(-std.math.inf(f32));
+        c.rush = 0;
     }
 
     pub fn solid(c: *const Collider) bool {
@@ -458,6 +467,10 @@ pub const World = struct {
     time: f32 = 0,
     /// Hay cuerpos que aguantan y aún no se ha mirado en qué se apoyan.
     unproven: bool = false,
+    /// Se ha quitado alguno: puede que otro se haya quedado sin apoyo.
+    shaken: bool = false,
+    /// Los quitados cuyo sitio puede ocupar otro.
+    spare: List(u32) = .{},
 
     // Partículas de todas las telas.
     at: List(V) = .{},
@@ -578,8 +591,36 @@ pub const World = struct {
         c.held = held_up;
         c.asleep = held_up;
         w.unproven = w.unproven or held_up;
+        // En un juego se crean y se quitan sin parar: se aprovechan los sitios.
+        if (w.spare.pop()) |i| {
+            try w.entries.append(a, .{ .collider = i });
+            w.colliders.items[i] = c;
+            return;
+        }
         try w.entries.append(a, .{ .collider = @intCast(w.colliders.items.len) });
         try w.colliders.append(a, c);
+    }
+
+    /// Quita un cuerpo o un obstáculo. Su número no lo tendrá otro.
+    fn remove(w: *World, index: usize) Allocator.Error!void {
+        const i = w.entries.items[index].collider;
+        const c = &w.colliders.items[i];
+        if (c.gone) return;
+        // Lo que descansaba en él se cae.
+        for (w.colliders.items) |*o| {
+            if (o.asleep and !o.held and !o.gone and meet(o.low, o.high, c.low, c.high, 0.02 + 0.1 * @min(c.radius, o.radius))) o.wake();
+        }
+        c.gone = true;
+        c.asleep = true;
+        c.held = false;
+        c.moving = false;
+        c.hide();
+        w.shaken = true;
+        // Las copias usan la forma del primero, que se queda.
+        for (w.molds.items) |mold| {
+            if (mold.collider == i) return;
+        }
+        if (c.solid()) try w.spare.append(w.arena.allocator(), i);
     }
 
     /// Un cuerpo igual que otro, movido y girado, usa su misma forma. Con miles de copias
@@ -851,7 +892,8 @@ pub const World = struct {
             };
             w.unproven = false;
         }
-        var woken = false;
+        var woken = w.shaken;
+        w.shaken = false;
         for (try w.candidates(span, fall)) |both| {
             const i: u32 = @intCast(both >> 32);
             const j: u32 = @truncate(both);
@@ -924,6 +966,10 @@ pub const World = struct {
 
         fn part(n: Boxes, _: usize, from: usize, to: usize) void {
             for (n.w.colliders.items[from..to]) |*c| {
+                if (c.gone) {
+                    c.hide();
+                    continue;
+                }
                 if (c.solid()) {
                     // Caja de la caja girada.
                     const middle = (c.shape.low + c.shape.high) * splat(0.5);
@@ -956,13 +1002,14 @@ pub const World = struct {
         w.near.clearRetainingCapacity();
         var low = splat(std.math.inf(f32));
         var high = splat(-std.math.inf(f32));
-        for (all) |*c| if (c.solid()) {
+        for (all) |*c| if (c.solid() and !c.gone) {
             low = @min(low, c.at);
             high = @max(high, c.at);
         };
         const wide = high - low;
         const axis: usize = if (wide[0] >= wide[1] and wide[0] >= wide[2]) 0 else if (wide[2] >= wide[1]) 2 else 1;
         for (all, 0..) |*c, i| {
+            if (c.gone) continue;
             // La suma de los dos es al menos lo que puede acercarse la pareja.
             const reach = splat((c.body.gap + (c.rush + fall) * span * 1.5 + 0.01 * c.radius) * 1.001 + 1e-6);
             const own: Reach = .{ .low = c.low - reach, .high = c.high + reach, .index = @intCast(i), .solid = c.solid() };
@@ -2244,6 +2291,14 @@ fn frame(a: V, b: V, c: V) ?[3]V {
 }
 
 /// El giro que lleva los ejes del mundo a esos.
+/// Un giro detrás de otro.
+fn after(a: Q, b: Q) Q {
+    const u: V = .{ a[0], a[1], a[2] };
+    const v: V = .{ b[0], b[1], b[2] };
+    const s = u * splat(b[3]) + v * splat(a[3]) + cross(u, v);
+    return .{ s[0], s[1], s[2], a[3] * b[3] - dot(u, v) };
+}
+
 fn turnOf(axes: [3]V) Q {
     const t = axes[0][0] + axes[1][1] + axes[2][2];
     var q: Q = undefined;
@@ -2407,19 +2462,42 @@ export fn edilpir_world_wet(w: *const World, feet: *const P, radius: f32, height
     return found.share;
 }
 
-/// Suma una velocidad a un cuerpo rígido, y lo despierta. Con `there`, además, lo lleva a
-/// otro sitio de golpe y lo deja quieto antes.
-export fn edilpir_world_kick(w: *World, index: usize, speed: *const P, there: ?*const P) void {
+/// Suma una velocidad a un cuerpo rígido, y lo despierta.
+export fn edilpir_world_kick(w: *World, index: usize, speed: *const P) void {
     const c = &w.colliders.items[w.entries.items[index].collider];
     c.wake();
-    if (there) |by| {
-        c.at += @as(V, by.*);
-        c.last_at = c.at;
-        c.safe.at = c.at;
-        c.speed = m.zero;
-        c.spin = m.zero;
-    }
     c.speed += @as(V, speed.*);
+}
+
+/// Pone a un cuerpo rígido la velocidad y el giro (en radianes por segundo) que se den. Lo
+/// que no sea un número se queda como está.
+export fn edilpir_world_drive(w: *World, index: usize, speed: *const P, spin: *const P) void {
+    const c = &w.colliders.items[w.entries.items[index].collider];
+    c.wake();
+    for (0..3) |k| {
+        if (std.math.isFinite(speed[k])) c.speed[k] = speed[k];
+        if (std.math.isFinite(spin[k])) c.spin[k] = spin[k];
+    }
+}
+
+/// Lleva de golpe un cuerpo rígido a donde se diga, como lo cuenta `edilpir_world_place`, y lo
+/// deja quieto.
+export fn edilpir_world_seat(w: *World, index: usize, place: *const m.Affine) void {
+    const c = &w.colliders.items[w.entries.items[index].collider];
+    c.wake();
+    c.at = @as(V, m.vector(place, c.start)) + @as(V, place[3]);
+    c.turn = after(turnOf(.{ place[0], place[1], place[2] }), c.first_turn);
+    c.last_at = c.at;
+    c.last_turn = c.turn;
+    c.safe = .{ .at = c.at, .turn = c.turn };
+    c.speed = m.zero;
+    c.spin = m.zero;
+}
+
+/// Quita un cuerpo rígido o un obstáculo. Falso si falta memoria.
+export fn edilpir_world_remove(w: *World, index: usize) bool {
+    w.remove(index) catch return false;
+    return true;
 }
 
 /// Lo que se ha movido un cuerpo rígido desde el comienzo.
@@ -2513,6 +2591,61 @@ test "una torre se queda en pie y una caja en cuesta resbala según el rozamient
         // g (sen 30 - 0,3 cos 30) / 2 = 1,18 metros en un segundo.
         if (k == 0) try testing.expect(moved < 0.02) else try testing.expectApproxEqAbs(1.18, moved, 0.1);
     }
+}
+
+test "se quitan, se añaden y se llevan de un sitio a otro con todo en marcha" {
+    const w = open(.{ 0, 0, 0 });
+    defer edilpir_world_close(w);
+    const run = struct {
+        fn run(o: *World, frames: usize) !void {
+            for (0..frames) |_| try testing.expect(edilpir_world_run(o, null));
+        }
+    }.run;
+    const box = struct {
+        fn add(o: *World, at: P) !void {
+            try addMoved(o, plain, &collide.cube_points, &collide.cube_triangles, 0.5, at, .{ 0, 0, 0 }, &.{});
+        }
+    };
+    try addFloor(w);
+    for (0..3) |i| try box.add(w, .{ 0, 0.51 + 1.01 * @as(f32, @floatFromInt(i)), 0 });
+    try run(w, 60);
+    try testing.expect(w.colliders.items[3].asleep);
+    // Sin el de abajo, los otros dos bajan.
+    try testing.expect(edilpir_world_remove(w, 1) and edilpir_world_remove(w, 1));
+    try run(w, 60);
+    try testing.expectApproxEqAbs(0.51, placeOfBody(w, 2)[1], 0.02);
+    try testing.expectApproxEqAbs(1.52, placeOfBody(w, 3)[1], 0.03);
+    // Las copias nuevas chocan, y su sitio se aprovecha; el del primero, no, que da la forma.
+    for (4..40) |i| {
+        try box.add(w, .{ 0, 4, 0 });
+        try run(w, 2);
+        if (i < 39) try testing.expect(edilpir_world_remove(w, i));
+    }
+    try testing.expect(w.colliders.items.len == 5);
+    try run(w, 60);
+    try testing.expectApproxEqAbs(2.53, placeOfBody(w, 39)[1], 0.05);
+    // De golpe a otro sitio, girado, y vuelve a caer.
+    const place: m.Affine = .{ .{ 0, 0, -1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 }, .{ 5, 3, 2 } };
+    edilpir_world_seat(w, 39, &place);
+    var out: m.Affine = undefined;
+    edilpir_world_place(w, 39, &out);
+    for (out, place) |x, y| for (x, y) |p, q| try testing.expectApproxEqAbs(q, p, 1e-4);
+    try run(w, 48);
+    edilpir_world_place(w, 39, &out);
+    try testing.expectApproxEqAbs(0.51, placeOfBody(w, 39)[1], 0.01);
+    // Con una velocidad a lo ancho sigue cayendo por su cuenta.
+    const nan = std.math.nan(f32);
+    edilpir_world_seat(w, 39, &.{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 0, 2, 5 } });
+    const from = placeOfBody(w, 39);
+    for (0..12) |_| {
+        edilpir_world_drive(w, 39, &.{ 2, nan, nan }, &.{ nan, 1, nan });
+        try run(w, 1);
+    }
+    const to = placeOfBody(w, 39);
+    try testing.expectApproxEqAbs(1, to[0] - from[0], 0.02);
+    try testing.expectApproxEqAbs(-1.2, to[1] - from[1], 0.1);
+    edilpir_world_place(w, 39, &out);
+    try testing.expectApproxEqAbs(@cos(0.5), out[0][0], 0.02);
 }
 
 test "el rebote devuelve la parte que se le pide" {
@@ -3051,11 +3184,11 @@ test "un golpe lo lanza y lo que se lleva a otro sitio cae allí" {
     const faces = [_][3]u32{ .{ 0, 2, 1 }, .{ 0, 3, 2 }, .{ 4, 5, 6 }, .{ 4, 6, 7 }, .{ 0, 1, 5 }, .{ 0, 5, 4 }, .{ 3, 6, 2 }, .{ 3, 7, 6 }, .{ 0, 4, 7 }, .{ 0, 7, 3 }, .{ 1, 2, 6 }, .{ 1, 6, 5 } };
     try addMoved(w, plain, &corners, &faces, 0.25, .{ 0, 0.26, 0 }, .{ 0, 0, 0 }, &.{});
     for (0..48) |_| try testing.expect(edilpir_world_run(w, null));
-    edilpir_world_kick(w, 1, &.{ 0, 5, 0 }, null);
+    edilpir_world_kick(w, 1, &.{ 0, 5, 0 });
     for (0..10) |_| try testing.expect(edilpir_world_run(w, null));
     // Media g por t al cuadrado: 0,25 + 5 · 0,417 - 0,85.
     try testing.expectApproxEqAbs(1.48, placeOfBody(w, 1)[1], 0.08);
-    edilpir_world_kick(w, 1, &.{ 0, 0, 0 }, &.{ 3, 0, 0 });
+    edilpir_world_seat(w, 1, &.{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 3, 1, 0 } });
     for (0..60) |_| try testing.expect(edilpir_world_run(w, null));
     const at = placeOfBody(w, 1);
     try testing.expect(@abs(at[0] - 3) < 0.05 and @abs(at[1] - 0.25) < 0.02);

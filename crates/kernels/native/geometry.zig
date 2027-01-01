@@ -60,6 +60,11 @@ const Op = enum(u32) {
     project,
     solid,
     still,
+    reduce,
+    remesh,
+    bridge,
+    flip,
+    orient,
     _,
 };
 
@@ -282,6 +287,22 @@ fn run(w: *Work, in: *const Input, out: *Output) Error!void {
             out.uvs = .of(uvs);
         },
         .solid => return finishNew(w, try solid(w, mesh, in.counts[0], in.counts[1], in.counts[2], &out.number), out),
+        .reduce => return finishNew(w, try reduce(w, mesh, in.counts[0]), out),
+        .remesh => return finishNew(w, try remesh(w, mesh, in.counts[0]), out),
+        .bridge => {
+            const chosen = try region(w, list[0..@min(in.counts[0], list.len)], faces);
+            out.put(try bridge(w, mesh, chosen, try pairs(w, mesh, list[chosen.len..]), &out.number));
+        },
+        .flip => {
+            const turned = try flags(w.a, faces);
+            for (try inside(w, list, faces)) |f| turned[f] = true;
+            out.put(try flipped(w, mesh, turned));
+        },
+        .orient => {
+            const turned = try inverted(w, mesh);
+            out.put(try flipped(w, mesh, turned));
+            out.number = @intCast(std.mem.count(bool, turned, &.{true}));
+        },
         _ => return w.fail("operación desconocida"),
     }
 }
@@ -2690,6 +2711,251 @@ fn solid(w: *Work, mesh: View, how: u32, own_points: u32, own_faces: u32, open: 
     return view;
 }
 
+// ------------------------------------------------------------------ mallas nuevas
+
+/// Sus triángulos, con sus vértices y con sus UV si las hay.
+fn pulled(w: *Work, mesh: View) Error!struct { [][3]u32, [][3]Uv } {
+    const sources = try triangulated(w.a, mesh);
+    const uvs = try w.a.alloc([3]Uv, if (mesh.uvs.len > 0) sources.len else 0);
+    for (uvs, sources[0..uvs.len]) |*o, t| o.* = .{ mesh.uvs[t[0]], mesh.uvs[t[1]], mesh.uvs[t[2]] };
+    for (sources) |*t| t.* = .{ mesh.corners[t[0]], mesh.corners[t[1]], mesh.corners[t[2]] };
+    return .{ sources, uvs };
+}
+
+/// Con menos triángulos, hasta unos `target`.
+fn reduce(w: *Work, mesh: View, target: u32) Error!View {
+    var low: P = undefined;
+    var high: P = undefined;
+    if (extent(mesh.positions, &low, &high) < mesh.positions.len) return w.fail("hay vértices no finitos");
+    if (!finiteUvs(mesh.uvs)) return w.fail("hay UV no finitas");
+    const sources, const uvs = try pulled(w, mesh);
+    const done = try @import("reduce.zig").reduce(w.a, mesh.positions, sources, uvs, target);
+    const ends = try w.a.alloc(u32, done.triangles.len);
+    for (ends, 1..) |*e, i| e.* = @intCast(i * 3);
+    return .{ .positions = done.positions, .corners = @ptrCast(done.triangles), .ends = ends, .uvs = @ptrCast(done.uvs) };
+}
+
+/// De nuevo con cuadrados iguales, `cells` a lo largo del lado mayor.
+fn remesh(w: *Work, mesh: View, cells: u32) Error!View {
+    var low: P = undefined;
+    var high: P = undefined;
+    if (extent(mesh.positions, &low, &high) < mesh.positions.len) return w.fail("hay vértices no finitos");
+    if (!finiteUvs(mesh.uvs)) return w.fail("hay UV no finitas");
+    const sources, const uvs = try pulled(w, mesh);
+    const done = try @import("remesh.zig").remesh(w.a, mesh.positions, sources, uvs, cells);
+    if (done.huge) return w.fail("demasiado detalle: prueba con menos");
+    if (done.corners.len == 0) return w.fail("no encierra ningún volumen: una superficie suelta no se puede rehacer");
+    const ends = try w.a.alloc(u32, done.corners.len / 4);
+    for (ends, 1..) |*e, i| e.* = @intCast(i * 4);
+    return .{ .positions = done.positions, .corners = done.corners, .ends = ends, .uvs = done.uvs };
+}
+
+/// Con algunas caras mirando al otro lado. Cada una empieza en el mismo vértice.
+fn flipped(w: *Work, mesh: View, turned: []const bool) Error!View {
+    const corners = try w.a.dupe(u32, mesh.corners);
+    const uvs = try w.a.dupe(Uv, mesh.uvs);
+    for (turned, 0..) |t, f| if (t) {
+        const from = mesh.start(f) + 1;
+        std.mem.reverse(u32, corners[from..mesh.ends[f]]);
+        if (uvs.len > 0) std.mem.reverse(Uv, uvs[from..mesh.ends[f]]);
+    };
+    return .{ .positions = mesh.positions, .corners = corners, .ends = mesh.ends, .uvs = uvs };
+}
+
+/// Qué caras hay que girar para que todas las de cada pieza miren hacia fuera. Dos vecinas
+/// miran al mismo lado si recorren su arista en sentidos contrarios.
+fn inverted(w: *Work, mesh: View) Error![]bool {
+    const count = mesh.ends.len;
+    const sides = try Sides.init(w.a, mesh, null, true);
+    const turned = try flags(w.a, count);
+    const seen = try flags(w.a, count);
+    var middle: [3]f64 = @splat(0);
+    for (mesh.positions) |p| for (&middle, p) |*s, x| {
+        s.* += x / @as(f64, @floatFromInt(mesh.positions.len));
+    };
+    var piece: List(u32) = .empty;
+    for (0..count) |first| {
+        if (seen[first]) continue;
+        piece.clearRetainingCapacity();
+        try piece.append(w.a, @intCast(first));
+        seen[first] = true;
+        var volume: f64 = 0;
+        var next: usize = 0;
+        while (next < piece.items.len) : (next += 1) {
+            const f = piece.items[next];
+            const face = mesh.face(f);
+            const base: @Vector(3, f64) = @as(V, mesh.positions[face[0]]);
+            const from = base - @as(@Vector(3, f64), middle);
+            for (1..face.len - 1) |i| {
+                const x = @as(@Vector(3, f64), @as(V, mesh.positions[face[i]])) - base;
+                const y = @as(@Vector(3, f64), @as(V, mesh.positions[face[i + 1]])) - base;
+                const own = from[0] * (x[1] * y[2] - x[2] * y[1]) + from[1] * (x[2] * y[0] - x[0] * y[2]) + from[2] * (x[0] * y[1] - x[1] * y[0]);
+                volume += if (turned[f]) -own else own;
+            }
+            for (face, 0..) |v, i| {
+                const u = after(face, i);
+                const same = sides.find(v, u);
+                const other = sides.find(u, v);
+                // Con más de dos caras no hay un lado bueno.
+                if (same.len + other.len != 2) continue;
+                for (same) |s| if (!seen[s.face]) {
+                    seen[s.face] = true;
+                    turned[s.face] = !turned[f];
+                    try piece.append(w.a, s.face);
+                };
+                for (other) |s| if (!seen[s.face]) {
+                    seen[s.face] = true;
+                    turned[s.face] = turned[f];
+                    try piece.append(w.a, s.face);
+                };
+            }
+        }
+        if (volume < 0) for (piece.items) |f| {
+            turned[f] = !turned[f];
+        };
+    }
+    return turned;
+}
+
+/// Una tira de caras entre dos bordes: los de unas caras, que se quitan, o los de unas
+/// aristas. En `first`, la primera cara nueva.
+fn bridge(w: *Work, whole: View, chosen: []const u32, edges: []const u64, first: *u32) Error!View {
+    const a = w.a;
+    var old = whole;
+    var lines: List([2]u32) = .empty;
+    if (chosen.len > 0) {
+        // Por dónde acababan las caras que se quitan, en el sentido que tenían.
+        const sides = try Sides.init(a, whole, chosen, true);
+        for (chosen) |f| {
+            const face = whole.face(f);
+            for (face, 0..) |v, i| {
+                if (sides.find(after(face, i), v).len == 0) try lines.append(a, .{ v, after(face, i) });
+            }
+        }
+        old = try withoutFaces(w, whole, chosen);
+    } else {
+        const sides = try Sides.single(w, whole);
+        for (edges) |k| {
+            const x, const y = ofKey(k);
+            const there = sides.find(x, y).len > 0;
+            if (there and sides.find(y, x).len > 0) return w.fail("elige bordes abiertos, o las caras de los dos extremos");
+            // La tira recorre cada arista al revés que la cara que ya está.
+            try lines.append(a, if (there) .{ y, x } else .{ x, y });
+        }
+    }
+    // De aristas sueltas a caminos.
+    const following = try filled(a, whole.positions.len);
+    const reached = try flags(a, whole.positions.len);
+    for (lines.items) |l| {
+        if (following[l[0]] != none or reached[l[1]]) return w.fail("cada extremo ha de ser un solo borde, sin cruces");
+        following[l[0]] = l[1];
+        reached[l[1]] = true;
+    }
+    var paths: [2][]u32 = undefined;
+    var closed: [2]bool = undefined;
+    var count: usize = 0;
+    for ([2]bool{ false, true }) |round| for (lines.items) |l| {
+        const start = l[0];
+        // Primero los que tienen principio; luego, los que dan la vuelta.
+        if (following[start] == none or (!round and reached[start])) continue;
+        if (count == 2) return w.fail("hay más de dos bordes");
+        var path: List(u32) = .empty;
+        var v = start;
+        while (true) {
+            try path.append(a, v);
+            const next = following[v];
+            if (next == none) break;
+            following[v] = none;
+            if (next == start) break;
+            v = next;
+        }
+        paths[count] = path.items;
+        closed[count] = round;
+        count += 1;
+    };
+    if (count != 2) return w.fail("hacen falta dos bordes, uno frente a otro");
+    if (closed[0] != closed[1]) return w.fail("un borde está cerrado y el otro no");
+    const ring = closed[0];
+    const one = paths[0];
+    const two = paths[1];
+    // El segundo se recorre al revés: los dos miran hacia el mismo lado de la tira.
+    std.mem.reverse(u32, two);
+    if (ring) {
+        // El giro que deja más cortas las aristas que los unen. Con cada punto en su sitio a
+        // lo largo del borde, aunque no haya tantos en uno como en otro.
+        const center = struct {
+            fn of(s: View, path: []const u32) V {
+                var sum = m.zero;
+                for (path) |v| sum += s.at(v);
+                return sum * splat(1.0 / @as(f32, @floatFromInt(path.len)));
+            }
+        }.of;
+        const shift = center(old, two) - center(old, one);
+        var best: usize = 0;
+        var least = std.math.inf(f32);
+        const step = @max(one.len / 256, 1);
+        for (0..two.len) |turn| {
+            var sum: f32 = 0;
+            var i: usize = 0;
+            while (i < one.len and sum < least) : (i += step) {
+                const away = old.at(two[(i * two.len / one.len + turn) % two.len]) - shift - old.at(one[i]);
+                sum += dot(away, away);
+            }
+            if (sum < least) {
+                least = sum;
+                best = turn;
+            }
+        }
+        std.mem.rotate(u32, two, best);
+    }
+    const n = if (ring) one.len else one.len - 1;
+    const k = if (ring) two.len else two.len - 1;
+    var new = try copied(w, old, 0, n + k, (n + k) * 4);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < n or j < k) {
+        const p = one[i % one.len];
+        const q = two[j % two.len];
+        // Se avanza por el que va más atrás; si van a la par, por los dos.
+        const x = (i + 1) * k;
+        const y = (j + 1) * n;
+        const near = @min(n, k);
+        if (i < n and j < k and (if (x > y) x - y else y - x) < near) {
+            i += 1;
+            j += 1;
+            try new.push(&.{ p, one[i % one.len], two[j % two.len], q });
+        } else if (j == k or (i < n and x < y)) {
+            i += 1;
+            try new.push(&.{ p, one[i % one.len], q });
+        } else {
+            j += 1;
+            try new.push(&.{ p, two[j % two.len], q });
+        }
+    }
+    first.* = @intCast(old.ends.len);
+    const done = try carry(w, old, &new, .{ .count = old.ends.len });
+    if (chosen.len == 0) return done;
+    // Los puntos de dentro de las caras que se han quitado ya no hacen falta.
+    _ = try new.compact();
+    var tidy = new.view();
+    tidy.uvs = done.uvs;
+    return tidy;
+}
+
+/// Sin unas caras, y con todos los puntos en su sitio.
+fn withoutFaces(w: *Work, old: View, list: []const u32) Error!View {
+    const gone = try flags(w.a, old.ends.len);
+    for (list) |f| gone[f] = true;
+    var new = try Build.init(w.a, 0, old.ends.len, old.corners.len);
+    var uvs: List(Uv) = .empty;
+    for (gone, 0..) |skip, f| {
+        if (skip) continue;
+        try new.push(old.face(f));
+        if (old.uvs.len > 0) try uvs.appendSlice(w.a, old.uv(f));
+    }
+    return .{ .positions = old.positions, .corners = new.corners.items, .ends = new.ends.items, .uvs = uvs.items };
+}
+
 // ------------------------------------------------------------------ primitivas
 
 /// `kind` debe coincidir con el orden de `src/geometry.rs`.
@@ -2749,6 +3015,142 @@ fn primitive(w: *Work, kind: u32, x: f32, y: f32, major: u32, minor: u32) Error!
         // Cilindro y cono de radio `x` y altura `y`.
         4 => try revolve(&b, null, &.{ .{ x, y * 0.5 }, .{ x, -y * 0.5 } }, null, major),
         5 => try revolve(&b, y * 0.5, &.{.{ x, -y * 0.5 }}, null, major),
+        // Cápsula: un cilindro de radio `x` y altura total `y`, acabado en medias esferas.
+        6 => {
+            const rings = @max(minor, 2);
+            const straight = @max(y * 0.5 - x, 0);
+            const profile = try w.a.alloc([2]f32, rings * 2);
+            for (0..rings) |i| {
+                const angle = part(i + 1, rings) * tau * 0.25;
+                profile[i] = .{ x * @sin(angle), straight + x * @cos(angle) };
+                profile[rings * 2 - 1 - i] = .{ profile[i][0], -profile[i][1] };
+            }
+            try revolve(&b, straight + x, profile, -straight - x, major);
+        },
+        // Tubo hueco de radio `x` y altura `y`, con la pared de un cuarto del radio.
+        7 => {
+            const n = @max(major, 3);
+            const inner = x * 0.75;
+            for ([4][2]f32{ .{ inner, y * 0.5 }, .{ x, y * 0.5 }, .{ x, -y * 0.5 }, .{ inner, -y * 0.5 } }) |ring| for (0..n) |j| {
+                const angle = part(j, n) * tau;
+                _ = try b.add(.{ ring[0] * @sin(angle), ring[1], ring[0] * @cos(angle) });
+            };
+            for (0..4) |i| for (0..n) |j_| {
+                const j: u32 = @intCast(j_);
+                const from: u32 = @intCast(i * n);
+                const to: u32 = @intCast((i + 1) % 4 * n);
+                const next = (j + 1) % n;
+                try b.push(&.{ from + j, to + j, to + next, from + next });
+            };
+        },
+        // Muelle de radio `x` y altura `y`: `major` vueltas de alambre.
+        8 => {
+            const turns: f32 = @floatFromInt(std.math.clamp(major, 1, 100));
+            const wire = @min(x * 0.16, y / (turns + 1) * 0.42);
+            const along = @as(u32, @intFromFloat(turns)) * 32;
+            const around: u32 = 12;
+            const rise = (y - 2 * wire) / (tau * turns);
+            for (0..along + 1) |i| {
+                const angle = part(i, along) * tau * turns;
+                const out = V{ @cos(angle), 0, @sin(angle) };
+                const on = out * splat(x - wire) + V{ 0, rise * angle - y * 0.5 + wire, 0 };
+                const way = normalize(V{ -@sin(angle) * (x - wire), rise, @cos(angle) * (x - wire) });
+                const up = cross(way, out);
+                for (0..around) |j| {
+                    const turn = part(j, around) * tau;
+                    _ = try b.add(on + (out * splat(@cos(turn)) + up * splat(@sin(turn))) * splat(wire));
+                }
+            }
+            for (0..along) |i_| for (0..around) |j_| {
+                const i: u32 = @intCast(i_ * around);
+                const j: u32 = @intCast(j_);
+                const next = (j + 1) % around;
+                try b.push(&.{ i + j, i + next, i + around + next, i + around + j });
+            };
+            for (0..around) |j| try b.corners.append(b.a, @intCast(around - 1 - j));
+            try b.close();
+            for (0..around) |j| try b.corners.append(b.a, along * around + @as(u32, @intCast(j)));
+            try b.close();
+        },
+        // Engranaje de radio `x` y grosor `y`, con `major` dientes y un agujero en medio.
+        9 => {
+            const teeth = std.math.clamp(major, 3, 1000);
+            const n = teeth * 4;
+            // Por diente: el hueco, la subida, la punta y la bajada.
+            const root = x * (1 - @min(5.0 / @as(f32, @floatFromInt(teeth)), 0.35) * 0.55);
+            for ([2]f32{ y * 0.5, -y * 0.5 }) |level| {
+                for (0..n) |j| {
+                    const shift = ([4]f32{ 0, 0.38, 0.5, 0.88 })[j % 4] + @as(f32, @floatFromInt(j / 4));
+                    const angle = shift / @as(f32, @floatFromInt(teeth)) * tau;
+                    const radius = if (j % 4 == 2 or j % 4 == 3) x else root;
+                    _ = try b.add(.{ radius * @sin(angle), level, radius * @cos(angle) });
+                }
+                for (0..n) |j| {
+                    const own = b.at(@intCast(b.positions.items.len - n));
+                    const size = x * 0.3 / @max(@sqrt(own[0] * own[0] + own[2] * own[2]), 1e-20);
+                    _ = j;
+                    _ = try b.add(.{ own[0] * size, level, own[2] * size });
+                }
+            }
+            for (0..n) |j_| {
+                const j: u32 = @intCast(j_);
+                const next = (j + 1) % n;
+                const low = n * 2;
+                try b.push(&.{ j, low + j, low + next, next });
+                try b.push(&.{ n + j, n + next, low + n + next, low + n + j });
+                try b.push(&.{ j, next, n + next, n + j });
+                try b.push(&.{ low + j, low + n + j, low + n + next, low + next });
+            }
+        },
+        // Escalera de `major` peldaños dentro de un cubo de lado `x`, que sube hacia el fondo.
+        10 => {
+            const n = std.math.clamp(major, 1, 1000);
+            for ([2]f32{ h, -h }) |side| {
+                _ = try b.add(.{ side, -h, h });
+                for (0..n) |i| {
+                    const up = part(i + 1, n) * x - h;
+                    _ = try b.add(.{ side, up, h - part(i, n) * x });
+                    _ = try b.add(.{ side, up, h - part(i + 1, n) * x });
+                }
+                _ = try b.add(.{ side, -h, -h });
+            }
+            const count = n * 2 + 2;
+            for (0..count) |i_| {
+                const i: u32 = @intCast(i_);
+                const next = (i + 1) % count;
+                try b.push(&.{ i, next, count + next, count + i });
+            }
+            for (0..count) |i| try b.corners.append(b.a, @intCast(count - 1 - i));
+            try b.close();
+            for (0..count) |i| try b.corners.append(b.a, @intCast(count + i));
+            try b.close();
+        },
+        // Terreno de lado `x` y hasta unos `y` de alto, con `major` divisiones.
+        11 => {
+            const n = std.math.clamp(major, 2, 2000);
+            b = try Build.init(w.a, (n + 1) * (n + 1), n * n, n * n * 4);
+            for (0..n + 1) |k| for (0..n + 1) |i| {
+                const u = part(i, n);
+                const v = part(k, n);
+                // Ocho capas de ruido a la vez, cada una la mitad de alta y el doble de fina.
+                const Eight = @Vector(8, f32);
+                const wide = Eight{ 3, 6, 12, 24, 48, 96, 192, 384 };
+                const tall = @as(Eight, @splat(1.5)) / wide;
+                const height = @reduce(.Add, tall * shape.noise(.{
+                    @as(Eight, @splat(u)) * wide + @as(Eight, @splat(7.3)),
+                    Eight{ 0.3, 5.4, 10.5, 15.6, 20.7, 25.8, 30.9, 36.1 },
+                    @as(Eight, @splat(v)) * wide + @as(Eight, @splat(2.9)),
+                }));
+                // Baja hacia los lados, para que acabe como una isla.
+                const edge = @min(@min(u, 1 - u), @min(v, 1 - v)) * 4;
+                const fall = @min(edge, 1);
+                _ = try b.add(.{ u * x - h, @max(height * 0.5 + 0.5, 0) * y * fall * fall * (3 - 2 * fall), v * x - h });
+            };
+            for (0..n) |k_| for (0..n) |i_| {
+                const at: u32 = @intCast(k_ * (n + 1) + i_);
+                try b.push(&.{ at, at + n + 1, at + n + 2, at + 1 });
+            };
+        },
         else => return w.fail("forma desconocida"),
     }
     return b.view();

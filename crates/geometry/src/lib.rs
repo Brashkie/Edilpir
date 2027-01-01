@@ -18,7 +18,7 @@ pub use cut::{Crossing, Place};
 pub use edit::{Edge, EditMesh, edge};
 pub use faces::Faces;
 pub use modify::Modifiers;
-pub use primitives::{cone, cube, cylinder, plane, sphere, torus};
+pub use primitives::{capsule, cone, cube, cylinder, gear, plane, sphere, spring, stairs, terrain, torus, tube};
 pub use solid::Solid;
 pub use uv::{Unwrap, Uv};
 pub use edilpir_kernels::shatter::{BreakKind, Breaking};
@@ -46,7 +46,8 @@ pub struct Mesh {
     /// Por triángulo, las de sus tres esquinas.
     uvs: Option<Arc<Vec<[Uv; 3]>>>,
     bounds: Option<(Vec3, Vec3)>,
-    smooth: Smooth,
+    smooth: Later<Vec3>,
+    groups: Later<[[f32; 3]; 2]>,
 }
 
 impl Mesh {
@@ -57,7 +58,7 @@ impl Mesh {
             ..Default::default()
         };
         let bounds = bounds(&native::run(&input)?, &positions);
-        Ok(Mesh { positions, triangles: triangles.into(), faces: None, uvs: None, bounds, smooth: Smooth::default() })
+        Ok(Mesh { positions, triangles: triangles.into(), faces: None, uvs: None, bounds, smooth: Later::default(), groups: Later::default() })
     }
 
     /// Triángulos con UV.
@@ -109,14 +110,14 @@ impl Mesh {
             uvs: (!uvs.is_empty()).then(|| uvs.to_vec().into()),
             positions,
             triangles: triangles.into(),
-            smooth: Smooth::default(),
+            smooth: Later::default(), groups: Later::default(),
         }
     }
 
     /// La misma malla con los vértices en otro sitio; lo demás se comparte.
     fn placed(&self, positions: Vec<Vec3>, output: &Output) -> Mesh {
         let (faces, uvs) = (self.faces.clone(), self.uvs.clone());
-        Mesh { bounds: bounds(output, &positions), triangles: self.triangles.clone(), positions, faces, uvs, smooth: Smooth::default() }
+        Mesh { bounds: bounds(output, &positions), triangles: self.triangles.clone(), positions, faces, uvs, smooth: Later::default(), groups: Later::default() }
     }
 
     /// Malla nueva que devuelve una operación.
@@ -140,7 +141,7 @@ impl Mesh {
 
     /// La misma malla con cada triángulo como una cara y sin UV.
     pub fn as_triangles(&self) -> Mesh {
-        Mesh { positions: self.positions.clone(), triangles: self.triangles.clone(), faces: None, uvs: None, bounds: self.bounds, smooth: Smooth::default() }
+        Mesh { positions: self.positions.clone(), triangles: self.triangles.clone(), faces: None, uvs: None, bounds: self.bounds, smooth: Later::default(), groups: Later::default() }
     }
 
     /// UV por triángulo, si las hay.
@@ -177,6 +178,22 @@ impl Mesh {
         Mesh::from_native(&native::run(&self.input(Op::Subdivide, &corners)).expect(VALID))
     }
 
+    /// Con unos `count` triángulos, o con los menos que se pueda sin romperla. Conserva la
+    /// imagen que lleve.
+    pub fn reduced(&self, count: usize) -> Result<Mesh, String> {
+        let corners = self.corner_uvs();
+        let counts = [count.min(u32::MAX as usize) as u32, 0, 0, 0, 0];
+        Ok(Mesh::from_native(&native::run(&Input { counts, ..self.input(Op::Reduce, &corners) })?))
+    }
+
+    /// De nuevo con cuadrados iguales, `cells` a lo largo del lado mayor. Lo que se atraviesa
+    /// queda en una sola superficie, los agujeros se tapan y las UV se conservan.
+    pub fn remeshed(&self, cells: u32) -> Result<Mesh, String> {
+        let corners = self.corner_uvs();
+        let counts = [cells, 0, 0, 0, 0];
+        Ok(Mesh::from_native(&native::run(&Input { counts, ..self.input(Op::Remesh, &corners) })?))
+    }
+
     /// Las mismas caras con los vértices en otro sitio.
     pub fn with_positions(&self, positions: Vec<Vec3>) -> Result<Mesh, String> {
         if positions.len() != self.positions.len() {
@@ -186,7 +203,7 @@ impl Mesh {
             .map_err(|i| format!("el vértice {i} no es finito"))?
             .map(|(lo, hi)| (Vec3::from_array(lo), Vec3::from_array(hi)));
         let (triangles, faces) = (self.triangles.clone(), self.faces.clone());
-        Ok(Mesh { positions, triangles, faces, uvs: self.uvs.clone(), bounds, smooth: Smooth::default() })
+        Ok(Mesh { positions, triangles, faces, uvs: self.uvs.clone(), bounds, smooth: Later::default(), groups: Later::default() })
     }
 
     pub fn positions(&self) -> &[Vec3] {
@@ -232,19 +249,34 @@ impl Mesh {
         })
     }
 
+    /// Las cajas de cada grupo de triángulos seguidos, para saltarse los que quedan lejos.
+    /// Ninguna si son pocos. Se calculan la primera vez que se piden.
+    pub fn groups(&self) -> &[[[f32; 3]; 2]] {
+        self.groups.0.get_or_init(|| {
+            // SAFETY: las mallas solo se hacen con triángulos que usan sus puntos.
+            unsafe { edilpir_kernels::walk::groups(Vec3::arrays(&self.positions), &self.triangles) }
+        })
+    }
+
     /// Caja envolvente (mínimo, máximo), o `None` si no hay vértices.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         self.bounds
     }
 }
 
-/// Las normales, si ya se han pedido. Salen de lo demás: no cuentan para saber si dos mallas
-/// son iguales.
-#[derive(Clone, Debug, Default)]
-struct Smooth(OnceLock<Vec<Vec3>>);
+/// Algo que se calcula al pedirlo. Sale de lo demás: no cuenta para saber si dos mallas son
+/// iguales.
+#[derive(Clone, Debug)]
+struct Later<T>(OnceLock<Vec<T>>);
 
-impl PartialEq for Smooth {
-    fn eq(&self, _: &Smooth) -> bool {
+impl<T> Default for Later<T> {
+    fn default() -> Later<T> {
+        Later(OnceLock::new())
+    }
+}
+
+impl<T> PartialEq for Later<T> {
+    fn eq(&self, _: &Later<T>) -> bool {
         true
     }
 }

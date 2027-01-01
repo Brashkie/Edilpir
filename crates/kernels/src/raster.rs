@@ -197,6 +197,9 @@ unsafe extern "C" {
     fn edilpir_glow_update(
         glow: *mut RawGlow, world: *const World, shapes: *const Shape, count: usize, eye: *const [f32; 3], size: u32, sun: *mut Sun,
     ) -> bool;
+    fn edilpir_glow_stale(
+        sun: *const Sun, size: u32, old: *const Shape, old_count: usize, new: *const Shape, count: usize, tiles: *mut bool, keep: *mut bool,
+    ) -> bool;
     fn edilpir_glow_shade(glow: *mut RawGlow, shades: *const f32, size: u32);
 }
 
@@ -207,8 +210,11 @@ pub struct Glow {
     /// El mapa de sombras, y para qué se hizo.
     shades: Vec<f32>,
     raster: Raster,
-    known: Vec<(usize, usize, [[f32; 3]; 4])>,
+    known: Vec<Shape>,
     sun: Sun,
+    /// Qué cuadros del mapa han cambiado, y qué objetos dan en ellos.
+    stale: Vec<bool>,
+    near: Vec<bool>,
 }
 
 // SAFETY: solo se cambia con acceso exclusivo.
@@ -218,11 +224,11 @@ impl Glow {
     pub fn new(pool: Arc<Pool>) -> Glow {
         // SAFETY: el reparto entre hilos vive lo mismo que esto.
         let raw = unsafe { edilpir_glow_open(pool.raw()) };
-        Glow { raw, pool, shades: Vec::new(), raster: Raster::default(), known: Vec::new(), sun: Sun::default() }
+        Glow { raw, pool, shades: Vec::new(), raster: Raster::default(), known: Vec::new(), sun: Sun::default(), stale: Vec::new(), near: Vec::new() }
     }
 
-    /// Pone al día la luz para dibujar `shapes` desde `eye`. El mapa de sombras solo se rehace
-    /// si algo se ha movido.
+    /// Pone al día la luz para dibujar `shapes` desde `eye`. Del mapa de sombras solo se
+    /// rehace lo que toca algo que se ha movido.
     ///
     /// # Safety
     ///
@@ -237,9 +243,18 @@ impl Glow {
         }
         // El cristal casi no hace sombra.
         let solid: Vec<Shape> = shapes.iter().filter(|s| s.glass < 0.5 && s.triangle_count > 0).copied().collect();
-        let key = |s: &Shape| (s.positions.addr(), s.triangle_count, s.transform);
-        if self.shades.is_empty() || sun != self.sun || !solid.iter().map(key).eq(self.known.iter().copied()) {
-            (self.sun, self.known) = (sun, solid.iter().map(key).collect());
+        let whole = self.shades.is_empty() || sun != self.sun;
+        self.stale.resize((SIZE / TILE).pow(2) as usize, false);
+        self.near.clear();
+        self.near.resize(solid.len(), true);
+        // SAFETY: las listas miden eso, y de los objetos de antes solo se miran los números.
+        let moved = whole || unsafe {
+            edilpir_glow_stale(&sun, SIZE, self.known.as_ptr(), self.known.len(), solid.as_ptr(), solid.len(), self.stale.as_mut_ptr(), self.near.as_mut_ptr())
+        };
+        if moved {
+            self.sun = sun;
+            let close: Vec<Shape> = solid.iter().zip(&self.near).filter(|(_, near)| **near).map(|(s, _)| *s).collect();
+            self.known = solid;
             // Detrás van los cuadros, que dicen dónde no cambia la sombra sin mirar el mapa.
             self.shades.resize((SIZE * SIZE + (SIZE / BLOCK).pow(2) * 3) as usize, 0.0);
             let view = View {
@@ -257,7 +272,7 @@ impl Glow {
             };
             let pool = &self.pool;
             // SAFETY: como arriba.
-            unsafe { self.raster.depth(&view, &solid, &mut self.shades, pool.threads(), |n, task| pool.run(n, task)) };
+            unsafe { self.raster.depth(&view, &close, (!whole).then_some(&self.stale), &mut self.shades, pool.threads(), |n, task| pool.run(n, task)) };
         }
         // SAFETY: el mapa mide eso, y no se cambia hasta la próxima llamada.
         unsafe { edilpir_glow_shade(self.raw, self.shades.as_ptr(), SIZE) };
@@ -271,6 +286,8 @@ impl Drop for Glow {
     }
 }
 
+/// Lado de los cuadros en que se reparte una imagen (`tile_size` en `native/look.zig`).
+const TILE: u32 = 64;
 /// Píxeles por lado de los cuadros del mapa de sombras (`block` en `native/look.zig`).
 const BLOCK: u32 = 32;
 
@@ -313,6 +330,7 @@ struct Frame {
     ids: u32,
     far: *mut f32,
     lit: *const c_void,
+    stale: *const bool,
 }
 
 #[derive(Default)]
@@ -422,19 +440,24 @@ impl Raster {
             far.as_mut_ptr()
         });
         // SAFETY: los búferes miden lo que hace falta, y lo demás lo asegura quien llama.
-        unsafe { self.draw(view, shapes, (marks, seen), wires, pixels.as_mut_ptr(), far, lit, view.ids as u32, threads, run, done) }
+        unsafe { self.draw(view, shapes, (marks, seen), wires, pixels.as_mut_ptr(), far, lit, (view.ids as u32, std::ptr::null()), threads, run, done) }
     }
 
-    /// Solo lo cerca que está cada píxel, como `far` en `render`.
+    /// Solo lo cerca que está cada píxel, como `far` en `render`. Con `stale`, solo en los
+    /// cuadros que dice.
     ///
     /// # Safety
     ///
     /// Como en `render`.
-    pub unsafe fn depth(&mut self, view: &View, shapes: &[Shape], far: &mut [f32], threads: usize, run: impl Fn(usize, &(dyn Fn(usize) + Sync))) {
+    unsafe fn depth(&mut self, view: &View, shapes: &[Shape], stale: Option<&Vec<bool>>, far: &mut [f32], threads: usize, run: impl Fn(usize, &(dyn Fn(usize) + Sync))) {
         let peaks = view.width.div_ceil(BLOCK) as usize * view.height.div_ceil(BLOCK) as usize * 3;
         assert_eq!(far.len(), view.width as usize * view.height as usize + peaks);
+        let stale = stale.map_or(std::ptr::null(), |s| {
+            assert_eq!(s.len(), view.width.div_ceil(TILE) as usize * view.height.div_ceil(TILE) as usize);
+            s.as_ptr()
+        });
         // SAFETY: con 2, el núcleo no toca los píxeles; lo demás, como en `render`.
-        unsafe { self.draw(view, shapes, (&[], &mut []), None, std::ptr::null_mut(), far.as_mut_ptr(), None, 2, threads, run, |_| {}) };
+        unsafe { self.draw(view, shapes, (&[], &mut []), None, std::ptr::null_mut(), far.as_mut_ptr(), None, (2, stale), threads, run, |_| {}) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,7 +470,7 @@ impl Raster {
         pixels: *mut u32,
         far: *mut f32,
         lit: Option<&Lit>,
-        ids: u32,
+        (ids, stale): (u32, *const bool),
         threads: usize,
         run: impl Fn(usize, &(dyn Fn(usize) + Sync)),
         mut done: impl FnMut(Phase),
@@ -478,6 +501,7 @@ impl Raster {
             ids,
             far,
             lit: lit.map_or(std::ptr::null(), |lit| std::ptr::from_ref(lit).cast()),
+            stale,
         };
         let mut plan = Plan::default();
         // SAFETY: todo lo que indica `frame` vive hasta el final de esta función.

@@ -101,6 +101,7 @@ unsafe extern "C" {
         to_local: *const [Point; 4],
         positions: *const Point,
         chosen: *const u32,
+        weights: *const f32,
         count: usize,
         out: *mut Point,
     ) -> bool;
@@ -176,20 +177,24 @@ impl Motion {
     }
 
     /// Mueve algunos vértices de un objeto, en orden y sin repetir, desde `positions` hasta
-    /// `out`, que tiene los mismos. Falso si alguno se va al infinito.
+    /// `out`, que tiene los mismos. Con `weights`, cada uno solo esa parte. Falso si alguno
+    /// se va al infinito.
+    #[allow(clippy::too_many_arguments)]
     pub fn points(
         &self,
         pivot: Point,
         [to_world, to_local]: [&[Point; 4]; 2],
         positions: &[Point],
         chosen: &[u32],
+        weights: Option<&[f32]>,
         out: &mut [Point],
     ) -> bool {
+        assert!(weights.is_none_or(|w| w.len() == chosen.len()));
         assert!(positions.len() == out.len() && chosen.is_sorted_by(|a, b| a < b));
         assert!(chosen.last().is_none_or(|&v| (v as usize) < positions.len()));
         let (from, to, count) = (positions.as_ptr(), out.as_mut_ptr(), chosen.len());
         // SAFETY: índices comprobados, y como no se repiten cada sitio lo escribe un hilo.
-        unsafe { edilpir_drag_points(self, &pivot, to_world, to_local, from, chosen.as_ptr(), count, to) }
+        unsafe { edilpir_drag_points(self, &pivot, to_world, to_local, from, chosen.as_ptr(), weights.map_or(std::ptr::null(), <[f32]>::as_ptr), count, to) }
     }
 }
 

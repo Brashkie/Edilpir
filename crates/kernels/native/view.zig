@@ -289,8 +289,8 @@ export fn edilpir_drag_object(o: *const Motion, pivot: *const P, from: *const [9
 }
 
 /// Mueve algunos vértices de un objeto, sin repetir, desde `positions` hasta el mismo sitio
-/// de `out`. Falso si alguno se va al infinito.
-export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *const m.Affine, to_local: *const m.Affine, positions: [*]const P, chosen: [*]const u32, count: usize, out: [*]P) bool {
+/// de `out`. Con `weights`, cada uno solo esa parte. Falso si alguno se va al infinito.
+export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *const m.Affine, to_local: *const m.Affine, positions: [*]const P, chosen: [*]const u32, weights: ?[*]const f32, count: usize, out: [*]P) bool {
     const Context = struct {
         o: Motion,
         pivot: V,
@@ -298,6 +298,7 @@ export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *cons
         to_local: m.Affine,
         positions: [*]const P,
         chosen: []const u32,
+        weights: ?[*]const f32,
         out: [*]P,
         bad: std.atomic.Value(bool) = .init(false),
 
@@ -311,9 +312,15 @@ export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *cons
                     motion.kind = kind;
                     const s = @sin(motion.amount);
                     const k = @cos(motion.amount);
-                    for (own.chosen[from..to]) |v| {
+                    for (own.chosen[from..to], from..) |v, i| {
                         const at = m.point(&own.to_world, own.positions[v]);
-                        const moved = if (kind == .rotate) own.pivot + turnedBy(at - own.pivot, motion.vector, s, k) else motion.point(own.pivot, at);
+                        const part_of: f32 = if (own.weights) |w| w[i] else 1;
+                        const moved = if (kind != .rotate)
+                            at + (motion.point(own.pivot, at) - at) * splat(part_of)
+                        else if (part_of == 1)
+                            own.pivot + turnedBy(at - own.pivot, motion.vector, s, k)
+                        else
+                            own.pivot + turned(at - own.pivot, motion.vector, motion.amount * part_of);
                         const new = m.point(&own.to_local, moved);
                         good = good and m.finite(new);
                         own.out[v] = new;
@@ -323,7 +330,7 @@ export fn edilpir_drag_points(o: *const Motion, pivot: *const P, to_world: *cons
             if (!good) c.bad.store(true, .monotonic);
         }
     };
-    var context: Context = .{ .o = o.*, .pivot = pivot.*, .to_world = to_world.*, .to_local = to_local.*, .positions = positions, .chosen = chosen[0..count], .out = out };
+    var context: Context = .{ .o = o.*, .pivot = pivot.*, .to_world = to_world.*, .to_local = to_local.*, .positions = positions, .chosen = chosen[0..count], .weights = weights, .out = out };
     tasks.split(tasks.Pool.shared(), count, grain, &context, Context.part);
     return !context.bad.raw;
 }

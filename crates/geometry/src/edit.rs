@@ -161,6 +161,31 @@ impl EditMesh {
         Ok(self.faces.len() - 1)
     }
 
+    /// Une con una tira de caras dos bordes: los de unas caras, que se quitan, o los de unas
+    /// aristas. Devuelve la primera cara nueva; las siguientes también lo son.
+    pub fn bridge(&mut self, faces: &[usize], edges: &[Edge]) -> Result<usize, String> {
+        let mut list = indices(faces);
+        list.extend(edges.as_flattened());
+        let input = Input { list: &list, counts: [faces.len() as u32, 0, 0, 0, 0], ..self.input(Op::Bridge) };
+        let output = native::run(&input)?;
+        self.take(&output);
+        Ok(output.number().unwrap_or(0) as usize)
+    }
+
+    /// Da la vuelta a unas caras.
+    pub fn flip(&mut self, faces: &[usize]) {
+        let list = indices(faces);
+        let output = self.ask(Input { list: &list, ..self.input(Op::Flip) });
+        self.take(&output);
+    }
+
+    /// Pone todas mirando hacia fuera. Devuelve cuántas miraban mal.
+    pub fn orient(&mut self) -> usize {
+        let output = self.ask(self.input(Op::Orient));
+        self.take(&output);
+        output.number().unwrap_or(0) as usize
+    }
+
     pub fn delete_faces(&mut self, faces: &HashSet<u32>) {
         let list: Vec<u32> = faces.iter().copied().filter(|&f| (f as usize) < self.faces.len()).collect();
         let output = self.ask(Input { list: &list, ..self.input(Op::DeleteFaces) });
@@ -431,6 +456,60 @@ pub(crate) mod tests {
     }
 
     /// Cadenas largas de operaciones al azar sobre un cubo.
+    #[test]
+    fn bridges_join_faces_borders_and_open_edges() {
+        // De lado a lado de un cubo: queda un agujero que lo atraviesa.
+        let mut mesh = EditMesh::from(&cube(2.0));
+        mesh.inset(&[0, 1], 0.5);
+        let first = mesh.bridge(&[0, 1], &[]).unwrap();
+        assert_eq!(mesh.faces.len() - first, 4);
+        assert_closed(&mesh);
+        assert_eq!(euler(&mesh), 0);
+        assert!((volume_of(&mesh) - 6.0).abs() < 1e-4, "{}", volume_of(&mesh));
+        // Dos cilindros, con distinto número de lados, uno frente a otro.
+        for (one, two) in [(12, 12), (12, 7), (5, 64), (3, 100)] {
+            let (a, b) = (cylinder(1.0, 2.0, one), cylinder(1.0, 2.0, two));
+            let mut positions = a.positions().to_vec();
+            positions.extend(b.positions().iter().map(|&p| p + vec3(0.0, 5.0, 0.0)));
+            let list = |m: &Mesh, shift: u32| {
+                EditMesh::from(m).faces.iter().map(|f| f.iter().map(|v| v + shift).collect::<Vec<u32>>()).collect::<Vec<_>>()
+            };
+            let mut faces = list(&a, 0);
+            let middle = faces.len();
+            faces.extend(list(&b, a.positions().len() as u32));
+            let mut mesh = EditMesh { positions, faces: Faces::from_iter(faces), uvs: Vec::new() };
+            let ends: Vec<usize> = (0..mesh.faces.len())
+                .filter(|&f| {
+                    let n = mesh.normal(f).normalized();
+                    if f < middle { n.y > 0.9 } else { n.y < -0.9 }
+                })
+                .collect();
+            let before = volume_of(&mesh);
+            let first = mesh.bridge(&ends, &[]).unwrap();
+            assert_eq!(mesh.faces.len() - first, one.max(two) as usize);
+            assert_closed(&mesh);
+            assert_eq!(euler(&mesh), 2);
+            // Entre los dos cabe un cilindro de alto 3, menos lo que se pierda en los lados.
+            let more = volume_of(&mesh) - before;
+            assert!(more > 3.0 && more < 9.5, "{one} {two}: {more}");
+        }
+        // Dos bordes abiertos de un plano partido.
+        let mut mesh = EditMesh::from(&plane(1.0));
+        let far = mesh.positions.iter().map(|&p| p + vec3(2.0, 0.0, 0.0)).collect::<Vec<_>>();
+        mesh.positions.extend(far);
+        mesh.faces = Faces::from_iter([vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+        let first = mesh.bridge(&[], &[edge(2, 3), edge(4, 5)]).unwrap();
+        assert!(mesh.faces.len() == 3 && mesh.normal(first).y > 0.0);
+        assert!((mesh.normal(first).length() - 2.0).abs() < 1e-5);
+        // Lo que no son dos bordes no cambia nada.
+        let before = mesh.clone();
+        for edges in [&[edge(0, 1)][..], &[edge(0, 1), edge(0, 3), edge(1, 2)], &[edge(0, 3), edge(4, 7), edge(6, 7)]] {
+            let done = mesh.bridge(&[], edges);
+            assert!(done.is_ok() || mesh == before, "{edges:?}");
+        }
+        assert!(mesh.clone().bridge(&[], &[edge(2, 3), edge(4, 5)]).is_err());
+    }
+
     #[test]
     fn random_modeling_keeps_the_mesh_closed() {
         let mut seed = 7u32;

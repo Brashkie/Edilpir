@@ -44,7 +44,7 @@ struct Guion {
 extern const struct Guion edilpir_guiones[];
 
 /* Lo que se pide. El orden es el de `Ask` en script.rs. */
-enum { FIN, COLOCAR, MOSTRAR, COLOREAR, BRILLAR, COPIAR, BORRAR, SALTAR, EMPUJAR, PUNTOS, GANAR, PERDER, SONAR, MENSAJE, ESCRIBIR, PASO };
+enum { FIN, COLOCAR, MOSTRAR, COLOREAR, BRILLAR, COPIAR, BORRAR, SALTAR, EMPUJAR, PUNTOS, GANAR, PERDER, SONAR, MENSAJE, ESCRIBIR, PASO, LLEVAR };
 enum { OCULTO = 1 };
 #define TECLAS 512
 #define GRADOS 57.29577951f
@@ -144,10 +144,16 @@ static void fallo(const char *archivo, uint32_t linea, const char *que) {
     _exit(4);
 }
 
+static volatile bool en_marcha;
+
+/* Al cerrarse a medias, de qué objeto era: las comprobaciones de Fortran no lo saben. */
+static void adios(void) {
+    if (en_marcha) fprintf(stderr, "\nEN %s de «%s»\n", haciendo, nombre(quien_falla));
+}
+
 /* Un script que no acaba nunca no puede decirlo: lo mira otro hilo. */
 #define PACIENCIA 2000
 static volatile uint32_t vuelta;
-static volatile bool en_marcha;
 
 #ifdef _WIN32
 __declspec(dllimport) void __stdcall Sleep(unsigned long);
@@ -239,9 +245,17 @@ static void cambiar(Objeto o, int desde, float x, float y, float z, bool suma) {
         }
         p[i] = nuevo[i];
     }
-    orden(COLOCAR);
+    /* A un cuerpo con física no se le cambia de sitio: se le da la velocidad que eso supone. */
+    orden(suma ? LLEVAR : COLOCAR);
     apuntar(&c->v.id, 4);
     apuntar(c->v.pose, sizeof c->v.pose);
+    if (suma) {
+        float cuanto[6] = {0};
+        cuanto[desde] = x;
+        cuanto[desde + 1] = y;
+        cuanto[desde + 2] = z;
+        apuntar(cuanto, sizeof cuanto);
+    }
 }
 
 void poner(Objeto o, float x, float y, float z) { cambiar(o, 0, x, y, z, false); }
@@ -445,6 +459,28 @@ void escribir(const char *formato, ...) {
     va_end(valores);
 }
 
+/* Para Fortran, que no tiene funciones con cuantos valores se quieran. Los números van donde
+   haya un «%g», y si no lo hay, detrás. */
+void edilpir_decir(int en_pantalla, const char *texto, int largo, int cuantos, float a, float b) {
+    char junto[240];
+    float v[2] = {a, b};
+    size_t n = 0;
+    int puestos = 0;
+    for (int i = 0; i < largo && n < sizeof junto - 32; i++) {
+        bool hueco_para = puestos < cuantos && i + 1 < largo && texto[i] == '%' && texto[i + 1] == 'g';
+        if (!hueco_para) {
+            junto[n++] = texto[i];
+            continue;
+        }
+        n += (size_t)snprintf(junto + n, 32, "%g", v[puestos++]);
+        i++;
+    }
+    while (n > 0 && junto[n - 1] == ' ') n--;
+    for (; puestos < cuantos && n < sizeof junto - 32; puestos++) n += (size_t)snprintf(junto + n, 32, " %g", v[puestos]);
+    junto[n] = 0;
+    (en_pantalla ? mensaje : escribir)("%s", junto);
+}
+
 /* ---- lo que llega de Edilpir */
 
 static uint32_t numero(void) {
@@ -453,7 +489,7 @@ static uint32_t numero(void) {
     return n;
 }
 
-/* Quién es cada uno: solo al empezar. */
+/* Quién es cada uno: todos al empezar, y después los que aparecen. */
 static void presentar(void) {
     for (uint32_t n = numero(); n > 0; n--) {
         Cosa *c = nueva(numero());
@@ -467,6 +503,7 @@ static void presentar(void) {
 }
 
 static void mirar(void) {
+    presentar();
     leer(&ahora, 4);
     siguiente = numero();
     quien_juega = numero();
@@ -512,6 +549,7 @@ int edilpir_motor(void) {
     signal(SIGALRM, vigilar);
     alarm(PACIENCIA / 1000);
 #endif
+    atexit(adios);
     presentar();
     for (;;) {
         float segundos;

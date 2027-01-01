@@ -57,6 +57,10 @@ pub const Span = extern struct {
 pub const Level = extern struct { texels: [*]const u32, width: u32, height: u32 };
 
 /// Objeto que se dibuja. Debe coincidir con `Shape` en `src/raster.rs`.
+/// Lado de los cuadros en que se reparte una imagen. Coincide con `TILE` en
+/// `crates/kernels/src/raster.rs`.
+pub const tile_size = 64;
+
 pub const Shape = extern struct {
     positions: [*]const m.P,
     position_count: usize,

@@ -3,6 +3,7 @@
 //! Las estructuras siguen la ABI de C y deben coincidir con las nativas. Se
 //! llama por baldosas o filas completas, nunca por píxel.
 
+pub mod behave;
 pub mod bvh;
 pub mod compose;
 pub mod files;
@@ -17,6 +18,7 @@ pub mod montage;
 pub mod pack;
 pub mod physics;
 pub mod raster;
+pub mod reach;
 pub mod render;
 pub mod sculpt;
 pub mod select;
@@ -195,6 +197,8 @@ pub struct Pixel {
     pub normal: [f32; 3],
     /// Cuántas veces no era el cielo.
     pub hits: f32,
+    /// Suma de los cuadrados de la luminosidad de cada muestra: cuánto varían.
+    pub square: f32,
 }
 
 type Paint = unsafe extern "C" fn(*const Span, *const f32, u32, *mut u32);
@@ -292,7 +296,7 @@ mod tests {
             (file, child.expect("Zig"))
         };
         let mut failed = Vec::new();
-        for (file, child) in ["raster.zig", "stage.zig", "lit.zig", "glow.zig", "library.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig", "compose.zig", "track.zig", "skin.zig", "view.zig", "hull.zig"].map(start) {
+        for (file, child) in ["raster.zig", "stage.zig", "lit.zig", "glow.zig", "library.zig", "solid.zig", "sky.zig", "unique.zig", "trace.zig", "shader.zig", "graph.zig", "render.zig", "shape.zig", "sculpt.zig", "stroke.zig", "rig.zig", "outline.zig", "files.zig", "skeleton.zig", "bind.zig", "scene.zig", "ui.zig", "physics.zig", "collide.zig", "montage.zig", "select.zig", "reach.zig", "tasks.zig", "timeline.zig", "bvh.zig", "menus.zig", "gizmo.zig", "strands.zig", "comb.zig", "sparks.zig", "drift.zig", "distance.zig", "lens.zig", "shatter.zig", "curve.zig", "compose.zig", "track.zig", "skin.zig", "view.zig", "hull.zig", "reduce.zig", "remesh.zig", "around.zig"].map(start) {
             let output = child.wait_with_output().unwrap();
             if !output.status.success() {
                 failed.push(format!("{file}: {}", String::from_utf8_lossy(&output.stderr)));

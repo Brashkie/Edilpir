@@ -293,6 +293,8 @@ pub const Object = extern struct {
     pins: Shared(P),
     /// Los del material.
     nodes: Shared(Node),
+    /// Lo que hace al jugar, con nodos.
+    acts: Shared(Node),
     /// Cómo es su pelo, si lo tiene, y los puntos entre los que crece.
     hair: Shared(Hair),
     scalp: Shared(P),
@@ -329,7 +331,7 @@ pub const Object = extern struct {
         if (!memory.release(&o.refs)) return;
         inline for (tokens) |t| hooks.drop(t[1], &@field(o, t[0]));
         for (&o.maps) |*map| hooks.drop(.texture, map);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| @field(o, f).release();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "acts", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| @field(o, f).release();
         pool.destroy(o);
     }
 
@@ -339,7 +341,7 @@ pub const Object = extern struct {
         new.refs = .init(1);
         inline for (tokens) |t| @field(new, t[0]) = hooks.share(t[1], &@field(o, t[0]));
         for (&new.maps, &o.maps) |*map, *old| map.* = hooks.share(.texture, old);
-        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| _ = @field(o, f).retain();
+        inline for (.{ "name", "motion", "bones", "shown", "pins", "nodes", "acts", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "tints", "script" }) |f| _ = @field(o, f).retain();
         return new;
     }
 
@@ -352,7 +354,7 @@ pub const Object = extern struct {
         if (x.family.parent != y.family.parent) return false;
         if (x.family.parent != none and !alike(x.family.hold, y.family.hold)) return false;
         if (!std.mem.eql(u8, x.name.slice(), y.name.slice()) or !x.motion.equal(y.motion) or !x.tints.equal(y.tints)) return false;
-        inline for (.{ "pins", "nodes", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "script" }) |f| {
+        inline for (.{ "pins", "nodes", "acts", "hair", "scalp", "combed", "swarm", "clones", "letters", "curve", "knots", "script" }) |f| {
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(@field(x, f).slice()), std.mem.sliceAsBytes(@field(y, f).slice()))) return false;
         }
         if (x.bones.items == y.bones.items) return true;

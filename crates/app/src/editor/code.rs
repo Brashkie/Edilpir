@@ -251,7 +251,7 @@ impl Editor {
 
     /// Pone un ejemplo en los elegidos y lo abre.
     pub fn write_script(&mut self, value: u32) {
-        let tongue = Tongue::ALL[(value % 4) as usize % 3];
+        let tongue = Tongue::ALL[(value % 4) as usize];
         let Some((name, text)) = script::EXAMPLES.get(value as usize / 4).and_then(|(name, all)| Some((name, all.iter().find(|e| e.0 == tongue)?.1))) else { return };
         let ids = self.document.selected();
         if ids.is_empty() {

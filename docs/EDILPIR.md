@@ -2,7 +2,7 @@
 
 **Create without limits.**
 
-Revisión 40, diciembre de 2026. La sección 12 resume qué cambió respecto a la primera versión y por qué.
+Revisión 42, enero de 2027. La sección 12 resume qué cambió respecto a la primera versión y por qué.
 
 ## 1. Qué es
 
@@ -41,7 +41,26 @@ Edilpir es un **núcleo** de cálculo rodeado de piezas pequeñas. El núcleo co
 
 En la revisión 28 llegó la ventana para Linux, también sin bibliotecas. Edilpir habla directamente el protocolo X11 (con Wayland, a través de XWayland), dibuja la letra a partir de los archivos TrueType del sistema y tiene sus propios diálogos.
 
-En la revisión 40 llegan:
+En la revisión 42 llegan:
+
+- **Elegir como se modela**: bucles y anillos con doble clic, crecer, encoger, invertir y la pieza entera.
+- **Influencia suave**: lo que se mueve se lleva lo de alrededor, hasta donde diga la rueda, sin saltar a otra pieza ni al dedo de al lado.
+- **Arreglar mallas**: relajar, dar la vuelta a las caras, ponerlas todas hacia fuera y separar unas cuantas en otro objeto.
+- **Dejar caer** objetos sobre lo que tengan debajo, y **ceñir** uno a la superficie de otro.
+- **Dos pinceles más**: raspar y torcer.
+- **Rehacer la malla ya no pide un objeto cerrado**, conserva la imagen y no pierde las paredes finas. **Reducir** es entre un 10 y un 45 % más rápido.
+
+En la revisión 41 llegaron:
+
+- **Comportamientos con nodos**: «cuando pase esto → haz aquello», sin programar y sin instalar nada. Hay 27 nodos y seis recetas hechas.
+- **Scripts en Fortran**, con los mismos colores, ayuda y errores en su línea que los demás.
+- **Los scripts y la física se entienden**: mover un objeto le da velocidad, y las copias caen y chocan.
+- **Menos ruido en el render.** Las muestras se reparten mejor y el filtro mide cuánto ruido queda en cada punto, así que ya no emborrona lo que está limpio. En la escena de ejemplo, 16 muestras quedan más cerca de la imagen final que antes 256.
+- **Mallas más ligeras o más limpias**: reducir triángulos conservando la forma y la imagen, y rehacer la malla con cuadrados iguales, que de paso funde lo que se atraviesa. Un millón de triángulos se reduce en menos de medio segundo.
+- **Puentes** entre dos bordes en modo edición, y seis formas nuevas: cápsula, tubo hueco, muelle, engranaje, escalera y terreno.
+- **Juego más ligero** en escenas grandes: andar sobre un millón de triángulos cuesta 27 veces menos, y de las sombras solo se rehace lo que cambia.
+
+En la revisión 40 llegaron:
 
 - **Scripts** en C, Zig y ensamblador, con su editor dentro del programa: colores, ayuda de cada función y los errores en su línea. Corren aparte, así que un fallo no cierra nada.
 - **El personaje anda**: mueve piernas y brazos al ritmo de sus pasos, esté hecho de piezas o con huesos.
@@ -191,6 +210,16 @@ Unir, restar y dejar lo común trabajan sobre las mallas, no sobre superficies e
 - El redondeo deja a veces rendijas sin anchura o láminas sin grosor, y se cierran o se funden con su vecina. Si aun así queda una arista abierta, se aparta el segundo cuerpo una distancia que no se nota y se repite, hasta cuatro veces.
 - En más de 150 000 operaciones al azar encadenadas, la mitad con cuerpos que se tocan a ras, ninguna dejó aristas abiertas ni un volumen equivocado.
 - En mallas de cientos de miles de caras puede quedar alguna arista con más de dos caras. No se nota, salvo al biselarla.
+
+**Reducir: resuelto** en la revisión 41. Se junta cada vez la arista que menos aparta la superficie de sus planos (cuádricas de error). No se ordenan: van a cubetas según los primeros bits de su coste, así que poner y sacar una cuesta siempre lo mismo. Con mallas grandes, los puntos se ordenan por cercanía y cada hilo junta aristas solo dentro de su zona; las zonas se corren en cada vuelta y todas paran en el mismo coste. Queda tan parecida como con un solo hilo (menos de un 0,5 % de volumen de diferencia al dejar una de cada 50) y no depende de cuántos hay. En la última vuelta cada zona quita justo lo que le toca: acabarlo con un solo hilo obligaba a valorar de nuevo la malla entera.
+
+**Rehacer la malla: resuelto** en la revisión 41. Se lanzan rayos por una rejilla en las tres direcciones y cada casilla que cruza la superficie da un punto, el que mejor encaja con los planos que la cortan: por eso se conservan las esquinas vivas. Contar cuántas veces se entra y se sale funde los cuerpos que se atraviesan.
+
+Desde la revisión 42:
+
+- **Agujeros.** Si alguna arista no tiene dos caras, lo de dentro es lo que la superficie rodea más que menos: se suma el ángulo con que se ve cada triángulo, y los grupos lejanos de una vez. Solo se mide donde las tres direcciones no coinciden y, en un tramo sin superficie de por medio, solo en los extremos si están claros. Saber si está cerrada cuesta casi nada: cada arista suma un número al azar en un sentido y lo resta en el otro, y solo si todas se anulan queda cero.
+- **Lo fino.** Una pared que cabe entre dos puntos de la rejilla ocupa uno, pero sus vértices se ponen donde están sus dos caras de verdad, aunque caigan en la casilla de al lado. Una lámina torcida en los tres ejes sale hasta la mitad más gruesa, porque va a escalones.
+- **Las UV** se toman del sitio más cercano de la malla vieja. Si una cara nueva pisa una costura, sigue el triángulo que tiene en medio, para no encoger en ella la imagen entera.
 
 **Sin aplicar: resuelto** en la revisión 22. La pieza guarda a quién corta y cómo, y no al revés: así un objeto admite muchas, y borrar, copiar o soltar una no obliga a tocar a los demás.
 
@@ -360,10 +389,13 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | 1 M de triángulos a 1080p, ambas caras | ≥ 30 FPS | 38 FPS | 98 FPS |
 | 1 M de triángulos a 1080p, solo frontales | ≥ 30 FPS | 63 FPS | 146 FPS |
 | 4 M de triángulos a 1080p, ambas caras | Sin fijar | 16 FPS | 44 FPS |
-| Path tracing a 720p, escena de ejemplo | Sin fijar | 49 M muestras/s | 34 M muestras/s, con vidrio, texturas, muestreo de lámparas y atmósfera |
+| Path tracing a 720p, escena de ejemplo | Sin fijar | 49 M muestras/s | 30 M muestras/s, con vidrio, texturas, muestreo de lámparas y atmósfera |
 | Ruido a igual tiempo con una lámpara pequeña (varianza) | Sin fijar | 1 | Unas 50 veces menor |
 | Ruido a igual tiempo en la escena de ejemplo (varianza) | Sin fijar | 1 | Un 20 % menor |
-| Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 34 M muestras/s |
+| Ruido a 64 muestras, por el reparto de las muestras (varianza) | Sin fijar | 1 | Entre un 20 y un 45 % menor, con un 5 % más de tiempo |
+| Error tras quitar el ruido, escena de ejemplo a 16 / 64 / 256 muestras (niveles de 255) | Sin fijar | 2,9 / 2,4 / 2,3 | 1,9 / 1,3 / 0,9 |
+| Andar sobre una malla de 1 M de triángulos, por paso | Sin fijar | 6,8 ms | 0,25 ms |
+| Path tracing a 720p, 1 M de triángulos | Sin fijar | 17 a 20 M muestras/s | 26 a 34 M muestras/s |
 | Preparar el BVH de 1 M de triángulos | Sin fijar | 0,20 a 0,26 s | 0,10 a 0,11 s |
 | Preparar el BVH de 9 M de triángulos | Sin fijar | 1,9 a 2,2 s | 1,0 a 1,1 s |
 | Reducción de ruido a 720p | Sin fijar | 57 a 62 ms | 34 a 40 ms |
@@ -383,6 +415,9 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Insertar caras en todas las de la malla de 245 000, por fotograma | Sin fijar | 101 a 133 ms | 57 a 60 ms |
 | Unir dos cuerpos de 20 000 caras | Sin fijar | 60 ms | 15 ms |
 | Unir dos cuerpos de 245 000 caras | Sin fijar | 3,3 s | 0,16 s |
+| Reducir 1 M de triángulos a la mitad, al 10 % y al 1 % | Sin fijar | 0,55 a 2,3 s con un hilo | 0,2 a 0,4 s |
+| Rehacer una esfera abierta de casi 1 M de triángulos con 128 y 256 cuadrados | Sin fijar | No se podía | 0,6 y 2,1 s |
+| Rehacer 1 M de triángulos con 256 cuadrados a lo largo | Sin fijar | No existía | 0,2 s |
 | Abrir un OBJ de 500 000 caras | Sin fijar | 262 ms | 71 a 75 ms |
 | Guardar un OBJ de 500 000 caras | Sin fijar | 261 ms | 93 a 96 ms |
 | Abrir un GLB de 500 000 caras | Sin fijar | 138 ms | 85 ms |
@@ -416,12 +451,12 @@ Equipo de referencia: Intel Core i5-10400 (6 núcleos, 12 hilos), 15,8 GB de RAM
 | Preparar esos 5 obstáculos, una sola vez | Sin fijar | 520 ms | 330 ms |
 | Mover con inercia y viento 8000 pelos, por fotograma | < 33 ms | No existía | 4 ms; 39 con 100 000 |
 | 200 pasos de historial con 1000 objetos | Sin fijar | 23 MB | 1 MB |
-| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 41 MB; 104 MB con el render en vivo |
-| RAM con 1 M de triángulos | Sin fijar | Sin medir | 92 MB; 216 MB con el render en vivo |
-| RAM con 4 M de triángulos | Sin fijar | Sin medir | 213 MB; 528 MB con el render en vivo |
+| RAM con la escena de ejemplo | < 100 MB | 26 a 28 MB | 41 MB; 110 MB con el render en vivo |
+| RAM con 1 M de triángulos | Sin fijar | Sin medir | 94 MB; 227 MB con el render en vivo |
+| RAM con 4 M de triángulos | Sin fijar | Sin medir | 215 MB; 547 MB con el render en vivo |
 | Inicio, hasta ver la ventana | < 500 ms | 29 a 42 ms, el primer visor | 120 a 145 ms; 400 ms la primera vez |
 | CPU en reposo | 0 % | 0 ms en 1 s | 0 ms en 1 s |
-| Tamaño del ejecutable | < 10 MB | 0,5 MB | 8,3 MB |
+| Tamaño del ejecutable | < 10 MB | 0,5 MB | 8,6 MB |
 
 Cómo leer estos datos:
 
@@ -572,7 +607,7 @@ El orden se decidirá según el uso real: el modo de juego y los scripts, macOS 
 
 ### Modo de juego y scripts
 
-Plan hablado en diciembre de 2026. Están hechos **Jugar**, exportar el juego y los scripts en C, Zig y ensamblador; faltan los de Fortran y los nodos.
+Plan hablado en diciembre de 2026. Ya está hecho entero: **Jugar**, exportar el juego, los scripts en los cuatro lenguajes y los nodos.
 
 **La idea.** Un solo programa ligero que toma lo mejor de tres:
 
@@ -588,15 +623,15 @@ No se trata de copiarlos enteros. La ventaja está en no tener que exportar de u
 
 **Dos maneras de dar comportamiento:**
 
-- **Con nodos**, para quien no programa: «al pulsar espacio → saltar».
-- **Con scripts**, en C, Zig, ensamblador o Fortran, a elegir en cada script. Un mismo proyecto puede mezclarlos. Fortran aún no está.
+- **Con nodos**, para quien no programa: «al tocarlo → da un punto y desaparece».
+- **Con scripts**, en C, Zig, ensamblador o Fortran, a elegir en cada script. Un mismo proyecto puede mezclarlos.
 
 | Lenguaje | Para qué va mejor | Qué instala quien programa |
 |---|---|---|
 | C | Lo más conocido, con muchos ejemplos | El compilador de Zig, que también compila C y ensamblador |
 | Zig | El que más errores detecta de los cuatro | El mismo |
 | Ensamblador | Funciones cortas y muy rápidas; depende del procesador | El mismo |
-| Fortran | Cálculos con muchos números | Un compilador aparte |
+| Fortran | Cálculos con muchos números | El de Zig y, además, gfortran de 64 bits |
 
 El compilador no va dentro de Edilpir: solo lo instala quien escriba scripts. Quien reciba un juego exportado no instala nada.
 
@@ -621,7 +656,7 @@ void al_actualizar(Objeto yo, float segundos) {
 **Para que un fallo no haga daño:**
 
 - Los scripts corren en un **proceso aparte**. Si uno falla o se queda colgado, se detiene ese proceso y la escena sigue abierta.
-- **Modo seguro**, activado de serie: comprueba lo que cada lenguaje permita. Zig detecta muchos errores al ejecutar; C, algunos; el ensamblador, casi ninguno.
+- **Modo seguro**, activado de serie: comprueba lo que cada lenguaje permita. Zig y Fortran detectan muchos errores al ejecutar; C, algunos; el ensamblador, casi ninguno.
 - **Modo rápido**, para exportar lo que ya funciona.
 - **Los scripts de otros** no corren hasta que se da permiso, y el permiso es para ese texto exacto: si cambia, se vuelve a preguntar.
 
@@ -631,6 +666,18 @@ void al_actualizar(Objeto yo, float segundos) {
 - En cada imagen, Edilpir le manda por una tubería dónde está cada objeto y qué teclas hay pulsadas, y él contesta con lo que quiere cambiar. No comparten memoria: un puntero perdido solo estropea al script.
 - Si no contesta en un tiempo razonable, se cierra y se dice en qué script estaba.
 - El texto se guarda en un bloque `GUIO` del archivo, que las versiones anteriores se saltan. El juego exportado lleva el programa ya compilado.
+
+- **Mover es dar velocidad.** Si un script o un nodo mueve un objeto con física, se le da la velocidad de ese movimiento, y así empuja lo que encuentra. Por encima de 30 m/s se toma por un salto a otro sitio.
+- Las copias entran en la física al crearse y dejan su hueco al borrarse, así que un juego puede disparar sin parar sin que la simulación crezca.
+
+**Cómo funcionan los nodos:**
+
+- Se guardan en orden, como los de los materiales, y se recorren una vez por imagen y por objeto.
+- Una salida es una señal (pasa o no pasa) o un número, y cualquiera se conecta con cualquiera.
+- Lo que ocurre de golpe, como dar puntos, solo se hace al encenderse la señal. Lo demás, mientras dure.
+- Solo copia el original: una copia que se copiara a sí misma no acabaría nunca.
+- No pasan por ningún compilador. Si los scripts de una escena fallan, los nodos siguen.
+- En el archivo son un bloque `HACE` que las versiones anteriores se saltan.
 
 **Cómo funciona lo que ya hay:**
 
@@ -651,8 +698,9 @@ void al_actualizar(Objeto yo, float segundos) {
 - [x] Papeles sin programar: gira, va y viene, se recoge, trampolín, peligro, meta y se atraviesa (revisión 39)
 - [x] Scripts en C, Zig y ensamblador, con proceso aparte y modo seguro (revisión 40)
 - [x] El personaje anda, pisa telas y nada (revisión 40)
-- [ ] Scripts en Fortran
-- [ ] Comportamientos con nodos
+- [x] Scripts en Fortran (revisión 41)
+- [x] Comportamientos con nodos (revisión 41)
+- [x] Los scripts dan velocidad, y sus copias entran en la física (revisión 41)
 - [x] Exportar el juego como un programa que se abre solo
 
 **Idea para más adelante:** Ada/SPARK como lenguaje opcional, con un botón «Demostrar». Permite probar, antes de ejecutar, que no habrá errores como dividir por cero. Solo comprueba lo escrito en SPARK, así que no sirve para revisar scripts de otros lenguajes.

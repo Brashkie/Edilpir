@@ -1,6 +1,6 @@
 //! Lo que hace un objeto cuando se juega, programado. El texto va dentro del proyecto.
 
-use crate::{Object, Text};
+use crate::{Node, Object, Text};
 
 /// En qué está escrito. En el orden de los botones del panel (`crates/kernels/native/side.zig`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -9,19 +9,20 @@ pub enum Tongue {
     Zig,
     /// Ensamblador.
     Machine,
+    Fortran,
 }
 
 impl Tongue {
-    pub const ALL: [Tongue; 3] = [Tongue::C, Tongue::Zig, Tongue::Machine];
+    pub const ALL: [Tongue; 4] = [Tongue::C, Tongue::Zig, Tongue::Machine, Tongue::Fortran];
 
     /// La letra con la que se guarda.
     fn letter(self) -> char {
-        ['c', 'z', 's'][self as usize]
+        ['c', 'z', 's', 'f'][self as usize]
     }
 
     /// Cómo acaban sus archivos.
     pub fn suffix(self) -> &'static str {
-        ["c", "zig", "S"][self as usize]
+        ["c", "zig", "S", "f90"][self as usize]
     }
 }
 
@@ -37,6 +38,20 @@ impl Object {
             Some((tongue, text)) => format!("{}{text}", tongue.letter()).as_str().into(),
             None => Text::default(),
         };
+    }
+
+    /// Los nodos de lo que hace, que van aparte del script.
+    pub fn acts(&self) -> &[Node] {
+        &self.acts
+    }
+
+    /// Si no se pueden seguir, el objeto no cambia.
+    pub fn set_acts(&mut self, nodes: &[Node]) -> Result<(), String> {
+        if !edilpir_kernels::behave::check(nodes) {
+            return Err("Los nodos del comportamiento no son válidos".into());
+        }
+        self.acts = nodes.into();
+        Ok(())
     }
 
     /// El de otro, sin copiarlo.

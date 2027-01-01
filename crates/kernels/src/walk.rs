@@ -44,23 +44,44 @@ pub struct Obstacle<'a> {
     transform: Columns,
     low: Point,
     high: Point,
+    groups: *const [Point; 2],
     /// Una tela: sostiene a quien la pisa y se aparta si le da de lado.
     pub soft: bool,
     owner: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> Obstacle<'a> {
-    /// `bounds` es la caja de sus puntos, que la malla ya sabe.
+    /// `bounds` es la caja de sus puntos, que la malla ya sabe, y `groups`, lo que da
+    /// [`groups`] con ella, o nada.
     ///
     /// # Safety
     /// Los triángulos tienen que usar solo puntos que existan.
-    pub unsafe fn new(positions: &'a [Point], triangles: &'a [[u32; 3]], (low, high): (Point, Point), transform: Columns) -> Obstacle<'a> {
+    pub unsafe fn new(positions: &'a [Point], triangles: &'a [[u32; 3]], (low, high): (Point, Point), groups: &'a [[Point; 2]], transform: Columns) -> Obstacle<'a> {
         let (count, owner) = (triangles.len(), std::marker::PhantomData);
-        Obstacle { positions: positions.as_ptr(), triangles: triangles.as_ptr(), count, transform, low, high, soft: false, owner }
+        let groups = if groups.len() == count.div_ceil(GROUP) { groups.as_ptr() } else { std::ptr::null() };
+        Obstacle { positions: positions.as_ptr(), triangles: triangles.as_ptr(), count, transform, low, high, groups, soft: false, owner }
     }
 }
 
+/// Triángulos de cada grupo; debe coincidir con `group` en `walk.zig`.
+const GROUP: usize = 32;
+
+/// Las cajas de cada grupo de triángulos seguidos. Ninguna si son pocos.
+///
+/// # Safety
+/// Los triángulos tienen que usar solo puntos que existan.
+pub unsafe fn groups(positions: &[Point], triangles: &[[u32; 3]]) -> Vec<[Point; 2]> {
+    if triangles.len() < GROUP * 8 {
+        return Vec::new();
+    }
+    let mut out = vec![[[0.0; 3]; 2]; triangles.len().div_ceil(GROUP)];
+    // SAFETY: hay sitio para todos los grupos, y los índices son válidos.
+    unsafe { edilpir_walk_groups(positions.as_ptr(), triangles.as_ptr(), triangles.len(), out.as_mut_ptr()) };
+    out
+}
+
 unsafe extern "C" {
+    fn edilpir_walk_groups(positions: *const Point, triangles: *const [u32; 3], count: usize, out: *mut [Point; 2]);
     fn edilpir_walk(walker: *mut Walker, wish: *const Wish, obstacles: *const Obstacle, count: usize);
     fn edilpir_walk_touches(walker: *const Walker, obstacles: *const Obstacle, count: usize, margin: f32) -> bool;
     fn edilpir_walk_level(feet: *const Point, radius: f32, cloths: *const Obstacle, count: usize) -> f32;

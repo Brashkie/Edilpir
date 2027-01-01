@@ -48,6 +48,8 @@ const Obstacle = extern struct {
     transform: m.Affine,
     low: P,
     high: P,
+    /// Las cajas de cada grupo de triángulos, si se saben.
+    groups: ?[*]const [2]P = null,
     /// Una tela: sostiene a quien la pisa y se aparta si le da de lado.
     soft: bool = false,
 };
@@ -60,6 +62,21 @@ const stair = 0.22;
 /// Lo que hay más inclinado que esto no se pisa: se resbala.
 const steep = 0.62;
 const fastest = 60.0;
+/// Triángulos seguidos que se miran juntos. En una malla suelen estar al lado.
+const group = 32;
+
+export fn edilpir_walk_groups(positions: [*]const P, triangles: [*]const [3]u32, count: usize, out: [*][2]P) void {
+    var start: usize = 0;
+    while (start < count) : (start += group) {
+        var low: V = splat(std.math.inf(f32));
+        var high: V = -low;
+        for (triangles[start..@min(start + group, count)]) |t| for (t) |i| {
+            low = @min(low, @as(V, positions[i]));
+            high = @max(high, @as(V, positions[i]));
+        };
+        out[start / group] = .{ low, high };
+    }
+}
 
 /// Los triángulos del mundo que tocan una caja.
 fn gather(all: []const Obstacle, low: V, high: V, out: *Faces) Near {
@@ -87,12 +104,16 @@ fn collect(all: []const Obstacle, low: V, high: V, soft: bool, out: *Faces) void
             const wide = @abs(@as(V, back[0])) * splat(size[0]) + @abs(@as(V, back[1])) * splat(size[1]) + @abs(@as(V, back[2])) * splat(size[2]);
             const from = own - wide;
             const to = own + wide;
-            for (o.triangles[0..o.count]) |t| {
-                const a: V = o.positions[t[0]];
-                const b: V = o.positions[t[1]];
-                const c: V = o.positions[t[2]];
-                if (apart(@min(a, @min(b, c)), @max(a, @max(b, c)), from, to)) continue;
-                memory.must(out.append(memory.a, .{ m.point(&o.transform, a), m.point(&o.transform, b), m.point(&o.transform, c) }));
+            var start: usize = 0;
+            while (start < o.count) : (start += group) {
+                if (o.groups) |g| if (apart(g[start / group][0], g[start / group][1], from, to)) continue;
+                for (o.triangles[start..@min(start + group, o.count)]) |t| {
+                    const a: V = o.positions[t[0]];
+                    const b: V = o.positions[t[1]];
+                    const c: V = o.positions[t[2]];
+                    if (apart(@min(a, @min(b, c)), @max(a, @max(b, c)), from, to)) continue;
+                    memory.must(out.append(memory.a, .{ m.point(&o.transform, a), m.point(&o.transform, b), m.point(&o.transform, c) }));
+                }
             }
         }
     }
@@ -516,4 +537,33 @@ test "quieto en una cuesta no resbala" {
         try testing.expect(w.grounded);
     }
     try testing.expect(w.feet[1] > 0.5);
+}
+
+test "con los triángulos en grupos choca con los mismos" {
+    // Un terreno de 64 x 64 con ondas, mirado entero y por grupos.
+    const side = 65;
+    var points: [side * side]P = undefined;
+    for (&points, 0..) |*p, i| {
+        const x: f32 = @floatFromInt(i % side);
+        const z: f32 = @floatFromInt(i / side);
+        p.* = .{ x - 32, @sin(x * 0.7) * @cos(z * 0.4), z - 32 };
+    }
+    var faces: [(side - 1) * (side - 1) * 2][3]u32 = undefined;
+    for (0..side - 1) |z| for (0..side - 1) |x| {
+        const a: u32 = @intCast(z * side + x);
+        faces[(z * (side - 1) + x) * 2 ..][0..2].* = .{ .{ a, a + side, a + 1 }, .{ a + 1, a + side, a + side + 1 } };
+    };
+    var groups: [faces.len / group][2]P = undefined;
+    edilpir_walk_groups(&points, &faces, faces.len, &groups);
+    const whole: Obstacle = .{ .positions = &points, .triangles = &faces, .count = faces.len, .transform = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, 0 } }, .low = .{ -32, -1, -32 }, .high = .{ 32, 1, 32 } };
+    var quick = whole;
+    quick.groups = &groups;
+    var one: Walker = .{ .feet = .{ -20, 3, -20 }, .velocity = .{ 0, 0, 0 }, .radius = 0.3, .height = 1.7, .grounded = false, .air = 1 };
+    var two = one;
+    for (0..400) |_| {
+        run(&one, .{ 5, 0, 4 }, 0, 1, &.{whole});
+        run(&two, .{ 5, 0, 4 }, 0, 1, &.{quick});
+        try testing.expectEqual(one.feet, two.feet);
+    }
+    try testing.expect(one.feet[0] > 0 and one.feet[1] > -1.5);
 }

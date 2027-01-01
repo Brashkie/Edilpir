@@ -233,23 +233,104 @@ fn occluded(scene: *const Scene, o: V, d: V, limit: f32) bool {
 
 // ----------------------------------------------------------------- muestreo
 
+/// Para qué es cada número de un rebote.
+const Use = enum(u32) { film, lens, sun, lamp, spot, faint, glass, lobe, way, side, keep };
+
+/// Los puntos de una muestra, los mismos para todos los píxeles.
+///
+/// Los primeros rebotes usan la sucesión de Sobol revuelta a la manera de Owen: las
+/// muestras de un píxel se reparten solas por todo lo que se sortea, en vez de
+/// amontonarse, y hay menos ruido con las mismas (Burley, 2020).
+const Points = struct {
+    at: [even][std.enums.values(Use).len][2]u32,
+
+    /// Rebotes que se reparten. En los demás no se nota, y van al azar.
+    const even = 4;
+
+    fn init(sample: u32) Points {
+        var points: Points = undefined;
+        for (&points.at, 0..) |*row, bounce| for (row, 0..) |*p, use| {
+            // Otro orden y otro revuelto en cada uso, para que no vayan a la par.
+            const key = scatter(bounce * 16 + use);
+            const more = scatter(key);
+            const place = stir(@bitReverse(sample), @truncate(key));
+            // La segunda coordenada de Sobol es el triángulo de Pascal en binario, y ese
+            // producto se hace por mitades.
+            var other = place;
+            inline for (.{ 0x55555555, 0x33333333, 0x0F0F0F0F, 0x00FF00FF, 0x0000FFFF }, 0..) |mask, i| other ^= (other >> (1 << i)) & mask;
+            p.* = .{ stir(place, @truncate(key >> 32)), stir(other, @truncate(more)) };
+        };
+        return points;
+    }
+
+    /// Cambia cada bit según los que tiene por debajo y les da la vuelta: es el revuelto
+    /// de Owen (Laine y Karras, 2011; constantes de Vegdahl).
+    fn stir(value: u32, key: u32) u32 {
+        var x = value;
+        x ^= x *% 0x3d20adea;
+        x +%= key;
+        x *%= (key >> 16) | 1;
+        x ^= x *% 0x05526c56;
+        x ^= x *% 0x53a22864;
+        return @bitReverse(x);
+    }
+};
+
+/// splitmix64.
+inline fn scatter(key: u64) u64 {
+    var z = key +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Los números con los que se sortea una muestra de un píxel.
 const Random = struct {
     state: u64,
+    /// Propia del píxel, igual en todas sus muestras.
+    pixel: u64,
+    points: *const Points,
+    bounce: u32 = 0,
 
-    fn init(x: u32, y: u32, sample: u32) Random {
-        // splitmix64 sobre una clave única por píxel y muestra.
-        var z = (@as(u64, y) << 46) ^ (@as(u64, x) << 32) ^ sample;
-        z = (z +% 0x9E3779B97F4A7C15);
-        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-        return .{ .state = z ^ (z >> 31) };
+    fn init(x: u32, y: u32, sample: u32, points: *const Points) Random {
+        // Una clave única por píxel y muestra.
+        const key = (@as(u64, y) << 46) ^ (@as(u64, x) << 32);
+        return .{ .state = scatter(key ^ sample), .pixel = scatter(~key), .points = points };
     }
 
-    /// PCG32, en [0, 1).
-    fn next(self: *Random) f32 {
-        return @as(f32, @floatFromInt(self.whole() >> 8)) * (1.0 / 16777216.0);
+    /// El punto de este uso, movido en cada píxel de otra manera: cambiar siempre los
+    /// mismos bits lo deja igual de repartido.
+    inline fn place(self: *const Random, use: Use) [2]u32 {
+        const i: u64 = self.bounce * 16 + @intFromEnum(use);
+        const z = (self.pixel +% i *% 0x9E3779B97F4A7C15) *% 0xD6E8FEB86659FD93;
+        const key = (z ^ (z >> 32)) *% 0xD6E8FEB86659FD93;
+        const p = &self.points.at[self.bounce][@intFromEnum(use)];
+        return .{ p[0] ^ @as(u32, @truncate(key >> 32)), p[1] ^ @as(u32, @truncate(key >> 8)) };
     }
 
+    /// Entre 0 y 1, sin llegar a 1.
+    inline fn part(bits: u32) f32 {
+        return @as(f32, @floatFromInt(bits >> 8)) * (1.0 / 16777216.0);
+    }
+
+    /// Un número entero repartido.
+    fn all(self: *Random, use: Use) u32 {
+        return if (self.bounce < Points.even) self.place(use)[0] else self.whole();
+    }
+
+    /// Un número repartido, en [0, 1).
+    fn one(self: *Random, use: Use) f32 {
+        return part(self.all(use));
+    }
+
+    /// Dos números repartidos a la vez: llenan el cuadrado por igual.
+    fn two(self: *Random, use: Use) [2]f32 {
+        if (self.bounce >= Points.even) return .{ part(self.whole()), part(self.whole()) };
+        const at = self.place(use);
+        return .{ part(at[0]), part(at[1]) };
+    }
+
+    /// PCG32.
     fn whole(self: *Random) u32 {
         const old = self.state;
         self.state = old *% 6364136223846793005 +% 1442695040888963407;
@@ -281,9 +362,10 @@ pub const Frame = struct {
     }
 };
 
-fn disk(r: *Random) [2]f32 {
-    const radius = @sqrt(r.next());
-    const angle = r.next() * std.math.tau;
+fn disk(r: *Random, use: Use) [2]f32 {
+    const at = r.two(use);
+    const radius = @sqrt(at[0]);
+    const angle = at[1] * std.math.tau;
     return .{ radius * @cos(angle), radius * @sin(angle) };
 }
 
@@ -561,8 +643,8 @@ pub const Surface = struct {
     fn sample(s: Surface, wo: V, r: *Random) ?Sample {
         const f = s.fresnel(wo[2]);
         const p = s.chance(f);
-        const choice = r.next();
-        const point = disk(r);
+        const choice = r.one(.lobe);
+        const point = disk(r, .way);
         if (choice >= p) {
             const z = @sqrt(@max(1.0 - point[0] * point[0] - point[1] * point[1], 1e-6));
             return .{
@@ -632,11 +714,11 @@ fn glassGain(rough: f32, eta: f32, up: f32) f32 {
 noinline fn sampleGlass(tint: V, roughness: f32, eta: f32, wo: V, r: *Random) ?Surface.Sample {
     const rough = @max(roughness, 0.02);
     const s = Surface{ .diffuse = splat(0), .f0 = splat(0), .alpha = rough * rough };
-    const h = s.visibleNormal(wo, disk(r));
+    const h = s.visibleNormal(wo, disk(r, .way));
     const c = dot(wo, h);
     const lo = s.lambda(wo);
     const gain = glassGain(rough, eta, wo[2]);
-    if (r.next() < dielectric(c, eta)) {
+    if (r.one(.side) < dielectric(c, eta)) {
         const wi = h * splat(2.0 * c) - wo;
         if (wi[2] <= 0) return null;
         return .{ .wi = wi, .weight = splat(gain * (1.0 + lo) / (1.0 + lo + s.lambda(wi))) };
@@ -725,7 +807,7 @@ noinline fn lampLight(
     throughput: V,
     r: *Random,
 ) V {
-    const choice = r.whole();
+    const choice = r.all(.lamp);
     const start = choice >> @intCast(scene.guide_shift);
     var low = scene.guide[start];
     var high = scene.guide[start + 1];
@@ -734,8 +816,9 @@ noinline fn lampLight(
         if (scene.lamps[middle].until > choice) high = middle else low = middle + 1;
     }
     const lamp = &scene.lamps[low];
-    const root = @sqrt(r.next());
-    const v = r.next() * root;
+    const spot = r.two(.spot);
+    const root = @sqrt(spot[0]);
+    const v = spot[1] * root;
     const e1: V = lamp.e1;
     const e2: V = lamp.e2;
     const point = @as(V, lamp.v0) + e1 * splat(1.0 - root) + e2 * splat(v);
@@ -764,7 +847,7 @@ noinline fn lampLight(
     // entonces cuenta más, de modo que la media no cambia.
     const chance = luminance(throughput * light) / (faint * (luminance(scene.light.sun) + luminance(scene.light.horizon)) + 1e-9);
     if (chance < 1) {
-        if (r.next() >= chance) return splat(0);
+        if (r.one(.faint) >= chance) return splat(0);
         light *= splat(1.0 / chance);
     }
     // Se detiene antes de llegar para no chocar con la propia lámpara. Aquí los
@@ -820,7 +903,8 @@ noinline fn outline(scene: *const Scene, origin: V, direction: V, r: *Random, ou
     var found: u64 = 0;
     var o = origin;
     var d = direction;
-    for (0..16) |_| {
+    for (0..16) |depth| {
+        r.bounce = @intCast(depth);
         const hit = closest(scene, o, d) orelse break;
         found |= scene.marks[hit.instance] & ~scene.entire;
         const instance = &scene.instances[hit.instance];
@@ -828,7 +912,7 @@ noinline fn outline(scene: *const Scene, origin: V, direction: V, r: *Random, ou
         const at = o + d * splat(hit.t);
         const f = Facing.init(instance, &hit, d);
         const shade = clearness(instance, &hit, at, f.flat, dot(f.n, d));
-        if (r.next() >= shade.glass * (1.0 - shade.metallic)) break;
+        if (r.one(.glass) >= shade.glass * (1.0 - shade.metallic)) break;
         const frame = Frame.init(f.n);
         var wo = frame.toLocal(-d);
         wo[2] = @max(wo[2], 1e-4);
@@ -867,6 +951,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
     var bounce: u32 = 0;
     var pdf: f32 = 0; // de la última dirección, si también pudo ser de lampLight
     while (true) : (bounce += 1) {
+        r.bounce = bounce;
         const hit = closest(scene, o, d) orelse {
             var color = sky(scene, d);
             if (bounce == 0) {
@@ -933,7 +1018,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
         const offset = ng * splat(margin(at, hit.t));
         const outside = at + offset;
 
-        const around = disk(r);
+        const around = disk(r, .sun);
         if (scene.light.sun[0] + scene.light.sun[1] + scene.light.sun[2] > 0) {
             const sun_frame = Frame.init(scene.light.sun_direction);
             const wi = normalize(sun_frame.toWorld(.{ around[0] * sun_radius, around[1] * sun_radius, 1.0 }));
@@ -961,7 +1046,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
             light += limited(throughput * arriving, bounce);
         }
 
-        const glass = clear > 0 and r.next() < clear;
+        const glass = clear > 0 and r.one(.glass) < clear;
         const next = (if (glass)
             sampleGlass(@sqrt(color), roughness, if (inside) instance.ior else 1.0 / instance.ior, wo, r)
         else
@@ -975,7 +1060,7 @@ fn path(scene: *const Scene, origin: V, direction: V, r: *Random, pixel: *Pixel)
 
         if (bounce >= 2) { // ruleta rusa
             const keep = @min(@max(throughput[0], @max(throughput[1], throughput[2])), 0.95);
-            if (r.next() >= keep) return light;
+            if (r.one(.keep) >= keep) return light;
             throughput *= splat(1.0 / keep);
         }
     }
@@ -1017,13 +1102,14 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
     const Eye = struct {
         /// Un rayo al azar por el píxel `(x, y)`: de dónde sale y hacia dónde.
         inline fn ray(s: *const Scene, size: [2]f32, x: u32, y: u32, plane: f32, ways: [2]V, start: f32, r: *Random) [2]V {
-            const sx = (@as(f32, @floatFromInt(x)) + r.next()) / size[0] * 2.0 - 1.0;
-            const sy = 1.0 - (@as(f32, @floatFromInt(y)) + r.next()) / size[1] * 2.0;
+            const spot = r.two(.film);
+            const sx = (@as(f32, @floatFromInt(x)) + spot[0]) / size[0] * 2.0 - 1.0;
+            const sy = 1.0 - (@as(f32, @floatFromInt(y)) + spot[1]) / size[1] * 2.0;
             const aim = @as(V, s.forward) + @as(V, s.right) * splat(sx) + @as(V, s.up) * splat(sy);
             var eye: V = s.eye;
             var d = normalize(aim);
             if (plane > 0) {
-                const at = disk(r);
+                const at = disk(r, .lens);
                 const shift = ways[0] * splat(at[0]) + ways[1] * splat(at[1]);
                 eye += shift;
                 d = normalize(aim * splat(plane) - shift);
@@ -1032,11 +1118,16 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
         }
     };
     const outlines = scene.outline_count;
+    const points = Points.init(sample);
+    var around: [stage.outline_rays]Points = undefined;
+    if (outlines > 0) for (&around, 0..) |*p, turn| {
+        p.* = .init(sample *% stage.outline_rays +% @as(u32, @intCast(turn)));
+    };
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
         while (x < x1) : (x += 1) {
-            var r = Random.init(x, y, sample);
+            var r = Random.init(x, y, sample, &points);
             const o, const d = Eye.ray(scene, .{ w, h }, x, y, focus, .{ side, rise }, skipped, &r);
             const i = @as(usize, y) * scene.width + x;
             const pixel = &pixels[i];
@@ -1045,15 +1136,19 @@ fn trace(scene: *const Scene, x0: u32, y0: u32, x1: u32, y1: u32, sample: u32, p
                 const out = scene.outlines + i * outlines;
                 if (sample == 0) @memset(out[0..outlines], 0);
                 // Con otros números, para que la imagen salga igual se pidan o no.
-                var other = Random.init(x, y, ~sample);
-                for (0..stage.outline_rays) |_| {
+                for (0..stage.outline_rays) |turn| {
+                    var other = Random.init(x +% 0x8000, y, sample *% stage.outline_rays +% @as(u32, @intCast(turn)), &around[turn]);
                     const from, const to = Eye.ray(scene, .{ w, h }, x, y, focus, .{ side, rise }, skipped, &other);
                     outline(scene, from, to, &other, out);
                 }
             }
             const color = path(scene, o, d, &r, pixel);
             // Un NaN aislado estropearía el píxel para siempre.
-            if (luminance(color) < infinity) pixel.color = @as(V, pixel.color) + color;
+            const bright = luminance(color);
+            if (bright < infinity) {
+                pixel.color = @as(V, pixel.color) + color;
+                pixel.square += bright * bright;
+            }
             pixel.count += 1;
         }
     }
@@ -1088,4 +1183,35 @@ comptime {
     @export(&trace, .{ .name = if (wide) "edilpir_trace_v3" else "edilpir_trace_base" });
     @export(&paint, .{ .name = if (wide) "edilpir_paint_v3" else "edilpir_paint_base" });
     @export(&@import("lit.zig").draw, .{ .name = if (wide) "edilpir_lit_v3" else "edilpir_lit_base" });
+}
+
+const testing = std.testing;
+
+test "las muestras se reparten solas" {
+    // Las 2^k primeras dejan una en cada rectángulo de área 2^-k, tenga la forma que tenga,
+    // en cualquier píxel y para cualquier uso.
+    for ([_]Use{ .film, .way, .spot }, [_]u32{ 0, 7, 900 }) |use, x| for (0..Points.even) |bounce| for ([_]u5{ 4, 6, 8 }) |k| {
+        const many = @as(u32, 1) << k;
+        for (0..k + 1) |wide| {
+            var taken = [1]bool{false} ** 256;
+            const columns = @as(f32, @floatFromInt(@as(u32, 1) << @intCast(wide)));
+            const rows = @as(f32, @floatFromInt(many)) / columns;
+            for (0..many) |sample| {
+                const points = Points.init(@intCast(sample));
+                var r = Random.init(x, 3, @intCast(sample), &points);
+                r.bounce = @intCast(bounce);
+                const at = r.two(use);
+                const cell: usize = @intFromFloat(@floor(at[0] * columns) + @floor(at[1] * rows) * columns);
+                try testing.expect(!taken[cell]);
+                taken[cell] = true;
+            }
+        }
+        var sum: f32 = 0;
+        for (0..many) |sample| {
+            const points = Points.init(@intCast(sample));
+            var r = Random.init(x, 3, @intCast(sample), &points);
+            sum += r.one(use);
+        }
+        try testing.expectApproxEqAbs(0.5, sum / @as(f32, @floatFromInt(many)), 1 / @as(f32, @floatFromInt(many)));
+    };
 }

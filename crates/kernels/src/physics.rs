@@ -124,7 +124,10 @@ unsafe extern "C" {
     fn edilpir_skin_close(skin: *const Skin);
     fn edilpir_world_place(world: *const Raw, index: usize, out: *mut [Point; 4]);
     fn edilpir_world_wet(world: *const Raw, feet: *const Point, radius: f32, height: f32, flow: *mut Point) -> f32;
-    fn edilpir_world_kick(world: *mut Raw, index: usize, speed: *const Point, there: *const Point);
+    fn edilpir_world_kick(world: *mut Raw, index: usize, speed: *const Point);
+    fn edilpir_world_drive(world: *mut Raw, index: usize, speed: *const Point, spin: *const Point);
+    fn edilpir_world_seat(world: *mut Raw, index: usize, place: *const [Point; 4]);
+    fn edilpir_world_remove(world: *mut Raw, index: usize) -> bool;
 }
 
 /// Una simulación en marcha. Todo está en el mundo, en metros, kilos y segundos.
@@ -231,14 +234,37 @@ impl World {
         (share, flow)
     }
 
-    /// Suma una velocidad a un cuerpo rígido. Con `there`, antes lo lleva de golpe a otro
-    /// sitio y lo para.
-    pub fn kick(&mut self, index: usize, speed: Point, there: Option<Point>) {
+    /// Suma una velocidad a un cuerpo rígido.
+    pub fn kick(&mut self, index: usize, speed: Point) {
         assert!(self.bodies[index].0.is_rigid());
-        if speed.iter().chain(there.iter().flatten()).all(|v| v.is_finite()) {
-            // SAFETY: es un cuerpo rígido, y lo segundo puede ser nulo.
-            unsafe { edilpir_world_kick(self.raw, index, &speed, there.as_ref().map_or(std::ptr::null(), |p| p)) };
+        if speed.iter().all(|v| v.is_finite()) {
+            // SAFETY: es un cuerpo rígido.
+            unsafe { edilpir_world_kick(self.raw, index, &speed) };
         }
+    }
+
+    /// Le pone a un cuerpo rígido la velocidad y el giro que se den, en cada eje.
+    pub fn drive(&mut self, index: usize, speed: [Option<f32>; 3], spin: [Option<f32>; 3]) {
+        assert!(self.bodies[index].0.is_rigid());
+        let [speed, spin] = [speed, spin].map(|all| all.map(|v| v.unwrap_or(f32::NAN)));
+        // SAFETY: es un cuerpo rígido. Lo que no es un número no cambia nada.
+        unsafe { edilpir_world_drive(self.raw, index, &speed, &spin) };
+    }
+
+    /// Lleva de golpe un cuerpo rígido a otro sitio, contado como en `place`, y lo para.
+    pub fn seat(&mut self, index: usize, place: &[Point; 4]) {
+        assert!(self.bodies[index].0.is_rigid());
+        if place.as_flattened().iter().all(|v| v.is_finite()) {
+            // SAFETY: es un cuerpo rígido.
+            unsafe { edilpir_world_seat(self.raw, index, place) };
+        }
+    }
+
+    /// Quita un cuerpo rígido o un obstáculo.
+    pub fn remove(&mut self, index: usize) -> Result<(), String> {
+        assert!(self.bodies[index].0.is_rigid() || self.bodies[index].0 == Kind::Wall);
+        // SAFETY: está en el mundo y es de los que se pueden quitar.
+        if unsafe { edilpir_world_remove(self.raw, index) } { Ok(()) } else { Err(MEMORY.into()) }
     }
 
     /// Lo que se ha movido un cuerpo rígido desde el comienzo: tres ejes y un sitio.
